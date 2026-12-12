@@ -13,6 +13,7 @@ hedges (see ``docs/design/compaction-strategies.md`` step 4):
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Literal
 
 from sake.agent.runtime.compaction.extract import extract_manifest
 from sake.agent.runtime.tape import TapeEntry, TapeEntryKind
@@ -97,6 +98,9 @@ class LLMCompactor:
         self._model = model
         self._system_prompt = system_prompt
         self.last_prefix_fallback: str | None = None
+        self.last_mode: Literal["prefix", "incremental", "prefix_fallback"] | None = (
+            None
+        )
 
     async def summarize(
         self,
@@ -106,7 +110,10 @@ class LLMCompactor:
         prefix_messages: Sequence[Message] | None = None,
     ) -> str:
         self.last_prefix_fallback = None
-        if prefix_messages:
+        self.last_mode = "incremental"
+        if prefix_messages and (
+            not previous_summary or _prefix_is_cheaper(prefix_messages, entries)
+        ):
             instruction = self._build_prefix_instruction(previous_summary)
             prefix_prompt: list[MessageInput] = [
                 *prefix_messages,
@@ -119,7 +126,9 @@ class LLMCompactor:
                 )
             except LlmError as exc:
                 self.last_prefix_fallback = f"{type(exc).__name__}: {exc}"
+                self.last_mode = "prefix_fallback"
             else:
+                self.last_mode = "prefix"
                 return _with_manifest(
                     response.choices[0].message.content or "(summary unavailable)",
                     entries,
@@ -158,6 +167,17 @@ class LLMCompactor:
             f"{self._system_prompt}\n\n"
             "Summarize the conversation above. Output only the summary."
         )
+
+
+def _prefix_is_cheaper(
+    prefix_messages: Sequence[Message], entries: list[TapeEntry]
+) -> bool:
+    """auto_10x: a 0.1x cached prefix read wins while it is under 10x the delta."""
+    prefix_chars = sum(
+        len(message.model_dump_json(exclude_none=True)) for message in prefix_messages
+    )
+    delta_tokens = len(render_transcript(entries)) // 4
+    return prefix_chars // 4 < 10 * delta_tokens
 
 
 def _with_manifest(summary: str, entries: list[TapeEntry]) -> str:

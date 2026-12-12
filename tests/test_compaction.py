@@ -25,6 +25,7 @@ from sake.agent.runtime.compaction.extract import (
     parse_sections,
     render_sections,
 )
+from sake.agent.runtime.compaction.llm import LLMCompactor
 from sake.agent.runtime.tape import (
     _PRUNE_PLACEHOLDER,
     InMemoryTape,
@@ -34,6 +35,8 @@ from sake.agent.runtime.tape import (
 from sake.agent.runtime.types import CompactPolicy
 from sake.agent.tools import ToolResult
 from sake.app.build import build_app_runtime
+from sake.provider.client import ProviderClient
+from sake.provider.exceptions import LlmError
 from sake.provider.types import (
     ChatCompletionMessageToolCall,
     Choice,
@@ -45,6 +48,7 @@ from sake.provider.types import (
     Role,
     StreamEvent,
 )
+from sake.provider.types.provider_config import ProviderConfig
 from sake.session import FileTapeStore
 
 # ---------------------------------------------------------------------------
@@ -959,3 +963,168 @@ async def test_compaction_event_records_compactor_and_trigger(
     data = compaction_events[0].payload.get("data", {})
     assert "compactor" in data, "Event data must include 'compactor' key"
     assert "merged_previous" in data, "Event data must include 'merged_previous' key"
+
+
+# the real memory tool names are sticky, so their old results survive prune.
+def test_prune_tool_output_preserves_memory_tool_results(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    runtime = build_app_runtime(
+        tmp_path,
+        store=FileTapeStore(tmp_path / "sessions"),
+        provider=FakeProvider([]),
+    )
+    runtime.session.config.compact_policy = CompactPolicy(prune_protect_tokens=0)
+    tape = runtime.session.tape
+    names = ["memory_search", "memory_save", "memory_forget", "bash"]
+    for name in names:
+        tape.append_user(f"run {name}")
+        tape.append_tool_result(
+            ToolResult(
+                tool_call_id=name, tool_name=name, status="ok", content="m" * 400
+            )
+        )
+
+    runtime.prune_tool_output(force=True)
+
+    contents = {
+        entry.payload.get("tool_call_id"): entry.payload.get("content")
+        for entry in tape.provider_entries()
+        if entry.kind == TapeEntryKind.TOOL_RESULT
+    }
+    for name in ("memory_search", "memory_save", "memory_forget"):
+        assert contents[name] == "m" * 400
+    assert contents["bash"] == _PRUNE_PLACEHOLDER
+
+
+# the newest tool-call batch survives prune even when it exceeds the budget.
+def test_prune_tool_output_protects_latest_parallel_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    runtime = build_app_runtime(
+        tmp_path,
+        store=FileTapeStore(tmp_path / "sessions"),
+        provider=FakeProvider([]),
+    )
+    runtime.session.config.compact_policy = CompactPolicy(prune_protect_tokens=150)
+    tape = runtime.session.tape
+    for turn, call_ids in (("old", ["o1", "o2"]), ("new", ["n1", "n2", "n3", "n4"])):
+        tape.append_user(turn)
+        calls = [_tool_call(call_id, "bash", "{}") for call_id in call_ids]
+        tape.append_assistant_response(
+            CompletionResponse(
+                choices=[
+                    Choice(
+                        finish_reason=FinishReason.TOOL_CALLS,
+                        message=Message(role=Role.ASSISTANT, tool_calls=calls),
+                    )
+                ]
+            )
+        )
+        for call_id in call_ids:
+            tape.append_tool_result(
+                ToolResult(
+                    tool_call_id=call_id,
+                    tool_name="bash",
+                    status="ok",
+                    content="x" * 400,
+                )
+            )
+
+    stats = runtime.prune_tool_output(force=True)
+
+    contents = {
+        entry.payload["tool_call_id"]: entry.payload["content"]
+        for entry in tape.provider_entries()
+        if entry.kind == TapeEntryKind.TOOL_RESULT
+    }
+    assert stats["pruned_results"] == 2
+    assert [contents[i] for i in ("n1", "n2", "n3", "n4")] == ["x" * 400] * 4
+    assert [contents[i] for i in ("o1", "o2")] == [_PRUNE_PLACEHOLDER] * 2
+
+
+# auto_10x routing between the cached-prefix and incremental prompts.
+class _ScriptedClient(ProviderClient):
+    def __init__(self, *outcomes: CompletionResponse | LlmError) -> None:
+        super().__init__(ProviderConfig())
+        self.outcomes = list(outcomes)
+        self.calls: list[list[MessageInput]] = []
+
+    async def create_chat_completion(
+        self,
+        messages: list[MessageInput],
+        model: str | None = None,
+        **kwargs: Any,
+    ) -> CompletionResponse:
+        self.calls.append(messages)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, LlmError):
+            raise outcome
+        return outcome
+
+    def stream_chat_completion(
+        self,
+        messages: list[MessageInput],
+        model: str | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[StreamEvent]:
+        raise NotImplementedError
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("previous_summary", "prefix_chars", "delta_chars", "mode"),
+    [
+        (None, 400_000, 40, "prefix"),
+        ("earlier facts", 400, 40_000, "prefix"),
+        ("earlier facts", 400_000, 40, "incremental"),
+        ("earlier facts", 400, 0, "incremental"),
+        (None, 0, 40, "incremental"),
+    ],
+)
+async def test_llm_compactor_auto_10x_routing(
+    previous_summary: str | None,
+    prefix_chars: int,
+    delta_chars: int,
+    mode: str,
+) -> None:
+    client = _ScriptedClient(_response("SUMMARY"))
+    compactor = LLMCompactor(client, "m", "sys")
+    prefix = [Message(role=Role.USER, content="p" * prefix_chars)]
+
+    out = await compactor.summarize(
+        [_user_entry(1, "d" * delta_chars)] if delta_chars else [],
+        previous_summary=previous_summary,
+        prefix_messages=prefix if prefix_chars else None,
+    )
+
+    assert out.startswith("SUMMARY")
+    assert compactor.last_mode == mode
+    assert compactor.last_prefix_fallback is None
+    assert len(client.calls) == 1
+    first = client.calls[0][0]
+    assert isinstance(first, Message)
+    assert first.role == (Role.USER if mode == "prefix" else Role.SYSTEM)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous_summary", [None, "earlier facts"])
+async def test_llm_compactor_prefix_error_falls_back(
+    previous_summary: str | None,
+) -> None:
+    client = _ScriptedClient(LlmError("boom"), _response("SUMMARY"))
+    compactor = LLMCompactor(client, "m", "sys")
+
+    await compactor.summarize(
+        [_user_entry(1, "d" * 4_000)],
+        previous_summary=previous_summary,
+        prefix_messages=[Message(role=Role.USER, content="p")],
+    )
+
+    assert compactor.last_mode == "prefix_fallback"
+    assert compactor.last_prefix_fallback == "LlmError: boom"
+    assert len(client.calls) == 2

@@ -28,7 +28,9 @@ _COMPACT_SYSTEM = (
     "Omit pleasantries. Output only the summary."
 )
 
-_STICKY_PRUNE_TOOLS = {"skill", "memory"}
+_STICKY_PRUNE_TOOLS = frozenset(
+    {"skill", "memory", "memory_search", "memory_save", "memory_forget"}
+)
 
 
 class CompactionFlowHost(Protocol):
@@ -251,6 +253,21 @@ def maybe_threshold_checkpoints(owner: CompactionFlowHost) -> None:
             owner.run_state.fired_thresholds.add(frac)
 
 
+def _latest_tool_batch(entries: list[Any]) -> set[int]:
+    """Result ids of the newest tool-call turn; the model may not have read them."""
+    batch: set[int] = set()
+    for entry in reversed(entries):
+        if entry.kind == TapeEntryKind.TOOL_RESULT:
+            batch.add(entry.id)
+            continue
+        if entry.kind == TapeEntryKind.ASSISTANT and entry.payload.get(
+            "message", {}
+        ).get("tool_calls"):
+            return batch
+        batch.clear()
+    return set()
+
+
 def prune_tool_output(
     owner: CompactionFlowHost, *, force: bool = False
 ) -> dict[str, int]:
@@ -263,7 +280,9 @@ def prune_tool_output(
     before_id: int | None = None
     prunable_tokens = 0
     prunable_count = 0
-    for entry in reversed(owner.session.tape.provider_entries()):
+    entries = owner.session.tape.provider_entries()
+    latest_batch = _latest_tool_batch(entries)
+    for entry in reversed(entries):
         if entry.kind != TapeEntryKind.TOOL_RESULT:
             continue
         if entry.payload.get("tool_name") in _STICKY_PRUNE_TOOLS:
@@ -272,7 +291,7 @@ def prune_tool_output(
         if isinstance(meta, dict) and meta.get("pruned"):
             continue
         size = len(str(entry.payload.get("content", ""))) // 4
-        if seen < protect:
+        if entry.id in latest_batch or seen < protect:
             seen += size
             continue
         if before_id is None:
