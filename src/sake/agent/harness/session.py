@@ -424,6 +424,7 @@ class AgentSession:
         timeout_s: float = 8.0,
         reasoning: ReasoningLevel = ReasoningLevel.NONE,
         allow_default_fallback: bool = False,
+        caller: str = "extension",
     ) -> str | None:
         """Run an untaped single-shot completion against a role slot."""
         return await _side_query.side_query(
@@ -434,6 +435,7 @@ class AgentSession:
             timeout_s=timeout_s,
             reasoning=reasoning,
             allow_default_fallback=allow_default_fallback,
+            caller=caller,
         )
 
     async def _run_subagent(

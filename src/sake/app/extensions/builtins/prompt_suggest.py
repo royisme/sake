@@ -109,7 +109,9 @@ def setup(api: ExtensionAPI) -> None:
         ctx.spawn(_TASK_KEY, _run(prompt, anchor, sid))
 
     async def _run(prompt: str, anchor: int, sid: str) -> None:
-        raw = await ctx.side_query(prompt, allow_default_fallback=fallback)
+        raw = await ctx.side_query(
+            prompt, allow_default_fallback=fallback, caller="prompt_suggest"
+        )
         if (text := clean_suggestion(raw)) is not None:
             await ctx.emit(PromptSuggestion(sid, anchor, text))
 

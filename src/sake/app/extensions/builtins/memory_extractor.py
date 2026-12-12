@@ -174,6 +174,7 @@ def setup(api: ExtensionAPI) -> None:
                 max_tokens=400,
                 timeout_s=15.0,
                 allow_default_fallback=False,
+                caller="memory_extractor",
             )
             if not _is_eligible_runtime(ctx, rt):
                 return

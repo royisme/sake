@@ -13,6 +13,15 @@ from sake.app.build import build_app_runtime
 from sake.app.commands.context import context_view
 from sake.app.commands.router import SlashCommandRouter
 from sake.app.tui.statusbar import build_status_data
+from sake.provider.types import (
+    Choice,
+    CompletionResponse,
+    CompletionUsage,
+    FinishReason,
+    Message,
+    PromptTokensDetails,
+    Role,
+)
 from sake.session import FileTapeStore
 from tests.test_tui import FakeProvider
 
@@ -154,3 +163,47 @@ async def test_context_command_and_statusbar_agree_for_unknown_local_model(
     status = build_status_data(runtime)
     assert status.ctx_window is None
     assert status.ctx_pct is None
+
+
+@pytest.mark.asyncio
+async def test_context_view_summarizes_side_queries_after_real_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setattr(config, "load_auth", _no_profiles)
+    usage = CompletionUsage(
+        prompt_tokens=100,
+        completion_tokens=10,
+        prompt_tokens_details=PromptTokensDetails(cached_tokens=25),
+    )
+    response = CompletionResponse(
+        choices=[
+            Choice(
+                message=Message(role=Role.ASSISTANT, content="suggestion"),
+                finish_reason=FinishReason.STOP,
+            )
+        ],
+        usage=usage,
+    )
+    runtime = build_app_runtime(
+        tmp_path,
+        store=FileTapeStore(tmp_path / "sessions"),
+        provider=FakeProvider([response, response]),
+    )
+    runtime.profile, runtime.model = "local", "local/qwen4-sc117-iq2xs"
+    runtime.role_models["fast"] = "fast-model"
+
+    before = context_view(runtime)
+    assert "Side queries" not in before
+    assert await runtime.side_query("one", caller="prompt_suggest") == "suggestion"
+    assert await runtime.side_query("two", caller="memory_selector") == "suggestion"
+
+    out = context_view(runtime)
+    assert out.startswith(before)
+    assert "Side queries: 2 calls" in out
+    assert "failed" not in out
+    assert "↑200 in ↓20 out" in out
+    assert "· 25% cached" in out
+    assert "prompt_suggest=1" in out
+    assert "memory_selector=1" in out

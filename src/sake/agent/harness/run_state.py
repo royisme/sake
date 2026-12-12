@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from enum import StrEnum
 
+from sake.agent.harness.side_query import SideQueryLedger
+
 
 class GoalOutcome(StrEnum):
     """Evidence outcome of the current turn, independent of loop termination."""
@@ -27,3 +29,4 @@ class RunState:
     fired_thresholds: set[float] = field(default_factory=set)
     compose_active: bool = False
     goal_outcome: GoalOutcome | None = None
+    side_query_ledger: SideQueryLedger = field(default_factory=SideQueryLedger)

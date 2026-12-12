@@ -68,6 +68,29 @@ def resolve_context_window(
     return _positive_int(lookup(model).context_window)
 
 
+def _side_query_lines(runtime: AgentSession) -> list[str]:
+    ledger = getattr(getattr(runtime, "run_state", None), "side_query_ledger", None)
+    if ledger is None:
+        return []
+    total = ledger.total()
+    if total.calls == 0:
+        return []
+    summary = (
+        f"Side queries: {total.calls} calls"
+        + (f", {total.failed} failed" if total.failed else "")
+        + f"  ↑{total.prompt_tokens:,} in ↓{total.completion_tokens:,} out"
+    )
+    if (pct := ledger.cache_hit_pct()) is not None:
+        summary += f" · {pct}% cached"
+    lines = ["", summary]
+    breakdown = ", ".join(
+        f"{name}={stats.calls}" for name, stats in ledger.snapshot().items()
+    )
+    if breakdown:
+        lines.append(f"   {breakdown}")
+    return lines
+
+
 def context_view(runtime: AgentSession) -> str:
     """Format the session's context usage as a per-category breakdown."""
     counts = runtime.context_token_breakdown()
@@ -90,7 +113,7 @@ def context_view(runtime: AgentSession) -> str:
                 round(tokens / total_tokens * 100, 1) if total_tokens else 0.0
             )
             lines.append(f"   ● {label:<16} {tokens:>7,}  {share_of_used:>5}%")
-        return "\n".join(lines)
+        return "\n".join([*lines, *_side_query_lines(runtime)])
 
     def share(tokens: int) -> float:
         return round(tokens / window * 100, 1)
@@ -111,4 +134,4 @@ def context_view(runtime: AgentSession) -> str:
         lines.append(f"   ● {label:<16} {tokens:>7,}  {share(tokens):>5}%")
     free = max(0, window - total_tokens)
     lines.append(f"   ○ {'Free space':<16} {free:>7,}  {share(free):>5}%")
-    return "\n".join(lines)
+    return "\n".join([*lines, *_side_query_lines(runtime)])

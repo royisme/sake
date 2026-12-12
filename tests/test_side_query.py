@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from sake.agent.harness.run_state import RunState
 from sake.agent.harness.side_query import SideQueryHost, side_query
 from sake.agent.runtime import (
     EventBus,
@@ -23,9 +24,11 @@ from sake.provider.exceptions import LlmError
 from sake.provider.types import (
     Choice,
     CompletionResponse,
+    CompletionUsage,
     FinishReason,
     Message,
     MessageInput,
+    PromptTokensDetails,
     ReasoningLevel,
     Role,
     StreamEvent,
@@ -40,11 +43,13 @@ class _FakeProvider(ProviderClient):
         *,
         delay_s: float = 0.0,
         error: BaseException | None = None,
+        usage: CompletionUsage | None = None,
     ) -> None:
         super().__init__({"provider": "openai", "model": "main-model"})
         self.response_text = response_text
         self.delay_s = delay_s
         self.error = error
+        self.usage = usage
         self.calls: list[tuple[str | None, dict[str, Any]]] = []
 
     def _reasoning_kwargs(self, reasoning: ReasoningLevel) -> dict[str, Any]:
@@ -68,6 +73,7 @@ class _FakeProvider(ProviderClient):
                     finish_reason=FinishReason.STOP,
                 )
             ],
+            usage=self.usage,
         )
 
     async def stream_chat_completion(
@@ -95,6 +101,7 @@ class _FakeHost:
         self.model = model
         self.role_models = role_models or {}
         self.client_for_profile_fn = client_for_profile_fn
+        self.run_state = RunState()
 
     def _provider_request_kwargs(self) -> dict[str, Any]:
         return {"max_tokens": 4096, "reasoning": {"effort": "high"}}
@@ -195,7 +202,14 @@ async def test_session_side_query_does_not_write_tape_or_emit_bus_events(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    provider = _FakeProvider("run pytest")
+    provider = _FakeProvider(
+        "run pytest",
+        usage=CompletionUsage(
+            prompt_tokens=100,
+            completion_tokens=10,
+            prompt_tokens_details=PromptTokensDetails(cached_tokens=25),
+        ),
+    )
     runtime = build_app_runtime(
         tmp_path,
         store=FileTapeStore(tmp_path / "sessions"),
@@ -209,11 +223,64 @@ async def test_session_side_query_does_not_write_tape_or_emit_bus_events(
     bus_events: list[Any] = []
     runtime.session.bus.subscribe(bus_events.append)
 
-    result = await runtime.side_query("next prompt?")
+    result = await runtime.side_query("next prompt?", caller="prompt_suggest")
 
     assert result == "run pytest"
     assert len(runtime.session.tape.entries) == before_count
     assert bus_events == []
+    ledger = runtime.run_state.side_query_ledger
+    stats = ledger.snapshot()["prompt_suggest"]
+    assert (stats.calls, stats.failed) == (1, 0)
+    assert (stats.prompt_tokens, stats.completion_tokens, stats.cached_tokens) == (
+        100,
+        10,
+        25,
+    )
+    assert ledger.cache_hit_pct() == 25
+
+
+@pytest.mark.asyncio
+async def test_side_query_records_failed_and_timed_out_calls() -> None:
+    slow_host: SideQueryHost = _FakeHost(
+        _FakeProvider("ok", delay_s=0.2), role_models={"fast": "m"}
+    )
+    assert (
+        await side_query(slow_host, "p", timeout_s=0.01, caller="memory_selector")
+        is None
+    )
+    err_host: SideQueryHost = _FakeHost(
+        _FakeProvider(error=LlmError("net")), role_models={"fast": "m"}
+    )
+    assert await side_query(err_host, "p", caller="memory_selector") is None
+    for host in (slow_host, err_host):
+        stats = host.run_state.side_query_ledger.snapshot()["memory_selector"]
+        assert (stats.calls, stats.failed) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_side_query_skipped_fast_slot_records_no_calls() -> None:
+    host: SideQueryHost = _FakeHost(_FakeProvider("ok"), role_models={})
+    assert await side_query(host, "p", caller="memory_dream") is None
+    assert host.run_state.side_query_ledger.total().calls == 0
+
+
+@pytest.mark.asyncio
+async def test_side_query_records_exact_usage_without_tape_writes() -> None:
+    provider = _FakeProvider(
+        " answer ",
+        usage=CompletionUsage(
+            prompt_tokens=200,
+            completion_tokens=20,
+            prompt_tokens_details=PromptTokensDetails(cached_tokens=50),
+        ),
+    )
+    host: SideQueryHost = _FakeHost(provider, role_models={"fast": "m"})
+    assert await side_query(host, "p", caller="memory_dream") == "answer"
+    ledger = host.run_state.side_query_ledger
+    stats = ledger.snapshot()["memory_dream"]
+    assert (stats.calls, stats.failed, stats.prompt_tokens) == (1, 0, 200)
+    assert (stats.completion_tokens, stats.cached_tokens) == (20, 50)
+    assert ledger.cache_hit_pct() == 25
 
 
 def test_prompt_suggestion_anchor_of_respects_active_lineage() -> None:

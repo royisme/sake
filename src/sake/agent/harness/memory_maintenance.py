@@ -125,6 +125,7 @@ async def memory_dream(owner: Any, *, apply: bool = False, force: bool = False) 
             max_tokens=1000,
             timeout_s=15.0,
             allow_default_fallback=False,
+            caller="memory_dream",
         )
 
     try:

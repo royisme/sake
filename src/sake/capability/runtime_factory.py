@@ -267,6 +267,7 @@ def _memory_selector_ask(session: AgentSession) -> SelectorAsk:
             max_tokens=SELECTOR_MAX_TOKENS,
             timeout_s=SELECTOR_TIMEOUT_S,
             allow_default_fallback=False,
+            caller="memory_selector",
         )
 
     return ask
