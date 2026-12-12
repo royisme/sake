@@ -1,24 +1,48 @@
-# sake
+<p align="center">
+  <img src="docs/assets/sake-hero.gif" width="880" alt="sake TUI: pixel sake pour, tool steps on todo-api, and a Tab-accepted ghost prompt suggestion">
+</p>
 
-`sake` is an asynchronous, multi-provider coding agent for the terminal. It combines a small core runtime with extensible built-in and workspace plugins.
+<h1 align="center">sake</h1>
 
-## Overview
+<p align="center">
+  A terminal coding agent that keeps your prompt cache warm and your main model on task.
+</p>
 
-- **Dual frontends**: Run the full-screen Textual TUI (`sake`, default) with continuous transcript flow, tape-backed `Up`/`Down` input history, ghost prompt suggestions, and `Ctrl+B` background job detach. Run the zero-Textual primary-buffer inline CLI with `sake --inline` or `SAKE_UI=inline`.
-- **Multi-provider and 9 role slots**: Connect Anthropic, OpenAI (Chat and Responses), OpenAI-compatible endpoints, and Google Gemini. Map distinct profiles and models to `default`, `fast`, `thinking`, `subtask`, `plan`, `vision`, `commit`, `designer`, and `advisor` via `/roles`.
-- **Cache-safe, gated memory**: Keep `Role.SYSTEM` free of per-turn memory so provider prompt caches stay warm. Per-turn recall stores ordered `{scope, slug, content_hash}` refs on `USER` tape entries and projects them into `<memory-context>` blocks. Deleting, editing, or untrusting a lesson stops projection immediately. Frozen `MEMORY.md` directory snapshots anchor to the first visible `USER` entry and to `COMPACTION` entries after compaction. Every read and write passes through `agent/memory/gate.py` and `sake/redact.py`. Pure-Python ASCII and CJK keyword recall runs by default, with optional `zvec` FTS indexing. Opt-in `fast`-slot features add `memory_selector`, background `memory_extractor` staging into isolated `candidates/`, and signature-gated `/memory dream` consolidation.
-- **Extensibility**: Add trusted Python extensions under `.sake/extensions/*.py`, built-in extensions under `src/sake/app/extensions/builtins/`, Markdown slash templates under `.sake/commands/*.md`, Agent Skills (`SKILL.md`), and stdio or HTTP MCP servers.
-- **Sessions and servers**: Store append-only JSONL tapes under `~/.sake/projects/<workspace>/sessions/` with `/fork`, `/rewind`, `/undo`, layered compaction, subagents, swarm coordination, ACP stdio and Telegram channels (`sake serve`), and a local Web Control Plane (`sake ui`).
-- **State isolation**: Keep credentials (`0o600`), canonical workspace trust records, sessions, and project/global memory under `~/.sake/` (`0o700`, override with `SAKE_HOME`). Workspaces stay free of runtime state.
+<p align="center">
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11%2B-3776ab" alt="Python 3.11+"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License"></a>
+  <a href="docs/architecture.md"><img src="https://img.shields.io/badge/TUI-Textual-7aa2f7" alt="Textual TUI"></a>
+</p>
 
-## Requirements
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#why-sake">Why sake</a> ·
+  <a href="#what-it-looks-like">Screenshots</a> ·
+  <a href="docs/architecture.md">Architecture</a> ·
+  <a href="docs/extensions.md">Extend</a>
+</p>
 
-- Python `>= 3.11`
-- [`uv`](https://docs.astral.sh/uv/)
+## Why sake
 
-## Installation
+Most terminal agents get three things wrong. `sake` is built around fixing them.
 
-### Global CLI install
+**Memory that busts your cache.** Many agents paste recalled notes into the system prompt on every turn. The prefix shifts, the provider prompt cache misses, and you pay full price for the same 20k tokens again. `sake` never injects per-turn memory into `Role.SYSTEM`. Recalled lessons attach to the `USER` turn they belong to, pinned by `{scope, slug, content_hash}`, and the `MEMORY.md` directory freezes onto the first visible `USER` or `COMPACTION` entry. Every byte the model has already seen stays the same. (`src/sake/agent/runtime/context.py`, `tests/test_memory_projection_and_cache.py`, [docs/architecture.md](docs/architecture.md))
+
+**A main model doing chores.** Predicting your next prompt, picking which lessons to recall, and extracting candidate notes do not need your most expensive model. `sake` routes those jobs to a `fast` role slot through an untaped one-shot channel (`side_query`). Leave `fast` empty and those features stay off with zero calls. Your main conversation context never sees them. (`src/sake/agent/harness/side_query.py`, `src/sake/app/extensions/builtins/prompt_suggest.py`)
+
+**Memory you cannot trust.** An agent that writes directly to its own long-term memory can save a prompt injection and replay it across sessions. `sake` stages auto-extracted notes in an isolated `candidates/` folder that recall never reads. You promote or discard them explicitly with `/memory review`. Every read and write passes through one gate that strips invisible Unicode, neutralizes forged protocol tags, and redacts secrets. (`src/sake/agent/memory/gate.py`, `src/sake/redact.py`)
+
+The codebase stays small enough to read. Every module under `src/sake/` stays below 500 lines, tests enforce the layer boundaries, and built-in features use the same Python extension API you do.
+
+## Install
+
+Requires Python 3.11+ and [`uv`](https://docs.astral.sh/uv/).
+
+```bash
+uv tool install git+https://github.com/royisme/sake
+```
+
+Or install from a local clone:
 
 ```bash
 git clone https://github.com/royisme/sake.git
@@ -26,74 +50,127 @@ cd sake
 make install-global
 ```
 
-Or install directly with `uv`:
+Add the `recall` extra (`uv tool install ".[recall]"`) for the native `zvec` full-text index. Without it, `sake` uses a pure-Python keyword index that handles English and CJK out of the box.
+
+## 30-second start
 
 ```bash
-uv tool install .
+cd your-project
+sake          # opens the full-screen TUI
+/login        # save an Anthropic, OpenAI, or Gemini profile
+/roles        # optional: put a cheap model on the fast slot
 ```
 
-To enable the optional native `zvec` FTS backend:
+With `fast` assigned, `sake` suggests your next prompt as grey ghost text (press `Tab` to accept) and can run opt-in memory selection (`"memory_selector": true`) and background candidate extraction (`"memory_extractor": true`). With `fast` unset, those side-channel features make zero model calls.
 
-```bash
-uv tool install ".[recall]"
+## What it looks like
+
+### Mix providers by role
+
+<p align="center">
+  <img src="docs/assets/sake-roles.png" width="840" alt="sake /roles picker showing Anthropic on default, Gemini on fast, and OpenAI on thinking">
+</p>
+
+One session can combine Anthropic, OpenAI (Chat and Responses), OpenAI-compatible endpoints, and Google Gemini. Each active slot names a job:
+
+| Role | Used for |
+|---|---|
+| `default` | Primary conversation and tool execution |
+| `fast` | Ghost prompt suggestions, memory selection, candidate extraction, and `/memory dream` |
+| `thinking` | Compaction summaries and structured goal verification |
+| `<slot>` | Any role name referenced by a subagent's `model` field |
+
+A target like `google@gemini-2.5-flash` assigns one role to Gemini while `default` stays on Anthropic. Transient provider failures cascade to fallback targets behind a circuit breaker (`src/sake/provider/fallback.py`).
+
+### Memory you can audit
+
+<p align="center">
+  <img src="docs/assets/sake-memory.png" width="840" alt="sake /memory review listing staged candidates and /memory dream previewing a lesson merge">
+</p>
+
+All memory files live as plain Markdown under `~/.sake/projects/<workspace>/memory/` (never inside your git repository):
+
+1. Background extraction stages candidates into `candidates/`, isolated from recall.
+2. `/memory review adopt <id>` promotes vetted notes through the write gate.
+3. `/memory dream` proposes deduplication and waits for `/memory dream --apply` with optimistic signature verification.
+4. `/memory audit [--fix]` scans existing lessons for hidden characters, forged tags, or secret leaks.
+
+## Extend it in Python
+
+Drop a `.py` file into `.sake/extensions/`. `sake` loads it in trusted workspaces and reloads it on `/reload`. Built-in ghost suggestions (`prompt_suggest.py`) and candidate extraction (`memory_extractor.py`) run on this exact API.
+
+```python
+from sake.agent.runtime.events import RuntimeEvent
+from sake.app.extensions.models import ExtensionAPI
+
+
+def setup(api: ExtensionAPI) -> None:
+    ctx = api.context
+
+    api.register_command("greet", "Summarize repo status for $ARGUMENTS.")
+
+    def on_event(ev: RuntimeEvent) -> None:
+        if ev.type == "loop.finish" and ev.data.get("status") == "completed":
+            ctx.spawn("status-check", _check_async(ctx))
+
+    api.on(RuntimeEvent, on_event)
 ```
 
-Verify from another directory:
+Extensions receive `ctx.side_query()` for untaped `fast`-slot calls and `ctx.spawn()` for keyed background tasks cancelled automatically on `/reload`. See [docs/extensions.md](docs/extensions.md) for tools, slash templates, Agent Skills, and MCP servers.
 
-```bash
-sake --version
+## Run it anywhere
+
+| Command | Mode |
+|---|---|
+| `sake` | Full-screen Textual TUI with continuous transcript, tape-backed `Up`/`Down` history, and `Ctrl+B` background jobs |
+| `sake --inline` | Zero-Textual primary-buffer inline CLI (`SAKE_UI=inline`) |
+| `sake serve --channel acp` | Agent Client Protocol over stdio for editor integration |
+| `sake serve --channel telegram` | Telegram bot bridge (`sake telegram setup`) |
+| `sake ui --port 8765` | Loopback Web Control Plane for sessions, logs, and settings |
+
+Workspace state stays clean: credentials, trust records, JSONL session tapes, and memory live under `~/.sake/` (override with `SAKE_HOME`). Shell execution supports macOS Seatbelt and Linux Bubblewrap sandboxing (`src/sake/capability/sandbox/`).
+
+## Architecture in one picture
+
+```text
+  app/ (TUI · inline CLI · ACP · Telegram · Web UI · extensions)
+    -> capability/ (tools · skills · MCP · Seatbelt/Bubblewrap sandbox)
+         -> agent/ (harness loop · append-only JSONL tape · cache-safe memory)
+              -> provider/ (Anthropic · OpenAI Chat/Responses · Gemini · fallback)
+  host/ (multi-session orchestration · background tasks · queue steering)
+  redact.py · config.py · auth.py · roles.py  (shared leaf modules)
 ```
 
-### Development install
+Full layer rules, tape projection invariants, and trust boundaries are documented in [docs/architecture.md](docs/architecture.md).
 
-```bash
-uv sync --group dev
-uv run sake --version
-```
+## Commands
 
-## Quick Start
+| Command | Action |
+|---|---|
+| `/login`, `/model`, `/roles` | Configure provider profiles, switch active model, and assign role slots |
+| `/sessions`, `/fork`, `/rewind` | Switch, branch, or rewind append-only session tapes |
+| `/memory`, `/memory review`, `/memory dream` | Inspect `MEMORY.md`, adopt staged candidates, or preview lesson merges |
+| `/context`, `/compact`, `/clear` | View token breakdown, compact history, or start a clean session |
+| `/skills`, `/task`, `/goal` | Invoke Agent Skills and manage session tasks or structured goals |
+| `/reload`, `/doctor`, `/help` | Reload extensions, inspect local setup health, or list all commands |
 
-1. Start `sake` inside a project directory:
+<details>
+<summary>Full CLI and slash command reference</summary>
 
-   ```bash
-   sake
-   ```
-
-2. Save a provider profile with `/login` inside the TUI, or from the shell:
-
-   ```bash
-   sake login anthropic -p anthropic
-   ```
-
-3. Assign a small, fast model to the `fast` role via `/roles` to unlock side-channel features:
-
-   - Ghost prompt suggestions (`prompt_suggest`, active once `fast` is set)
-   - Side-channel memory selection (`"memory_selector": true` in settings)
-   - Background candidate extraction (`"memory_extractor": true` in settings)
-   - Manual lesson consolidation (`/memory dream`)
-
-4. Resume or switch frontends:
-
-   ```bash
-   sake --continue
-   sake --resume <session-id>
-   sake --inline
-   ```
-
-## CLI Commands
+### CLI
 
 | Command | Action |
 |---|---|
 | `sake` | Start the full-screen Textual TUI (default) |
 | `sake --inline` | Start the primary-buffer inline CLI |
 | `sake --continue` / `--resume <id>` | Resume the latest or a specific session |
-| `sake login <profile> -p <provider>` | Save credentials in `~/.sake/auth.json` (`0o600`) and pick a default model |
+| `sake login <profile> -p <provider>` | Save credentials in `~/.sake/auth.json` and choose a default model |
 | `sake serve --channel acp` | Serve the Agent Client Protocol over stdio |
-| `sake serve --channel telegram` | Serve the Telegram channel (configure with `sake telegram setup`) |
+| `sake serve --channel telegram` | Serve the Telegram channel |
 | `sake ui --port 8765` | Start the loopback Web Control Plane |
 | `sake harness ...` | Run headless harness and replay evaluation commands |
 
-## Slash Commands
+### Slash commands
 
 | Command | Action |
 |---|---|
@@ -112,21 +189,18 @@ uv run sake --version
 | `/task`, `/goal`, `/compose` | Manage tasks, structured goals, and compose workflows |
 | `/reload`, `/doctor` | Reload extensions and skills, or check local environment health |
 
-## Documentation
+</details>
 
-- [Architecture Guide](docs/architecture.md): Layer boundaries, tape projection, model roles, cache-safe memory, and trust rules.
-- [Extension & Plugin Guide](docs/extensions.md): Workspace extensions, built-in extensions, slash templates, Agent Skills, and MCP servers.
-
-## Verification
+## Hacking on sake
 
 ```bash
-uv run ruff check src/ tests/
-uv run ruff format --check src/ tests/
+uv sync --group dev
+uv run ruff check . && uv run ruff format --check .
 uv run --with pyright pyright src/sake
 uv run pytest
 ```
 
-`pytest` enforces an 80% branch coverage gate (`pyproject.toml`), per-module line limits (`tests/test_module_size.py`), and layer import boundaries (`tests/test_architecture_boundaries.py`).
+`pytest` enforces an 80% branch coverage floor (`pyproject.toml`), the 500-line per-module ceiling (`tests/test_module_size.py`), and architectural import boundaries (`tests/test_architecture_boundaries.py`). Run `make demo` (requires `rsvg-convert` and `ffmpeg`) to regenerate the README GIF and screenshots directly from the real TUI using `scripts/capture_demo.py` and `docs/assets/demo-session.jsonl`.
 
 ## License
 
