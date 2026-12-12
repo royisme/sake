@@ -12,6 +12,8 @@ from rich.cells import cell_len
 
 from sake import config
 from sake.agent.runtime.tape import InMemoryTape, TapeEntryKind
+from sake.app.build import build_app_runtime
+from sake.app.tui import statusbar_data
 from sake.app.tui.statusbar import (
     CONTEXT_WINDOW,
     StatusBar,
@@ -38,6 +40,7 @@ from sake.provider.types import (
     PromptTokensDetails,
 )
 from sake.provider.types.enums import Provider, ReasoningLevel
+from sake.session import FileTapeStore
 
 WIDTH = 80
 
@@ -353,11 +356,63 @@ def test_tokens_and_width_degradation() -> None:
         cost=0.042,
     )
     wide = _lines(full_data, width=120)[0]
-    assert "↑12.4k ↓3.1k" in wide
-    assert "$" not in wide and "cached" not in wide
+    assert "↑12.4k ↓3.1k · 85% cached" in wide
+    assert "$" not in wide
     tight = _lines(full_data, width=38)[0]
     assert cell_len(tight) <= 38
     assert "↑" not in tight
+
+
+@pytest.mark.parametrize("width", [0, 120])
+@pytest.mark.parametrize("cache_hit_pct", [None, 0, 86])
+def test_tokens_show_only_positive_cache_hits(
+    width: int, cache_hit_pct: int | None
+) -> None:
+    data = StatusBarData(
+        pwd="~", token_in=88_900, token_out=308, cache_hit_pct=cache_hit_pct
+    )
+    row = _lines(data, width=width)[0]
+    expected = "↑88.9k ↓308"
+    if cache_hit_pct == 86:
+        expected += " · 86% cached"
+    assert row.endswith(expected)
+
+
+def test_wide_tier_drops_cache_before_tokens() -> None:
+    data = StatusBarData(
+        pwd="~/" + "a" * 52,
+        branch="main",
+        git_dirty=True,
+        mode_badge="PLAN",
+        token_in=88_900,
+        token_out=308,
+        cache_hit_pct=86,
+    )
+    assert "↑88.9k ↓308 · 86% cached" in _lines(data, width=120)[0]
+    row = _lines(data, width=100)[0]
+    assert "↑88.9k ↓308" in row
+    assert "cached" not in row
+    assert "⎇ main ● dirty PLAN" in row
+    assert cell_len(row) <= 100
+
+
+def test_session_tape_cache_hits_reach_status_bar(tmp_path: Path) -> None:
+    runtime = build_app_runtime(tmp_path, store=FileTapeStore(tmp_path / "sessions"))
+    runtime.record.tape.append_user("hello")
+    runtime.record.tape.append_assistant_response(
+        CompletionResponse(
+            choices=[Choice()],
+            usage=CompletionUsage(
+                prompt_tokens=88_900,
+                completion_tokens=308,
+                prompt_tokens_details=PromptTokensDetails(cached_tokens=76_454),
+            ),
+        ),
+    )
+
+    data = build_status_data(runtime)
+    assert data.cache_hit_pct == 86
+    assert "↑88.9k ↓308 · 86% cached" in _lines(data, width=160)[0]
 
 
 def test_mode_badge_and_run_states() -> None:
@@ -451,6 +506,7 @@ def test_git_info_cached_real_repo_dirty_and_non_repo(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    assert _git_cache is statusbar_data._git_cache
     _git_cache.clear()
     non_repo = tmp_path / "plain"
     non_repo.mkdir()

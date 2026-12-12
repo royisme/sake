@@ -1,22 +1,32 @@
-"""Single-row SPEC status bar: data carrier, pure widget, and builder."""
+"""Single-row status bar widget and layout."""
 
 from __future__ import annotations
-
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
 
 from rich.cells import cell_len
 from rich.console import RenderableType
 from rich.text import Text
 from textual.widgets import Static
 
-from sake.app.tui.statusbar_format import (
-    CONTEXT_WINDOW,
-    UsageSummary,
+from sake.app.tui.statusbar_data import (
+    StatusBarData,
     _git_branch_cached,
     _git_cache,
     _git_info_cached,
     _parse_git_status,
+    build_status_data,
+)
+from sake.app.tui.statusbar_data import (
+    _has_auto_compact as _has_auto_compact,
+)
+from sake.app.tui.statusbar_data import (
+    _runtime_mode_badge as _runtime_mode_badge,
+)
+from sake.app.tui.statusbar_data import (
+    _runtime_reasoning as _runtime_reasoning,
+)
+from sake.app.tui.statusbar_format import (
+    CONTEXT_WINDOW,
+    UsageSummary,
     cwd_leaf,
     format_context_bar,
     format_cost,
@@ -24,7 +34,7 @@ from sake.app.tui.statusbar_format import (
     format_pct,
     format_status_elapsed,
     format_tokens,
-    has_session_turns,
+    format_tokens_label,
     resolve_context_window,
     shorten_cwd,
     split_context_bar,
@@ -32,10 +42,6 @@ from sake.app.tui.statusbar_format import (
     summarize_usage,
 )
 from sake.app.tui.theme import SakeTheme, get_theme, theme_for_app
-from sake.provider.model_registry import lookup, provider_label
-
-if TYPE_CHECKING:
-    from sake.agent.harness import AgentSession
 
 _SEP = " │ "
 _STATES = frozenset(
@@ -50,34 +56,6 @@ _SHORT_LABELS = {
     "failed": "Fail",
     "interrupted": "Stop",
 }
-
-
-@dataclass(frozen=True)
-class StatusBarData:
-    """Pure frozen contract between the runtime builder and the status widget."""
-
-    pwd: str
-    branch: str | None = None
-    git_dirty: bool = False
-    profile: str | None = None
-    model: str | None = None
-    provider_label: str | None = None
-    reasoning: str | None = None
-    ctx_used: int | None = None
-    ctx_pct: float | None = None
-    ctx_window: int | None = None
-    token_in: int | None = None
-    token_out: int | None = None
-    cache_hit_pct: int | None = None
-    cost: float | None = None
-    auto_compact: bool = False
-    run_state: str | None = None
-    run_reason: str | None = None
-    mode_badge: str | None = None
-    turn_state: str = "idle"
-    state_elapsed_s: float | None = None
-    error_count: int = 0
-    bg_jobs: int = 0
 
 
 def _effective_state(data: StatusBarData) -> str:
@@ -150,7 +128,12 @@ def _left_text(
 
 
 def _right_text(
-    data: StatusBarData, theme: SakeTheme, *, tokens: bool, bar: bool = True
+    data: StatusBarData,
+    theme: SakeTheme,
+    *,
+    tokens: bool,
+    cache: bool = True,
+    bar: bool = True,
 ) -> Text:
     out = Text()
     pct = _ctx_pct(data)
@@ -178,16 +161,17 @@ def _right_text(
     elif data.ctx_used is not None:
         out.append("ctx ", style=theme.get("muted") or None)
         out.append(format_tokens(data.ctx_used), style=ratio_color)
-    if tokens and (data.token_in is not None or data.token_out is not None):
-        parts: list[str] = []
-        if data.token_in is not None:
-            parts.append(f"↑{format_tokens(data.token_in)}")
-        if data.token_out is not None:
-            parts.append(f"↓{format_tokens(data.token_out)}")
-        if parts:
+    if tokens:
+        label = format_tokens_label(
+            token_in=data.token_in,
+            token_out=data.token_out,
+            cache_hit_pct=data.cache_hit_pct,
+            include_cache=cache,
+        )
+        if label:
             if out.cell_len:
                 out.append(_SEP, style=theme.get("muted") or None)
-            out.append(" ".join(parts), style=theme.get("muted") or None)
+            out.append(label, style=theme.get("muted") or None)
     return out
 
 
@@ -200,9 +184,10 @@ def _candidate(
     dirty: bool,
     mode: bool,
     tokens: bool,
+    cache: bool = False,
     leaf_only: bool = False,
 ) -> Text | None:
-    right_probe = _right_text(data, theme, tokens=tokens)
+    right_probe = _right_text(data, theme, tokens=tokens, cache=cache)
     left_probe = _left_text(data, theme, "", branch=branch, dirty=dirty, mode=mode)
     gap = 2 if right_probe.cell_len else 0
     budget = width - left_probe.cell_len - right_probe.cell_len - gap
@@ -291,7 +276,7 @@ def _truncate_plain(text: str, max_width: int) -> str:
 
 def _full_text(data: StatusBarData, theme: SakeTheme) -> Text:
     left = _left_text(data, theme, data.pwd, branch=True, dirty=True, mode=True)
-    right = _right_text(data, theme, tokens=True)
+    right = _right_text(data, theme, tokens=True, cache=True)
     out = Text()
     out.append_text(left)
     if right.cell_len:
@@ -340,13 +325,20 @@ class StatusBar(Static):
         if width < 84:
             return _narrow_text(data, resolved, width)
         tiers: list[dict[str, bool]] = [
+            {
+                "branch": True,
+                "dirty": True,
+                "mode": True,
+                "tokens": True,
+                "cache": True,
+            },
             {"branch": True, "dirty": True, "mode": True, "tokens": True},
             {"branch": True, "dirty": True, "mode": True, "tokens": False},
             {"branch": True, "dirty": False, "mode": True, "tokens": False},
             {"branch": False, "dirty": False, "mode": False, "tokens": False},
         ]
         if width < 100:
-            tiers = tiers[1:]
+            tiers = tiers[2:]
         for tier in tiers:
             candidate = _candidate(data, resolved, width, **tier)
             if candidate is not None:
@@ -358,122 +350,6 @@ class StatusBar(Static):
             if leaf_candidate is not None:
                 return leaf_candidate
         return _narrow_text(data, resolved, width)
-
-
-def _runtime_reasoning(runtime: Any) -> str | None:
-    fn = getattr(runtime, "effective_reasoning", None)
-    if not callable(fn):
-        return None
-    try:
-        level = fn()
-    except (AttributeError, TypeError, ValueError):
-        return None
-    raw = getattr(level, "value", level)
-    text = raw.lower() if isinstance(raw, str) else None
-    return text if text and text != "none" else None
-
-
-def _has_auto_compact(runtime: Any) -> bool:
-    cfg = getattr(getattr(runtime, "session", None), "config", None)
-    if cfg is None:
-        return False
-    fraction = getattr(cfg, "compact_policy", None)
-    fraction = getattr(fraction, "compact_at_context_fraction", None)
-    if (
-        isinstance(fraction, (int, float))
-        and not isinstance(fraction, bool)
-        and fraction > 0
-    ):
-        return True
-    idle_tokens = getattr(cfg, "idle_compact_at_tokens", 0)
-    return (
-        isinstance(idle_tokens, int)
-        and not isinstance(idle_tokens, bool)
-        and idle_tokens > 0
-    )
-
-
-def _runtime_mode_badge(runtime: Any, explicit: str | None) -> str | None:
-    if explicit:
-        return explicit
-    active = getattr(getattr(runtime, "run_state", None), "compose_active", False)
-    return "COMPOSE" if active else None
-
-
-def build_status_data(
-    runtime: AgentSession,
-    *,
-    host: object | None = None,
-    active_session_id: str | None = None,
-    mode_badge: str | None = None,
-    turn_state: str = "idle",
-    state_elapsed_s: float | None = None,
-    error_count: int = 0,
-) -> StatusBarData:
-    """Build a ``StatusBarData`` snapshot from an ``AgentSession``."""
-    cwd = runtime.record.meta.cwd
-    branch, git_dirty = _git_info_cached(str(cwd))
-    profile = getattr(runtime, "profile", None)
-    model = getattr(runtime, "model", None)
-    tape = runtime.record.tape
-
-    ctx_window = resolve_context_window(model, profile)
-    if has_session_turns(tape):
-        ctx_used = max(0, int(runtime.estimate_context_tokens()))
-        ctx_pct = (
-            round(min(ctx_used / ctx_window * 100, 999.9), 1) if ctx_window else None
-        )
-    else:
-        ctx_used = 0
-        ctx_pct = 0.0 if ctx_window is not None and ctx_window > 0 else None
-
-    usage = summarize_usage(tape, model=model)
-
-    info = lookup(model)
-    label = info.provider_label
-    if label is None and info.provider_kind is not None:
-        label = provider_label(info.provider_kind)
-    provider = getattr(runtime, "provider", None)
-    if label is None and provider is not None:
-        meta = getattr(provider, "METADATA", None)
-        label = provider_label(getattr(meta, "name", None)) if meta else None
-
-    run_state: str | None = None
-    run_reason: str | None = None
-    if host is not None and active_session_id is not None:
-        snap = host.snapshot(active_session_id)  # type: ignore[attr-defined]
-        status_value = getattr(snap.status, "value", str(snap.status))
-        if status_value not in ("idle", "completed"):
-            run_state = status_value
-            run_reason = snap.reason
-
-    bg_fn = getattr(getattr(runtime, "job_manager", None), "active_count", None)
-    raw_bg = bg_fn() if callable(bg_fn) else 0
-    bg_jobs = raw_bg if isinstance(raw_bg, int) else 0
-    return StatusBarData(
-        pwd=format_cwd(cwd),
-        branch=branch,
-        git_dirty=git_dirty,
-        profile=profile,
-        model=model,
-        provider_label=label,
-        reasoning=_runtime_reasoning(runtime),
-        ctx_used=ctx_used,
-        ctx_pct=ctx_pct,
-        ctx_window=ctx_window,
-        token_in=usage.token_in,
-        token_out=usage.token_out,
-        cache_hit_pct=usage.cache_hit_pct,
-        cost=usage.cost,
-        auto_compact=_has_auto_compact(runtime),
-        run_state=run_state,
-        run_reason=run_reason,
-        mode_badge=_runtime_mode_badge(runtime, mode_badge),
-        turn_state=turn_state,
-        state_elapsed_s=state_elapsed_s,
-        error_count=error_count,
-        bg_jobs=bg_jobs,
-    )
 
 
 __all__ = [
