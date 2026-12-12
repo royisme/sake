@@ -138,13 +138,9 @@ async def replay_tape(app: Any) -> None:
                 )
                 await streaming.finish_thinking_block(app)
             if content_text:
-                await streaming.on_stream_event(
-                    app, StreamEvent(type="text_start"), sync=False
-                )
-                await streaming.on_stream_event(
-                    app, StreamEvent(type="text", delta=content_text), sync=False
-                )
-                await streaming.stop_stream(app)
+                await streaming.finish_thinking_block(app)
+                app._transcript.active_activity_group = None
+                await streaming.show_assistant_text(app, content_text)
                 last_assistant_text = content_text
             if calls_list:
                 await streaming.finish_thinking_block(app)

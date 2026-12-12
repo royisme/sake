@@ -6,6 +6,7 @@ import ast
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -13,9 +14,12 @@ import pytest
 from textual.containers import VerticalScroll
 from textual.widgets import Static
 
+from sake import config
+from sake.agent.tools import ToolResult
 from sake.app.build import build_app_runtime
 from sake.app.tui import SakeApp
-from sake.app.tui.live_sessions import replay_session
+from sake.app.tui.live_sessions import replay_session, switch_session
+from sake.app.tui.tape_replay import replay_tape
 from sake.app.tui.turn_view import (
     ActivityGroupView,
     ThinkingBlock,
@@ -451,3 +455,115 @@ async def test_replay_legacy_steering_injected_without_source_defaults_non_auto(
         tags = [str(w._Static__content) for w in app.query(".role-tag")]
         assert "› you" in tags  # noqa: RUF001
         assert "› you · auto" not in tags  # noqa: RUF001
+
+
+@pytest.mark.asyncio
+async def test_replay_multi_turn_mounts_every_assistant_markdown(
+    tmp_path: Path,
+) -> None:
+    store = FileTapeStore(tmp_path / "sessions")
+    record = store.create(cwd=tmp_path, title="multi-turn-md")
+    tape = record.tape
+    tape.append_user("first")
+    tape.append_assistant_response(_make_response("# One\n\nfirst **answer**"))
+    tape.append_user("second")
+    tape.append_assistant_response(
+        _make_response(
+            "Let me look",
+            tool_calls=[_tc("t1", "read", {"path": "x"})],
+        )
+    )
+    tape.append_tool_result(
+        ToolResult(tool_call_id="t1", tool_name="read", content="data", status="ok")
+    )
+    tape.append_assistant_response(_make_response("## Summary\n\n- a\n- b"))
+
+    runtime = build_app_runtime(tmp_path, store=store, session_id=record.meta.id)
+    app = SakeApp(runtime=runtime)
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        views = list(app.query(AssistantMessageView))
+        assert [v.source for v in views] == [
+            "# One\n\nfirst **answer**",
+            "Let me look",
+            "## Summary\n\n- a\n- b",
+        ]
+        assert all(len(v.children) > 0 for v in views)
+        assert app._active_stream is None
+        assert app._active_assistant is None
+
+
+@pytest.mark.asyncio
+async def test_switch_session_replays_multi_turn_assistant_markdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    store = FileTapeStore(tmp_path / "sessions")
+    empty = store.create(cwd=tmp_path, title="empty")
+    record = store.create(cwd=tmp_path, title="multi-turn-md")
+    tape = record.tape
+    tape.append_user("first")
+    tape.append_assistant_response(_make_response("# One\n\nfirst **answer**"))
+    tape.append_user("second")
+    tape.append_assistant_response(
+        _make_response("Let me look", tool_calls=[_tc("t1", "read", {"path": "x"})])
+    )
+    tape.append_tool_result(
+        ToolResult(tool_call_id="t1", tool_name="read", content="data", status="ok")
+    )
+    tape.append_assistant_response(_make_response("## Summary\n\n- a\n- b"))
+
+    runtime = build_app_runtime(tmp_path, store=store, session_id=empty.meta.id)
+    app = SakeApp(runtime=runtime)
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause(0.1)
+        await switch_session(app.controller, record.meta.id)
+        await pilot.pause(0.2)
+        views = list(app.query(AssistantMessageView))
+        assert [v.source for v in views] == [
+            "# One\n\nfirst **answer**",
+            "Let me look",
+            "## Summary\n\n- a\n- b",
+        ]
+        assert all(len(v.children) > 0 for v in views)
+
+
+@pytest.mark.asyncio
+async def test_workspace_boot_replay_multi_turn_mounts_every_assistant_markdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    config.record_trust(ws, trusted=True)
+    tape = FileTapeStore(tmp_path / "tapes").create(cwd=ws, title="multi").tape
+    tape.append_user("first")
+    tape.append_assistant_response(_make_response("# One\n\nfirst **answer**"))
+    tape.append_user("second")
+    tape.append_assistant_response(
+        _make_response("Let me look", tool_calls=[_tc("t1", "read", {"path": "x"})])
+    )
+    tape.append_tool_result(
+        ToolResult(tool_call_id="t1", tool_name="read", content="data", status="ok")
+    )
+    tape.append_assistant_response(_make_response("## Summary\n\n- a\n- b"))
+
+    app = SakeApp(workspace=ws)
+    async with app.run_test(size=(110, 32)) as pilot:
+        await pilot.pause(0.1)
+        await app._clear_transcript()
+        app.runtime.replace_record(replace(app.runtime.record, tape=tape))
+        await replay_tape(app)
+        await pilot.pause(0.2)
+        views = list(app.query(AssistantMessageView))
+        assert [v.source for v in views] == [
+            "# One\n\nfirst **answer**",
+            "Let me look",
+            "## Summary\n\n- a\n- b",
+        ]
+        assert all(len(v.children) > 0 for v in views)
