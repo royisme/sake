@@ -1,0 +1,322 @@
+"""Built-in slash-command dispatch table (single source of truth)."""
+
+from __future__ import annotations
+
+from typing import Literal, NamedTuple
+
+CommandGroup = Literal["core", "workflow", "advanced"]
+
+
+class CommandEntry(NamedTuple):
+    """One built-in command's surface in the dispatch table."""
+
+    signature: str
+    method: str
+    description: str = ""
+    group: CommandGroup = "advanced"
+    hidden: bool = False
+    alias_of: str | None = None
+    requires_args: bool = False
+    tui_only: bool = False
+    inline_only: bool = False
+    subcommands: tuple[str, ...] = ()
+
+
+COMMANDS: dict[str, CommandEntry] = {
+    "provider": CommandEntry(
+        "/provider [list | add | models | window | refresh | remove]",
+        "_cmd_provider",
+        "Manage providers, model allowlists, and context windows",
+        group="advanced",
+        subcommands=("list", "add", "models", "window", "refresh", "remove"),
+    ),
+    "login": CommandEntry(
+        "/login [<provider> <kind> <api-key> <model> [base-url]]",
+        "_cmd_login",
+        "Configure provider authentication",
+        group="core",
+    ),
+    "switch": CommandEntry(
+        "/switch [<provider> [model]]",
+        "_cmd_switch",
+        "Switch provider and model",
+        group="core",
+        hidden=True,
+        alias_of="model",
+    ),
+    "model": CommandEntry(
+        "/model [<provider>@<model> | <model> | refresh]",
+        "_cmd_model",
+        "Switch model or refresh catalog",
+        group="core",
+        subcommands=("refresh",),
+    ),
+    "models": CommandEntry(
+        "/models",
+        "_cmd_models",
+        "Alias for /model",
+        group="core",
+        hidden=True,
+        alias_of="model",
+    ),
+    "roles": CommandEntry(
+        "/roles",
+        "_cmd_roles",
+        "Assign models to role slots",
+        group="core",
+    ),
+    "reasoning": CommandEntry(
+        "/reasoning [none|low|medium|high]",
+        "_cmd_reasoning",
+        "Show or set the thinking effort",
+        group="advanced",
+        subcommands=("none", "low", "medium", "high"),
+    ),
+    "new": CommandEntry(
+        "/new",
+        "_cmd_new",
+        "Start a new blank session",
+        group="core",
+    ),
+    "clear": CommandEntry(
+        "/clear",
+        "_cmd_clear",
+        "Clear transcript and start a fresh session",
+        group="core",
+    ),
+    "resume": CommandEntry(
+        "/resume [<session-id>]",
+        "_cmd_resume",
+        "Resume a saved session",
+        group="core",
+    ),
+    "sessions": CommandEntry(
+        "/sessions",
+        "_cmd_sessions",
+        "Browse and switch saved sessions",
+        group="core",
+    ),
+    "profile": CommandEntry(
+        "/profile [name]",
+        "_cmd_profile",
+        "Switch agent persona (starts a new session)",
+        group="workflow",
+    ),
+    "checkpoint": CommandEntry(
+        "/checkpoint [label]",
+        "_cmd_checkpoint",
+        "Mark the current point for rewind",
+        group="advanced",
+    ),
+    "rewind": CommandEntry(
+        "/rewind [<entry-id|label>]",
+        "_cmd_rewind",
+        "Restore an earlier checkpoint or turn",
+        group="core",
+    ),
+    "undo": CommandEntry(
+        "/undo [<entry-id|label>]",
+        "_cmd_rewind",
+        "Alias for /rewind",
+        group="core",
+        hidden=True,
+        alias_of="rewind",
+    ),
+    "rename": CommandEntry(
+        "/rename <title>",
+        "_cmd_rename",
+        "Rename the current session",
+        group="core",
+        requires_args=True,
+    ),
+    "export": CommandEntry(
+        "/export",
+        "_cmd_export",
+        "Export the transcript as markdown",
+        group="advanced",
+    ),
+    "fork": CommandEntry(
+        "/fork",
+        "_cmd_fork",
+        "Fork the session into a new one",
+        group="advanced",
+    ),
+    "editor": CommandEntry(
+        "/editor",
+        "_cmd_editor",
+        "Edit input in $EDITOR",
+        group="workflow",
+    ),
+    "compact": CommandEntry(
+        "/compact",
+        "_cmd_compact",
+        "Manually compact the session context",
+        group="core",
+    ),
+    "doctor": CommandEntry(
+        "/doctor",
+        "_cmd_doctor",
+        "Run environment diagnostics",
+        group="advanced",
+    ),
+    "audit": CommandEntry(
+        "/audit",
+        "_cmd_audit",
+        "Show session audit log",
+        group="advanced",
+    ),
+    "context": CommandEntry(
+        "/context",
+        "_cmd_context",
+        "Show context-window usage breakdown",
+        group="core",
+    ),
+    "memory": CommandEntry(
+        "/memory [search <query> | add [--global] <slug> <fact...> | "
+        "forget [--global] <slug> | reindex | audit [--fix] | "
+        "review [adopt <id> [--overwrite] | discard <id>] | "
+        "dream [--force | --apply]]",
+        "_cmd_memory",
+        "Show, search, edit, audit, review, consolidate, or rebuild memory",
+        group="workflow",
+        subcommands=(
+            "search",
+            "add",
+            "forget",
+            "reindex",
+            "audit",
+            "review",
+            "dream",
+        ),
+    ),
+    "goal": CommandEntry(
+        "/goal [<objective> | clear | pause | resume | complete | gate <cmd>]",
+        "_cmd_goal",
+        "Set or manage the session goal",
+        group="workflow",
+        subcommands=("clear", "pause", "resume", "complete", "gate"),
+    ),
+    "run": CommandEntry(
+        "/run [pause | resume | cancel]",
+        "_cmd_run",
+        "Show or control the host-level run lifecycle",
+        group="advanced",
+        subcommands=("pause", "resume", "cancel"),
+    ),
+    "compose": CommandEntry(
+        "/compose [<task> | off]",
+        "_cmd_compose",
+        "Switch to/from compose orchestrator mode",
+        group="advanced",
+        subcommands=("off",),
+    ),
+    "task": CommandEntry(
+        "/task [list | add | start | done | abandon | rename] ...",
+        "_cmd_task",
+        "Manage the task tree",
+        group="workflow",
+        subcommands=("list", "add", "start", "done", "abandon", "rename"),
+    ),
+    "subagent": CommandEntry(
+        "/subagent [<name> [model <spec> | on | off] [--project]]",
+        "_cmd_subagent",
+        "View and configure named sub-agent definitions",
+        group="advanced",
+    ),
+    "swarm": CommandEntry(
+        "/swarm [<goal> | status | board | stop]",
+        "_cmd_swarm",
+        "Activate a swarm, or query/stop the active one",
+        group="advanced",
+        requires_args=True,
+        subcommands=("status", "board", "stop"),
+    ),
+    "skills": CommandEntry(
+        "/skills",
+        "_cmd_skills",
+        "List available skills",
+        group="workflow",
+    ),
+    "skill": CommandEntry(
+        "/skill [<enable|disable> <name>]",
+        "_cmd_skill",
+        "Enable or disable a skill",
+        group="workflow",
+        subcommands=("enable", "disable"),
+    ),
+    "reload": CommandEntry(
+        "/reload",
+        "_cmd_reload",
+        "Reload skills, commands, and memory",
+        group="workflow",
+    ),
+    "mcp": CommandEntry(
+        "/mcp [tools [server] | connect|reconnect <name> | disconnect <name> | reload]",
+        "_cmd_mcp",
+        "List, connect, disconnect, or reload MCP servers",
+        group="workflow",
+        subcommands=("tools", "connect", "reconnect", "disconnect", "reload"),
+    ),
+    "feedback": CommandEntry(
+        "/feedback <good|bad> [note] [--hint <h>] [--entry <id>]",
+        "_cmd_feedback",
+        "Record out-of-band feedback for this session",
+        group="advanced",
+        requires_args=True,
+        subcommands=("good", "bad"),
+    ),
+    "stats": CommandEntry(
+        "/stats [session-id|--all]",
+        "_cmd_stats",
+        "Show trace, token, cost, and tool statistics",
+        group="advanced",
+    ),
+    "evolve": CommandEntry(
+        "/evolve <diagnose|list|monitor|run|approve|reject|rollback>",
+        "_cmd_evolve",
+        "Diagnose failures and manage self-iteration proposals",
+        group="advanced",
+        requires_args=True,
+        subcommands=(
+            "diagnose",
+            "list",
+            "monitor",
+            "run",
+            "approve",
+            "reject",
+            "rollback",
+        ),
+    ),
+    "theme": CommandEntry(
+        "/theme [name]",
+        "_cmd_theme",
+        "Show or switch the color theme",
+        group="core",
+        tui_only=True,
+    ),
+    "expand": CommandEntry(
+        "/expand [index]",
+        "_cmd_expand",
+        "Expand the latest tool output",
+        group="advanced",
+        inline_only=True,
+    ),
+    "changelog": CommandEntry(
+        "/changelog",
+        "_cmd_changelog",
+        "Show recent changes",
+        group="advanced",
+    ),
+    "help": CommandEntry(
+        "/help [all | <command>]",
+        "_cmd_help",
+        "Show available commands",
+        group="core",
+    ),
+    "quit": CommandEntry(
+        "/quit",
+        "_cmd_quit",
+        "Quit sake",
+        group="core",
+    ),
+}

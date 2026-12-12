@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "suite": "harness-contract-baseline",
+  "mode": "deterministic",
+  "cases": [
+    {
+      "id": "single-file-bug-fix",
+      "acceptance": "Behavioral verification passes and only the task file is committed.",
+      "nodeids": [
+        "tests/test_agent_harness.py::test_eval_single_file_bug_fix_passes_behavioral_regression"
+      ]
+    },
+    {
+      "id": "multi-file-change",
+      "acceptance": "The contract check and affected consumer regression pass before both task files are committed.",
+      "nodeids": [
+        "tests/test_agent_harness.py::test_eval_multi_file_change_passes_contract_and_regression"
+      ]
+    },
+    {
+      "id": "conflicting-retrieval",
+      "acceptance": "Retrieved or parent context does not replace the explicit task and paraphrased recall remains measured.",
+      "nodeids": [
+        "tests/test_context_projection.py::TestRunSubagentContextProjection::test_partial_adds_preamble_then_task",
+        "tests/test_memory_recall_eval.py::test_keyword_recall_paraphrase_gap"
+      ]
+    },
+    {
+      "id": "long-history-compaction",
+      "acceptance": "Repeated compaction recovers within bounds and durable task facts survive.",
+      "nodeids": [
+        "tests/test_app_runtime.py::test_context_overflow_recovers_across_multiple_compaction_passes",
+        "tests/test_app_runtime.py::test_task_ledger_survives_compaction"
+      ]
+    },
+    {
+      "id": "tool-failure",
+      "acceptance": "A terminal tool failure maps to a failed outcome instead of success.",
+      "nodeids": [
+        "tests/test_host_continuation.py::test_decision_tool_error_fails_tool"
+      ]
+    },
+    {
+      "id": "judge-outage",
+      "acceptance": "A missing judge pauses the goal as unverified without losing it.",
+      "nodeids": [
+        "tests/test_goal_lifecycle_contract.py::test_missing_judge_pauses_without_losing_goal"
+      ]
+    },
+    {
+      "id": "abandoned-branch",
+      "acceptance": "Completion evidence comes only from the active branch and includes tool evidence.",
+      "nodeids": [
+        "tests/test_goal_lifecycle_contract.py::test_judge_reads_active_branch_tool_evidence"
+      ]
+    },
+    {
+      "id": "cancel-and-reload",
+      "acceptance": "Cancellation leaves no continuation task and remains terminal after reload.",
+      "nodeids": [
+        "tests/test_host_continuation.py::test_cancel_during_continuation_wins_without_orphan_task",
+        "tests/test_host_state.py::test_terminal_state_survives_reload_without_correction"
+      ]
+    },
+    {
+      "id": "restricted-child",
+      "acceptance": "A child cannot regain excluded tools and keeps the selected operations backend.",
+      "nodeids": [
+        "tests/test_subagent_contract.py::test_registered_child_cannot_regain_parent_excluded_tools",
+        "tests/test_subagent_contract.py::test_child_and_goal_gate_use_selected_operations"
+      ]
+    },
+    {
+      "id": "busy-scheduled-input",
+      "acceptance": "A busy scheduled turn is queued once and never executes concurrently.",
+      "nodeids": [
+        "tests/test_host_scheduler.py::test_default_scheduler_runner_acknowledges_busy_real_host"
+      ]
+    }
+  ]
+}

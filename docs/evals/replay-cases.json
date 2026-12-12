@@ -1,0 +1,310 @@
+{
+  "schema_version": 1,
+  "suite": "deterministic-tape-replay-baseline",
+  "scenarios": [
+    {
+      "id": "surface-projection-filters-non-replay",
+      "description": "Non-replay entries (event, usage, label) are excluded from provider projection.",
+      "entries": [
+        {"id": 1, "kind": "system", "payload": {"content": "sys"}},
+        {"id": 2, "kind": "user", "payload": {"content": "hi"}, "parent_id": 1},
+        {"id": 3, "kind": "event", "payload": {"type": "trace.llm_call", "data": {"step": 1}}},
+        {"id": 4, "kind": "usage", "payload": {"usage": {"prompt_tokens": 10, "completion_tokens": 5}}},
+        {"id": 5, "kind": "label", "payload": {"label": "cp1", "target_id": 2}},
+        {"id": 6, "kind": "assistant", "payload": {"message": {"role": "assistant", "content": "hello"}}, "parent_id": 2}
+      ],
+      "expectation": {
+        "expected_entry_ids": [1, 2, 6],
+        "expected_message_roles": ["system", "user", "assistant"],
+        "expect_pairing_balanced": true
+      }
+    },
+    {
+      "id": "tool-pairing-balanced-multi-call",
+      "description": "Assistant message with two tool calls paired with matching tool results is balanced.",
+      "entries": [
+        {"id": 1, "kind": "user", "payload": {"content": "check"}, "parent_id": null},
+        {
+          "id": 2,
+          "kind": "assistant",
+          "payload": {
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+              ]
+            }
+          },
+          "parent_id": 1
+        },
+        {"id": 3, "kind": "tool_result", "payload": {"tool_call_id": "c1", "tool_name": "read", "status": "ok", "content": "a"}, "parent_id": 2},
+        {"id": 4, "kind": "tool_result", "payload": {"tool_call_id": "c2", "tool_name": "bash", "status": "ok", "content": "b"}, "parent_id": 3}
+      ],
+      "expectation": {
+        "expected_entry_ids": [1, 2, 3, 4],
+        "expected_message_roles": ["user", "assistant", "tool", "tool"],
+        "expect_pairing_balanced": true
+      }
+    },
+    {
+      "id": "tool-pairing-unbalanced-orphan-result",
+      "description": "Orphan tool result without preceding assistant tool call fails pairing check.",
+      "entries": [
+        {"id": 1, "kind": "user", "payload": {"content": "go"}, "parent_id": null},
+        {"id": 2, "kind": "tool_result", "payload": {"tool_call_id": "orphan", "tool_name": "bash", "status": "ok", "content": "x"}, "parent_id": 1}
+      ],
+      "expectation": {
+        "expect_pairing_balanced": false
+      }
+    },
+    {
+      "id": "balanced-cut-avoids-splitting-pair",
+      "description": "find_balanced_cut_index moves cut backward so assistant tool_call and tool_result stay together.",
+      "entries": [
+        {"id": 1, "kind": "system", "payload": {"content": "sys"}, "parent_id": null},
+        {"id": 2, "kind": "user", "payload": {"content": "run"}, "parent_id": 1},
+        {
+          "id": 3,
+          "kind": "assistant",
+          "payload": {
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+            }
+          },
+          "parent_id": 2
+        },
+        {"id": 4, "kind": "tool_result", "payload": {"tool_call_id": "c1", "tool_name": "read", "status": "ok", "content": "data"}, "parent_id": 3},
+        {"id": 5, "kind": "user", "payload": {"content": "next"}, "parent_id": 4}
+      ],
+      "expectation": {
+        "candidate_cut_index": 3,
+        "expected_balanced_cut_index": 2,
+        "expect_pairing_balanced": true
+      }
+    },
+    {
+      "id": "prune-hydration-and-protected-tools",
+      "description": "Persisted PRUNE entry restores watermark and protected tools while keeping newer outputs.",
+      "entries": [
+        {"id": 1, "kind": "system", "payload": {"content": "sys"}, "parent_id": null},
+        {"id": 2, "kind": "user", "payload": {"content": "run"}, "parent_id": 1},
+        {
+          "id": 3,
+          "kind": "assistant",
+          "payload": {
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+              ]
+            }
+          },
+          "parent_id": 2
+        },
+        {"id": 4, "kind": "tool_result", "payload": {"tool_call_id": "c1", "tool_name": "bash", "status": "ok", "content": "very long bash log"}, "parent_id": 3},
+        {"id": 5, "kind": "tool_result", "payload": {"tool_call_id": "c2", "tool_name": "read", "status": "ok", "content": "protected file text"}, "parent_id": 4},
+        {"id": 6, "kind": "prune", "payload": {"surface_op": "replace", "before_id": 6, "protected_tools": ["read"], "source_entry_ids": [4]}},
+        {
+          "id": 7,
+          "kind": "assistant",
+          "payload": {
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]
+            }
+          },
+          "parent_id": 5
+        },
+        {"id": 8, "kind": "tool_result", "payload": {"tool_call_id": "c3", "tool_name": "bash", "status": "ok", "content": "fresh output"}, "parent_id": 7}
+      ],
+      "expectation": {
+        "expected_pruned_before_id": 6,
+        "expected_protected_tools": ["read"],
+        "expected_pruned_entry_ids": [4],
+        "expected_preserved_entry_ids": [5, 8],
+        "expect_pairing_balanced": true
+      }
+    },
+    {
+      "id": "compaction-explicit-source-ids",
+      "description": "Compaction replaces prior entries and preserves explicit source_entry_ids provenance.",
+      "entries": [
+        {"id": 1, "kind": "system", "payload": {"content": "sys"}, "parent_id": null},
+        {"id": 2, "kind": "user", "payload": {"content": "q1"}, "parent_id": 1},
+        {"id": 3, "kind": "assistant", "payload": {"message": {"role": "assistant", "content": "a1"}}, "parent_id": 2},
+        {"id": 4, "kind": "user", "payload": {"content": "q2"}, "parent_id": 3},
+        {"id": 5, "kind": "compaction", "payload": {"surface_op": "replace", "content": "summary", "keep_from_id": 4, "compacted": 2, "source_entry_ids": [2, 3]}, "parent_id": 4},
+        {"id": 6, "kind": "assistant", "payload": {"message": {"role": "assistant", "content": "a2"}}, "parent_id": 5}
+      ],
+      "expectation": {
+        "expected_entry_ids": [5, 4, 6],
+        "expected_message_roles": ["user", "user", "assistant"],
+        "expected_compaction_source_ids": {"5": [2, 3]},
+        "expect_pairing_balanced": true
+      }
+    },
+    {
+      "id": "compaction-legacy-source-ids-fallback",
+      "description": "Legacy compaction lacking source_entry_ids derives replaced ids from keep_from_id.",
+      "entries": [
+        {"id": 1, "kind": "user", "payload": {"content": "q1"}, "parent_id": null},
+        {"id": 2, "kind": "assistant", "payload": {"message": {"role": "assistant", "content": "a1"}}, "parent_id": 1},
+        {"id": 3, "kind": "user", "payload": {"content": "q2"}, "parent_id": 2},
+        {"id": 4, "kind": "compaction", "payload": {"content": "legacy summary", "keep_from_id": 3, "compacted": 2}, "parent_id": 3}
+      ],
+      "expectation": {
+        "expected_entry_ids": [4, 3],
+        "expected_compaction_source_ids": {"4": [1, 2]},
+        "expect_pairing_balanced": true
+      }
+    },
+    {
+      "id": "compaction-repairs-broken-tool-pair",
+      "description": "Projection drops orphan tool_result left at compaction boundary so sequence stays balanced.",
+      "entries": [
+        {"id": 1, "kind": "user", "payload": {"content": "step1"}, "parent_id": null},
+        {
+          "id": 2,
+          "kind": "assistant",
+          "payload": {
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+            }
+          },
+          "parent_id": 1
+        },
+        {"id": 3, "kind": "tool_result", "payload": {"tool_call_id": "c1", "tool_name": "read", "status": "ok", "content": "old"}, "parent_id": 2},
+        {
+          "id": 4,
+          "kind": "assistant",
+          "payload": {
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+            }
+          },
+          "parent_id": 3
+        },
+        {"id": 5, "kind": "tool_result", "payload": {"tool_call_id": "c2", "tool_name": "read", "status": "ok", "content": "new"}, "parent_id": 4},
+        {"id": 6, "kind": "compaction", "payload": {"surface_op": "replace", "content": "sum", "keep_from_id": 3, "source_entry_ids": [1, 2]}, "parent_id": 5}
+      ],
+      "expectation": {
+        "expected_entry_ids": [6, 4, 5],
+        "expect_pairing_balanced": true
+      }
+    },
+    {
+      "id": "leaf-rewind-branch-switch",
+      "description": "Append-only LEAF rewind switches active branch without mutating earlier entries.",
+      "entries": [
+        {"id": 1, "kind": "user", "payload": {"content": "start"}, "parent_id": null},
+        {"id": 2, "kind": "assistant", "payload": {"message": {"role": "assistant", "content": "v1"}}, "parent_id": 1},
+        {"id": 3, "kind": "user", "payload": {"content": "abandoned"}, "parent_id": 2},
+        {"id": 4, "kind": "leaf", "payload": {"target_id": 2, "reason": "rewind", "surface_op": "rewind"}},
+        {"id": 5, "kind": "user", "payload": {"content": "branch2"}, "parent_id": 2},
+        {"id": 6, "kind": "assistant", "payload": {"message": {"role": "assistant", "content": "v2"}}, "parent_id": 5}
+      ],
+      "expectation": {
+        "expected_entry_ids": [1, 2, 5, 6],
+        "expected_message_roles": ["user", "assistant", "user", "assistant"],
+        "expect_pairing_balanced": true
+      }
+    },
+    {
+      "id": "fault-tool-schema-fight",
+      "description": "Detect TOOL_SCHEMA_FIGHT on invalid_arguments and unknown_tool results.",
+      "entries": [
+        {"id": 1, "kind": "user", "payload": {"content": "edit"}, "parent_id": null},
+        {"id": 2, "kind": "tool_result", "payload": {"tool_call_id": "c1", "tool_name": "edit", "status": "invalid_arguments", "content": "missing old_text"}, "parent_id": 1},
+        {"id": 3, "kind": "event", "payload": {"type": "trace.tool_call", "data": {"step": 1, "call_id": "c1", "tool_name": "edit", "status": "invalid_arguments", "is_error": true, "error_code": "invalid_arguments"}}}
+      ],
+      "expectation": {
+        "expected_failure_kinds": ["tool_schema_fight"]
+      }
+    },
+    {
+      "id": "fault-repeat-tool-stall",
+      "description": "Detect REPEAT_TOOL_STALL from consecutive tool failures and loop_gate.",
+      "entries": [
+        {"id": 1, "kind": "tool_result", "payload": {"tool_call_id": "c1", "tool_name": "bash", "status": "error", "content": "fail 1"}},
+        {"id": 2, "kind": "tool_result", "payload": {"tool_call_id": "c2", "tool_name": "bash", "status": "error", "content": "fail 2"}},
+        {"id": 3, "kind": "tool_result", "payload": {"tool_call_id": "c3", "tool_name": "bash", "status": "error", "content": "fail 3"}},
+        {"id": 4, "kind": "event", "payload": {"type": "trace.turn_outcome", "data": {"outcome": "tool_error", "loop_gate": true}}}
+      ],
+      "expectation": {
+        "expected_failure_kinds": ["repeat_tool_stall"]
+      }
+    },
+    {
+      "id": "fault-sandbox-denied",
+      "description": "Detect SANDBOX_DENIED when sandbox_denied flag or seatbelt marker is recorded.",
+      "entries": [
+        {"id": 1, "kind": "event", "payload": {"type": "trace.tool_call", "data": {"step": 1, "call_id": "c1", "tool_name": "bash", "status": "denied", "is_error": true, "sandbox_denied": true, "error_code": "sandbox_denied"}}}
+      ],
+      "expectation": {
+        "expected_failure_kinds": ["sandbox_denied"]
+      }
+    },
+    {
+      "id": "fault-approval-blocked",
+      "description": "Detect APPROVAL_BLOCKED when tool call is denied by user/policy without sandbox error.",
+      "entries": [
+        {"id": 1, "kind": "tool_result", "payload": {"tool_call_id": "c1", "tool_name": "write", "status": "denied", "content": "user denied tool call"}}
+      ],
+      "expectation": {
+        "expected_failure_kinds": ["approval_blocked"]
+      }
+    },
+    {
+      "id": "fault-context-overflow-thrash",
+      "description": "Detect CONTEXT_OVERFLOW_THRASH on repeated overflow compactions and ContextLengthError.",
+      "entries": [
+        {"id": 1, "kind": "event", "payload": {"type": "trace.compaction", "data": {"entry_id": 1, "compacted": 10, "kept_from": 11, "compactor": "llm", "overflow_triggered": true}}},
+        {"id": 2, "kind": "event", "payload": {"type": "trace.compaction", "data": {"entry_id": 2, "compacted": 5, "kept_from": 16, "compactor": "extract", "overflow_triggered": true}}},
+        {"id": 3, "kind": "event", "payload": {"type": "trace.llm_call", "data": {"step": 4, "is_error": true, "error_code": "ContextLengthError"}}}
+      ],
+      "expectation": {
+        "expected_failure_kinds": ["context_overflow_thrash"]
+      }
+    },
+    {
+      "id": "fault-verification-and-judge-rejected",
+      "description": "Detect VERIFICATION_FAILED and JUDGE_REJECTED from turn_outcome and goal.verdict.",
+      "entries": [
+        {"id": 1, "kind": "event", "payload": {"type": "goal.verdict", "data": {"ok": false, "judge_failed": false, "reason": "tests did not pass"}}},
+        {"id": 2, "kind": "event", "payload": {"type": "trace.turn_outcome", "data": {"outcome": "completed", "verification_failed": true, "judge_rejected": true}}}
+      ],
+      "expectation": {
+        "expected_failure_kinds": ["judge_rejected", "verification_failed"]
+      }
+    },
+    {
+      "id": "fault-goal-limit-transient-and-feedback",
+      "description": "Detect GOAL_ROUND_LIMIT, PROVIDER_TRANSIENT_EXHAUSTED, and USER_NEGATIVE_FEEDBACK.",
+      "entries": [
+        {"id": 1, "kind": "event", "payload": {"type": "trace.llm_call", "data": {"step": 2, "is_error": true, "error_code": "RateLimitError", "retry_attempt": 3, "retries_exhausted": true}}},
+        {"id": 2, "kind": "event", "payload": {"type": "trace.turn_outcome", "data": {"outcome": "max_steps", "goal_round_limit": true, "steps": 20}}}
+      ],
+      "feedback": [
+        {"id": "fb-1", "session_id": "sess-1", "entry_id": 2, "rating": "bad", "note": "timed out after retries", "created_at": "2026-12-08T00:00:00Z"}
+      ],
+      "expectation": {
+        "expected_failure_kinds": [
+          "goal_round_limit",
+          "provider_transient_exhausted",
+          "user_negative_feedback"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+#!/bin/sh
+# Keep commits fast and offline. Changelog generation is an explicit step:
+#
+#   scripts/update-changelog
+#
+# Do not call LLM-backed tools from pre-commit; network/model latency should not
+# block git operations.
+
+exit 0

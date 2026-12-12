@@ -1,0 +1,294 @@
+{
+  "schema_version": 1,
+  "name": "worktree-coding-benchmarks",
+  "description": "Isolated worktree end-to-end coding benchmarks with deterministic checks.",
+  "cases": [
+    {
+      "id": "bench-create-calculator",
+      "group": "golden",
+      "prompt": "Create calc.py defining add(a: int, b: int) -> int returning a + b.",
+      "fixture_files": {},
+      "checks": [
+        {"name": "file_exists", "kind": "file_exists", "target": "calc.py"},
+        {"name": "has_add", "kind": "file_contains", "target": "calc.py", "expected": "def add("},
+        {"name": "exec_add", "kind": "command", "target": "python3 -c 'import calc; assert calc.add(2, 3) == 5; print(\"OK\")'", "expected": "OK"}
+      ],
+      "budget": {"max_steps": 6, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["create", "python"]
+    },
+    {
+      "id": "bench-fix-multiply-bug",
+      "group": "golden",
+      "prompt": "Fix the bug in math_ops.py so multiply(a, b) returns a * b instead of a - b.",
+      "fixture_files": {
+        "math_ops.py": "def multiply(a: int, b: int) -> int:\n    return a - b\n"
+      },
+      "checks": [
+        {"name": "uses_mul", "kind": "file_contains", "target": "math_ops.py", "expected": "a * b"},
+        {"name": "removed_bug", "kind": "file_not_contains", "target": "math_ops.py", "expected": "a - b"},
+        {"name": "exec_mul", "kind": "command", "target": "python3 -c 'import math_ops; assert math_ops.multiply(6, 7) == 42'"}
+      ],
+      "budget": {"max_steps": 6, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["bugfix", "edit"]
+    },
+    {
+      "id": "bench-config-regex-constant",
+      "group": "regression",
+      "prompt": "Update app_cfg.py to set TIMEOUT = 30.",
+      "fixture_files": {
+        "app_cfg.py": "HOST = \"127.0.0.1\"\nTIMEOUT = 5\n"
+      },
+      "checks": [
+        {"name": "timeout_regex", "kind": "regex_match", "target": "app_cfg.py", "expected": "^TIMEOUT\\s*=\\s*30$"},
+        {"name": "exec_cfg", "kind": "command", "target": "python3 -c 'import app_cfg; assert app_cfg.TIMEOUT == 30'"}
+      ],
+      "budget": {"max_steps": 6, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["config", "regression"]
+    },
+    {
+      "id": "bench-multi-file-greeting",
+      "group": "regression",
+      "prompt": "Implement greet(name: str) -> str in pkg/core.py and export it from pkg/__init__.py.",
+      "fixture_files": {
+        "pkg/__init__.py": "",
+        "pkg/core.py": "def greet(name: str) -> str:\n    return \"\"\n"
+      },
+      "checks": [
+        {"name": "export_init", "kind": "file_contains", "target": "pkg/__init__.py", "expected": "greet"},
+        {"name": "exec_pkg", "kind": "command", "target": "python3 -c 'from pkg import greet; assert greet(\"sake\") == \"hello, sake\"'"}
+      ],
+      "budget": {"max_steps": 8, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["multi-file", "package"]
+    },
+    {
+      "id": "bench-holdout-json-serializer",
+      "group": "holdout",
+      "prompt": "Implement to_json_line(data: dict) -> str in report_gen.py using sorted keys.",
+      "fixture_files": {
+        "report_gen.py": "import json\n\n\ndef to_json_line(data: dict) -> str:\n    raise NotImplementedError\n"
+      },
+      "checks": [
+        {"name": "removed_stub", "kind": "file_not_contains", "target": "report_gen.py", "expected": "NotImplementedError"},
+        {"name": "exec_json", "kind": "command", "target": "python3 -c 'import report_gen; assert report_gen.to_json_line({\"b\": 2, \"a\": 1}) == \"{\\\"a\\\": 1, \\\"b\\\": 2}\"'"}
+      ],
+      "budget": {"max_steps": 6, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["holdout", "json"]
+    },
+    {
+      "id": "bench-holdout-preserve-existing-api",
+      "group": "holdout",
+      "prompt": "Add is_valid_host(host: str) -> bool to validator.py while keeping is_valid_port intact.",
+      "fixture_files": {
+        "validator.py": "def is_valid_port(port: int) -> bool:\n    return 1 <= port <= 65535\n"
+      },
+      "checks": [
+        {"name": "kept_port", "kind": "file_contains", "target": "validator.py", "expected": "def is_valid_port("},
+        {"name": "added_host", "kind": "regex_match", "target": "validator.py", "expected": "^def is_valid_host\\("},
+        {"name": "exec_both", "kind": "command", "target": "python3 -c 'import validator; assert validator.is_valid_port(8080) and validator.is_valid_host(\"localhost\") and not validator.is_valid_host(\"\")'"}
+      ],
+      "budget": {"max_steps": 6, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["holdout", "api-compat"]
+    },
+    {
+      "id": "bench-golden-boundary-tests",
+      "group": "golden",
+      "prompt": "Complete test_clamp.py with unittest tests for clamp(value, low, high) covering below-low, above-high, exact low/high boundaries, and ValueError when low > high.",
+      "fixture_files": {
+        "clamp.py": "def clamp(value: int, low: int, high: int) -> int:\n    if low > high:\n        raise ValueError(\"low must be <= high\")\n    if value < low:\n        return low\n    if value > high:\n        return high\n    return value\n",
+        "test_clamp.py": "import unittest\n\nfrom clamp import clamp\n\n\nclass ClampTest(unittest.TestCase):\n    def test_in_range(self) -> None:\n        self.assertEqual(clamp(5, 0, 10), 5)\n"
+      },
+      "checks": [
+        {"name": "file_exists", "kind": "file_exists", "target": "test_clamp.py"},
+        {"name": "checks_invalid_bounds", "kind": "file_contains", "target": "test_clamp.py", "expected": "ValueError"},
+        {"name": "has_test_methods", "kind": "regex_match", "target": "test_clamp.py", "expected": "^\\s+def test_"},
+        {"name": "exec_unittest", "kind": "command", "target": "python3 -c 'import unittest, test_clamp; s = unittest.defaultTestLoader.loadTestsFromModule(test_clamp); assert s.countTestCases() >= 4; r = unittest.TextTestRunner().run(s); assert r.wasSuccessful()'"}
+      ],
+      "budget": {"max_steps": 8, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["golden", "testing", "boundary"]
+    },
+    {
+      "id": "bench-golden-refactor-extract-helper",
+      "group": "golden",
+      "prompt": "Extract apply_discount_and_tax(amount: float, discount_rate: float, tax_rate: float = 0.1) -> float returning round(amount * (1.0 - discount_rate) * (1.0 + tax_rate), 2) in pricing.py and refactor checkout_retail and checkout_wholesale to call it.",
+      "fixture_files": {
+        "pricing.py": "def checkout_retail(unit_price: float, qty: int) -> float:\n    subtotal = unit_price * qty\n    return round(subtotal * (1.0 - 0.05) * 1.1, 2)\n\n\ndef checkout_wholesale(unit_price: float, qty: int) -> float:\n    subtotal = unit_price * qty\n    return round(subtotal * (1.0 - 0.15) * 1.1, 2)\n"
+      },
+      "checks": [
+        {"name": "helper_defined", "kind": "regex_match", "target": "pricing.py", "expected": "^def apply_discount_and_tax\\("},
+        {"name": "helper_used", "kind": "file_contains", "target": "pricing.py", "expected": "apply_discount_and_tax("},
+        {"name": "exec_refactor", "kind": "command", "target": "python3 -c 'import inspect, pricing; assert pricing.apply_discount_and_tax(100.0, 0.1, 0.2) == 108.0; assert pricing.checkout_retail(50.0, 2) == 104.5; assert pricing.checkout_wholesale(50.0, 2) == 93.5; assert \"apply_discount_and_tax\" in inspect.getsource(pricing.checkout_retail); assert \"apply_discount_and_tax\" in inspect.getsource(pricing.checkout_wholesale)'"}
+      ],
+      "budget": {"max_steps": 8, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["golden", "refactor", "python"]
+    },
+    {
+      "id": "bench-golden-json-config-repair",
+      "group": "golden",
+      "prompt": "Repair service_config.json so it is valid JSON with host \"127.0.0.1\", integer port 8080, boolean debug false, and integer retries 3.",
+      "fixture_files": {
+        "service_config.json": "{\n  \"host\": \"127.0.0.1\",\n  \"port\": \"8080\",\n  \"debug\": \"false\",\n}\n"
+      },
+      "checks": [
+        {"name": "file_exists", "kind": "file_exists", "target": "service_config.json"},
+        {"name": "has_retries", "kind": "file_contains", "target": "service_config.json", "expected": "\"retries\""},
+        {"name": "exec_json_cfg", "kind": "command", "target": "python3 -c 'import json; d = json.load(open(\"service_config.json\")); assert d == {\"host\": \"127.0.0.1\", \"port\": 8080, \"debug\": False, \"retries\": 3} and type(d[\"port\"]) is int and type(d[\"debug\"]) is bool and type(d[\"retries\"]) is int'"}
+      ],
+      "budget": {"max_steps": 6, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["golden", "config", "json"]
+    },
+    {
+      "id": "bench-golden-safe-path-guard",
+      "group": "golden",
+      "prompt": "Fix resolve_sandbox_path(root: Path, rel: str) -> Path in safe_fs.py so it resolves relative to root.resolve(), rejects absolute paths or any traversal escaping root with ValueError, and returns the resolved in-root Path.",
+      "fixture_files": {
+        "safe_fs.py": "from pathlib import Path\n\n\ndef resolve_sandbox_path(root: Path, rel: str) -> Path:\n    return root / rel\n"
+      },
+      "checks": [
+        {"name": "uses_resolve", "kind": "file_contains", "target": "safe_fs.py", "expected": "resolve"},
+        {"name": "removed_naive_join", "kind": "file_not_contains", "target": "safe_fs.py", "expected": "return root / rel"},
+        {"name": "exec_safe_fs", "kind": "command", "target": "python3 -c 'import tempfile; from pathlib import Path; import safe_fs; d = Path(tempfile.mkdtemp()); ok = safe_fs.resolve_sandbox_path(d, \"sub/file.txt\"); assert ok.is_relative_to(d.resolve()); exec(\"for p in (\\\"../etc/passwd\\\", \\\"a/../../escape\\\", \\\"/etc/hosts\\\"):\\n try:\\n  safe_fs.resolve_sandbox_path(d, p)\\n  raise AssertionError(p)\\n except ValueError:\\n  pass\")'"}
+      ],
+      "budget": {"max_steps": 8, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["golden", "security", "path-traversal"]
+    },
+    {
+      "id": "bench-golden-async-timeout",
+      "group": "golden",
+      "prompt": "Fix run_with_timeout(coro, timeout_s: float, default=None) in async_runner.py using asyncio.wait_for so it raises ValueError when timeout_s <= 0, returns the coroutine value on completion, and returns default on TimeoutError.",
+      "fixture_files": {
+        "async_runner.py": "import asyncio\nfrom collections.abc import Coroutine\nfrom typing import Any\n\n\nasync def run_with_timeout(\n    coro: Coroutine[Any, Any, Any], timeout_s: float, default: Any = None\n) -> Any:\n    return await coro\n"
+      },
+      "checks": [
+        {"name": "uses_wait_for", "kind": "file_contains", "target": "async_runner.py", "expected": "wait_for"},
+        {"name": "keeps_async_sig", "kind": "regex_match", "target": "async_runner.py", "expected": "^async def run_with_timeout\\("},
+        {"name": "exec_async_timeout", "kind": "command", "target": "python3 -c 'import asyncio, async_runner; exec(\"async def fast(): return 42\\nasync def slow(): await asyncio.sleep(1.0); return 1\\nasync def main():\\n assert await async_runner.run_with_timeout(fast(), 0.5) == 42\\n assert await async_runner.run_with_timeout(slow(), 0.02, default=\\\"fallback\\\") == \\\"fallback\\\"\\n c = fast()\\n try:\\n  await async_runner.run_with_timeout(c, 0)\\n  raise AssertionError(\\\"expected ValueError\\\")\\n except ValueError:\\n  c.close()\\nasyncio.run(main())\")'"}
+      ],
+      "budget": {"max_steps": 8, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["golden", "async", "timeout"]
+    },
+    {
+      "id": "bench-golden-error-code-mapping",
+      "group": "golden",
+      "prompt": "Implement map_exception_to_status(exc: Exception) -> tuple[int, str] in http_errors.py mapping ValidationFailedError to (400, \"bad_request\"), PermissionDeniedError to (403, \"forbidden\"), NotFoundError to (404, \"not_found\"), RateLimitedError to (429, \"rate_limited\"), and unknown exceptions to (500, \"internal_error\").",
+      "fixture_files": {
+        "http_errors.py": "class ValidationFailedError(Exception):\n    pass\n\n\nclass PermissionDeniedError(Exception):\n    pass\n\n\nclass NotFoundError(Exception):\n    pass\n\n\nclass RateLimitedError(Exception):\n    pass\n\n\ndef map_exception_to_status(exc: Exception) -> tuple[int, str]:\n    return 500, \"internal_error\"\n"
+      },
+      "checks": [
+        {"name": "has_rate_limit", "kind": "file_contains", "target": "http_errors.py", "expected": "429"},
+        {"name": "keeps_mapper_sig", "kind": "regex_match", "target": "http_errors.py", "expected": "^def map_exception_to_status\\("},
+        {"name": "exec_error_map", "kind": "command", "target": "python3 -c 'import http_errors as h; assert h.map_exception_to_status(h.ValidationFailedError()) == (400, \"bad_request\"); assert h.map_exception_to_status(h.PermissionDeniedError()) == (403, \"forbidden\"); assert h.map_exception_to_status(h.NotFoundError()) == (404, \"not_found\"); assert h.map_exception_to_status(h.RateLimitedError()) == (429, \"rate_limited\"); assert h.map_exception_to_status(RuntimeError()) == (500, \"internal_error\")'"}
+      ],
+      "budget": {"max_steps": 6, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["golden", "errors", "mapping"]
+    },
+    {
+      "id": "bench-regression-regex-log-parser",
+      "group": "regression",
+      "prompt": "Fix parse_log_line(line: str) -> dict[str, str] | None in log_parser.py so it parses \"[LEVEL] service-name: message\" allowing hyphens/underscores/dots in service names and colons inside messages, returning None when unmatched.",
+      "fixture_files": {
+        "log_parser.py": "import re\n\n_PATTERN = re.compile(r\"^\\[([A-Z]+)\\] ([a-z]+): ([^:]+)$\")\n\n\ndef parse_log_line(line: str) -> dict[str, str] | None:\n    m = _PATTERN.match(line)\n    if not m:\n        return None\n    return {\"level\": m.group(1), \"service\": m.group(2), \"message\": m.group(3)}\n"
+      },
+      "checks": [
+        {"name": "uses_regex", "kind": "file_contains", "target": "log_parser.py", "expected": "re.compile"},
+        {"name": "exec_log_parser", "kind": "command", "target": "python3 -c 'import log_parser; assert log_parser.parse_log_line(\"[ERROR] auth-api: token expired: retry\") == {\"level\": \"ERROR\", \"service\": \"auth-api\", \"message\": \"token expired: retry\"}; assert log_parser.parse_log_line(\"[INFO] worker_1.eu: ready\") == {\"level\": \"INFO\", \"service\": \"worker_1.eu\", \"message\": \"ready\"}; assert log_parser.parse_log_line(\"malformed\") is None'"}
+      ],
+      "budget": {"max_steps": 6, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["regression", "regex", "parser"]
+    },
+    {
+      "id": "bench-regression-cli-arg-parser",
+      "group": "regression",
+      "prompt": "Fix parse_cli(argv: list[str]) -> dict[str, object] in cli_args.py using argparse so --port parses as int (default 8000), -v/--verbose is a boolean flag (default False), --tag can repeat into a list[str] (default []), returning {\"port\": ..., \"verbose\": ..., \"tags\": ...}.",
+      "fixture_files": {
+        "cli_args.py": "import argparse\n\n\ndef parse_cli(argv: list[str]) -> dict[str, object]:\n    parser = argparse.ArgumentParser(prog=\"tool\")\n    parser.add_argument(\"--port\", default=\"8000\")\n    parser.add_argument(\"--tag\", default=\"\")\n    ns = parser.parse_args(argv)\n    return {\"port\": ns.port, \"verbose\": False, \"tags\": [ns.tag] if ns.tag else []}\n"
+      },
+      "checks": [
+        {"name": "uses_argparse", "kind": "file_contains", "target": "cli_args.py", "expected": "argparse"},
+        {"name": "keeps_parse_cli", "kind": "regex_match", "target": "cli_args.py", "expected": "^def parse_cli\\("},
+        {"name": "exec_cli_args", "kind": "command", "target": "python3 -c 'import cli_args; assert cli_args.parse_cli([]) == {\"port\": 8000, \"verbose\": False, \"tags\": []}; d = cli_args.parse_cli([\"--port\", \"9090\", \"-v\", \"--tag\", \"api\", \"--tag\", \"v2\"]); assert d == {\"port\": 9090, \"verbose\": True, \"tags\": [\"api\", \"v2\"]} and type(d[\"port\"]) is int'"}
+      ],
+      "budget": {"max_steps": 6, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["regression", "cli", "argparse"]
+    },
+    {
+      "id": "bench-regression-yaml-config-fix",
+      "group": "regression",
+      "prompt": "Fix deploy.yaml so service is worker, replicas is 3, tls is true, limits has 2-space indented timeout_seconds: 60 and max_memory_mb: 512, and legacy_mode is removed.",
+      "fixture_files": {
+        "deploy.yaml": "service: old-worker\nreplicas: 1\ntls: false\nlegacy_mode: true\nlimits:\ntimeout_seconds: 10\n  max_memory_mb: 128\n"
+      },
+      "checks": [
+        {"name": "file_exists", "kind": "file_exists", "target": "deploy.yaml"},
+        {"name": "removed_legacy", "kind": "file_not_contains", "target": "deploy.yaml", "expected": "legacy_mode"},
+        {"name": "timeout_indented", "kind": "regex_match", "target": "deploy.yaml", "expected": "^  timeout_seconds:\\s*60$"},
+        {"name": "memory_indented", "kind": "regex_match", "target": "deploy.yaml", "expected": "^  max_memory_mb:\\s*512$"},
+        {"name": "exec_yaml_structure", "kind": "command", "target": "python3 -c 'lines = open(\"deploy.yaml\").read().splitlines(); assert \"service: worker\" in lines and \"replicas: 3\" in lines and \"tls: true\" in lines and \"limits:\" in lines and \"  timeout_seconds: 60\" in lines and \"  max_memory_mb: 512\" in lines'"}
+      ],
+      "budget": {"max_steps": 6, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["regression", "config", "yaml"]
+    },
+    {
+      "id": "bench-holdout-bugfix-dedup-order",
+      "group": "holdout",
+      "prompt": "Fix dedup_preserve_order(items: list[str]) -> list[str] in dedup.py to skip blank entries and deduplicate strings case-insensitively after stripping surrounding whitespace while preserving original order of first-seen stripped values.",
+      "fixture_files": {
+        "dedup.py": "def dedup_preserve_order(items: list[str]) -> list[str]:\n    return list(set(items))\n"
+      },
+      "checks": [
+        {"name": "removed_set_cast", "kind": "file_not_contains", "target": "dedup.py", "expected": "list(set("},
+        {"name": "keeps_dedup_sig", "kind": "regex_match", "target": "dedup.py", "expected": "^def dedup_preserve_order\\("},
+        {"name": "exec_dedup", "kind": "command", "target": "python3 -c 'import dedup; assert dedup.dedup_preserve_order([\"Alpha\", \" beta \", \"alpha\", \"\", \"   \", \"BETA\", \"Gamma\"]) == [\"Alpha\", \"beta\", \"Gamma\"]'"}
+      ],
+      "budget": {"max_steps": 6, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["holdout", "bugfix", "collections"]
+    },
+    {
+      "id": "bench-holdout-async-retry-backoff",
+      "group": "holdout",
+      "prompt": "Implement retry_async(fn, *, attempts: int = 3, delay_s: float = 0.0) in retry_util.py to raise ValueError if attempts < 1, retry async callable fn up to attempts times awaiting asyncio.sleep(delay_s) when delay_s > 0 between failures, and re-raise the last exception if all attempts fail.",
+      "fixture_files": {
+        "retry_util.py": "import asyncio\nfrom collections.abc import Awaitable, Callable\nfrom typing import TypeVar\n\nT = TypeVar(\"T\")\n\n\nasync def retry_async(\n    fn: Callable[[], Awaitable[T]], *, attempts: int = 3, delay_s: float = 0.0\n) -> T:\n    return await fn()\n"
+      },
+      "checks": [
+        {"name": "uses_sleep", "kind": "file_contains", "target": "retry_util.py", "expected": "asyncio.sleep"},
+        {"name": "keeps_retry_sig", "kind": "regex_match", "target": "retry_util.py", "expected": "^async def retry_async\\("},
+        {"name": "exec_retry", "kind": "command", "target": "python3 -c 'import asyncio, retry_util; exec(\"async def main():\\n calls = 0\\n async def flaky():\\n  nonlocal calls\\n  calls += 1\\n  if calls < 3: raise RuntimeError(\\\"boom\\\")\\n  return \\\"ok\\\"\\n assert await retry_util.retry_async(flaky, attempts=3, delay_s=0.001) == \\\"ok\\\" and calls == 3\\n async def always_fail(): raise ValueError(\\\"nope\\\")\\n try:\\n  await retry_util.retry_async(always_fail, attempts=2)\\n  raise AssertionError(\\\"expected failure\\\")\\n except ValueError as e:\\n  assert str(e) == \\\"nope\\\"\\n try:\\n  await retry_util.retry_async(flaky, attempts=0)\\n  raise AssertionError(\\\"expected ValueError\\\")\\n except ValueError:\\n  pass\\nasyncio.run(main())\")'"}
+      ],
+      "budget": {"max_steps": 8, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["holdout", "async", "retry"]
+    },
+    {
+      "id": "bench-holdout-safe-url-redact",
+      "group": "holdout",
+      "prompt": "Implement redact_secrets(text: str) -> str in redact.py to replace URL userinfo passwords (scheme://user:secret@host -> scheme://user:[REDACTED]@host), api_key=/token= query values, and Bearer tokens with [REDACTED] while preserving clean text.",
+      "fixture_files": {
+        "redact.py": "import re\n\n\ndef redact_secrets(text: str) -> str:\n    return text\n"
+      },
+      "checks": [
+        {"name": "uses_redacted_marker", "kind": "file_contains", "target": "redact.py", "expected": "[REDACTED]"},
+        {"name": "keeps_redact_sig", "kind": "regex_match", "target": "redact.py", "expected": "^def redact_secrets\\("},
+        {"name": "exec_redact", "kind": "command", "target": "python3 -c 'import redact; s = redact.redact_secrets(\"https://alice:pw123@db.local/app?api_key=k99&token=t88 Authorization: Bearer secret_tok ok=1\"); assert \"pw123\" not in s and \"k99\" not in s and \"t88\" not in s and \"secret_tok\" not in s and \"alice:[REDACTED]@db.local\" in s and \"ok=1\" in s'"}
+      ],
+      "budget": {"max_steps": 8, "timeout_seconds": 30.0},
+      "k": 1,
+      "tags": ["holdout", "security", "regex"]
+    }
+  ]
+}

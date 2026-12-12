@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Virtual environments
+.venv/
+
+# Build artifacts (scripts/install-global writes wheels here)
+dist/
+
+# Secrets / local config
+.env
+
+# OS & editor artifacts
+.DS_Store
+
+# Tooling caches
+.serena/
+.mypy_cache/
+.crew/
+.claude/
+.codegraph/
+
+# Local agent/work notes
+.works/
+.mybot/
+
+# Local runtime state: session tapes, memory runs, ephemeral tool-output
+# overflow spill (see runtime/executor.py _stash_overflow). Whole dir is
+# machine-local and must never be committed.
+.sake/
+
+# Local session/process state: cross-session handoff (HANDOFF.md) and the
+# archive tier (.handoffs/) are single-owner process notes, not repo truth.
+# See docs/PROCESS.md for the handoff workflow.
+HANDOFF.md
+.handoffs/

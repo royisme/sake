@@ -1,0 +1,95 @@
+[project]
+name = "sake"
+version = "0.1.0"
+description = "Asynchronous, multi-provider terminal coding agent with cache-safe memory and composable extensions."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+keywords = ["ai", "agent", "coding-agent", "cli", "tui", "textual", "mcp"]
+dependencies = [
+    "agent-client-protocol>=0.10,<1.2",
+    "anthropic>=0.109.2",
+    "google-genai>=2.8.0",
+    "httpx>=0.27",
+    "openai>=2.41.1",
+    "prompt-toolkit>=3.0.48",
+    "pydantic>=2.13.4",
+    "textual>=0.89.1",
+    "typer>=0.15.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/royisme/sake"
+Repository = "https://github.com/royisme/sake"
+Issues = "https://github.com/royisme/sake/issues"
+
+# Native C++ build (opt-in). Without it, memory recall falls back to the
+# pure-Python keyword index (see sake.agent.memory.index).
+[project.optional-dependencies]
+recall = ["zvec>=0.5.0"]
+
+[project.scripts]
+sake = "sake.cli:main"
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.410",
+    "pytest>=8.3.4",
+    "pytest-asyncio>=0.25.0",
+    "pytest-cov>=6.0.0",
+    "ruff>=0.8.4",
+    "zvec>=0.5.0",  # exercise the zvec recall path in tests
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sake"]
+# Hatchling's default file selection ships package data (JSON/MD/TOML)
+# alongside .py under `packages`, so no force-include is needed — and
+# force-including a path already selected by default fails the build
+# ("second file added at same path", e.g. sake/profiles/reviewer/*).
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "I",
+    "B",
+    "UP",
+    "SIM",
+    "RUF",
+]
+ignore = []
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
+[tool.pytest.ini_options]
+addopts = [
+    "--strict-config",
+    "--strict-markers",
+    "--cov=sake",
+    "--cov-report=term-missing",
+]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.coverage.run]
+branch = true
+source = ["sake"]
+omit = ["src/sake/__main__.py"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 80

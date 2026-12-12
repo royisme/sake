@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Build sake and install it globally so `sake` works from any directory.
+
+Builds a wheel with `uv build`, then installs it as a uv tool
+(`uv tool install --force`) into `~/.local/bin` (on PATH by default).
+State stays under `~/.sake/`; the workspace is whatever directory
+`sake` is launched from.
+
+Options:
+  --editable   Install this checkout in editable mode instead of a built
+               wheel, so source edits take effect without reinstalling.
+  --with-recall  Also install the optional `recall` extra (zvec).
+  --dry-run    Print the commands that would run, without executing them.
+"""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def _repo_root() -> Path:
+    result = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=Path.cwd(),
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    return Path(result.stdout.strip())
+
+
+def _run(cmd: list[str], *, cwd: Path, dry_run: bool) -> None:
+    print("+", " ".join(cmd))
+    if dry_run:
+        return
+    subprocess.run(cmd, cwd=cwd, check=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--editable",
+        action="store_true",
+        help="Install this checkout editable (source edits apply immediately).",
+    )
+    parser.add_argument(
+        "--with-recall",
+        action="store_true",
+        help="Install the optional recall extra (zvec native index).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print commands without running them.",
+    )
+    args = parser.parse_args()
+
+    if shutil.which("uv") is None:
+        sys.exit("uv not found on PATH — install uv first: https://docs.astral.sh/uv/")
+
+    root = _repo_root()
+    suffix = "[recall]" if args.with_recall else ""
+
+    if args.editable:
+        _run(
+            ["uv", "tool", "install", "--force", "--editable", f"{root}{suffix}"],
+            cwd=root,
+            dry_run=args.dry_run,
+        )
+    else:
+        dist = root / "dist"
+        _run(
+            ["uv", "build", "--wheel", "--out-dir", str(dist)],
+            cwd=root,
+            dry_run=args.dry_run,
+        )
+        if args.dry_run:
+            _run(
+                [
+                    "uv",
+                    "tool",
+                    "install",
+                    "--force",
+                    f"{dist}/sake-<version>-*.whl{suffix}",
+                ],
+                cwd=root,
+                dry_run=True,
+            )
+        else:
+            wheels = sorted(dist.glob("sake-*.whl"))
+            if not wheels:
+                sys.exit(f"no wheel produced in {dist}")
+            _run(
+                ["uv", "tool", "install", "--force", f"{wheels[-1]}{suffix}"],
+                cwd=root,
+                dry_run=False,
+            )
+
+    if not args.dry_run:
+        tool_bin = subprocess.run(
+            ["uv", "tool", "dir", "--bin"],
+            cwd=root,
+            check=True,
+            text=True,
+            capture_output=True,
+        ).stdout.strip()
+        print(f"\ninstalled: {tool_bin}/sake")
+        print("verify from any directory:  sake --version")
+        print("note: ~/.local/bin must be on PATH (uv tool dir --bin prints it).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

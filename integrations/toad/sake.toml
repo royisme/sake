@@ -1,0 +1,40 @@
+# Toad agent descriptor for sake. Schema: toad/src/toad/agent_schema.py
+# Install: see integrations/toad/README.md  (copy into toad's data/agents/)
+#
+# sake speaks the Agent Client Protocol over stdio via `sake serve`.
+# Toad spawns run_command, then drives initialize / session.new / session.prompt.
+
+identity = "sake.local"
+name = "sake"
+short_name = "sake"
+url = "https://github.com/royzhu/sake"
+protocol = "acp"
+type = "coding"
+author_name = "royzhu"
+author_url = "https://github.com/royzhu"
+publisher_name = "royzhu"
+publisher_url = "https://github.com/royzhu"
+description = "Interactive coding agent. Resident ACP backend; the cwd selects the agent profile directory (soul.md + .sake/)."
+tags = []
+
+# `sake` must be on PATH in Toad's environment (e.g. `uv tool install` the sake
+# package, or point this at an absolute `uv run --project <sake> sake serve`).
+run_command."*" = "sake serve"
+
+help = '''
+# sake
+
+A resident interactive coding agent exposed over the Agent Client Protocol.
+
+- The working directory Toad opens is sent as the ACP `cwd` and selects the
+  **agent profile**: `soul.md` (persona) + `.sake/` (skills, commands, memory).
+- Streams assistant text and reasoning as `agent_message_chunk` /
+  `agent_thought_chunk` updates.
+
+Configure a provider first with `sake login`, then pick **sake** in Toad.
+'''
+
+welcome = '''
+**sake** is ready. The current folder is your agent profile — drop a `soul.md`
+to set its persona. Ask anything, or run a slash command like `/help`.
+'''

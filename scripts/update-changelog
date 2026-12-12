@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Generate and stage changelog bullets from the current diff.
+
+This is intentionally explicit, not a pre-commit hook. ``agy`` is used only as a
+text generator; this script owns validation, file mutation, and ``git add``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+MAX_DIFF_CHARS = 24_000
+DEFAULT_MODEL = "Gemini 4 Hydrogen (Low)"
+DEFAULT_TIMEOUT = "45s"
+
+
+def _run(
+    args: list[str], *, cwd: Path, check: bool = True
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        args,
+        cwd=cwd,
+        check=check,
+        text=True,
+        capture_output=True,
+    )
+
+
+def _repo_root() -> Path:
+    result = _run(["git", "rev-parse", "--show-toplevel"], cwd=Path.cwd())
+    return Path(result.stdout.strip())
+
+
+def _diff(root: Path, source: str, base: str) -> str:
+    if source == "staged":
+        args = [
+            "git",
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--",
+            ".",
+            ":(exclude)changelog.md",
+        ]
+    else:
+        args = [
+            "git",
+            "diff",
+            "--no-ext-diff",
+            f"{base}...HEAD",
+            "--",
+            ".",
+            ":(exclude)changelog.md",
+        ]
+    return _run(args, cwd=root).stdout
+
+
+def _prompt(diff: str) -> str:
+    clipped = diff[:MAX_DIFF_CHARS]
+    suffix = "\n\n[diff truncated]\n" if len(diff) > MAX_DIFF_CHARS else ""
+    return f"""Write changelog bullets for this git diff.
+
+Rules:
+- Return only 1-3 markdown bullet lines.
+- Write in English.
+- Each line must start with "- ".
+- Use terse imperative mood, like "Add", "Fix", "Update", "Remove".
+- Do not include a heading, prose, code fence, or explanation.
+- Do not mention tests, formatting, or changelog-only changes unless they are
+  the main user-visible change.
+
+Git diff:
+{clipped}{suffix}"""
+
+
+def _agy(prompt: str, *, model: str, timeout: str, root: Path) -> str:
+    if shutil.which("agy") is None:
+        sys.exit("agy not found on PATH")
+    result = _run(
+        [
+            "agy",
+            "--model",
+            model,
+            "--print-timeout",
+            timeout,
+            "--prompt",
+            prompt,
+        ],
+        cwd=root,
+    )
+    return result.stdout
+
+
+def _bullets(text: str) -> list[str]:
+    bullets: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("```"):
+            continue
+        if line.startswith("* "):
+            line = "- " + line[2:].strip()
+        elif line[:3].isdigit() and line[3:5] in {". ", ") "}:
+            line = "- " + line[5:].strip()
+        if not line.startswith("- "):
+            continue
+        line = "- " + line[2:].strip()
+        if len(line) > 220:
+            line = line[:217].rstrip() + "..."
+        if line not in bullets:
+            bullets.append(line)
+        if len(bullets) == 3:
+            break
+    if not bullets:
+        sys.exit("agy returned no markdown bullets; changelog.md was not changed")
+    return bullets
+
+
+def _insert(changelog: Path, bullets: list[str]) -> None:
+    if not changelog.exists():
+        changelog.write_text(
+            "# Changelog\n\n"
+            "All notable changes to this project are compressed here from each "
+            "change by\n"
+            "`scripts/update-changelog`. The format follows\n"
+            "[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).\n\n"
+            "## [Unreleased]\n\n",
+            encoding="utf-8",
+        )
+    text = changelog.read_text(encoding="utf-8")
+    if any(marker in text for marker in ("<<<<<<<", "=======", ">>>>>>>")):
+        sys.exit(
+            "changelog.md contains conflict markers; resolve them before updating it"
+        )
+
+    heading = "## [Unreleased]"
+    if heading not in text:
+        lines = text.splitlines()
+        insert_at = 1
+        while insert_at < len(lines) and lines[insert_at].strip():
+            insert_at += 1
+        lines[insert_at:insert_at] = ["", heading, ""]
+        text = "\n".join(lines).rstrip() + "\n"
+
+    before, after = text.split(heading, 1)
+    after = after.lstrip("\n")
+    existing = set(after.splitlines())
+    fresh = [bullet for bullet in bullets if bullet not in existing]
+    if not fresh:
+        print("No new changelog bullets to insert.")
+        return
+
+    replacement = heading + "\n\n" + "\n".join(fresh) + "\n\n" + after
+    changelog.write_text(before + replacement, encoding="utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--source",
+        choices=("staged", "branch"),
+        default="staged",
+        help="Diff source: staged diff or base...HEAD branch diff.",
+    )
+    parser.add_argument(
+        "--base", default="main", help="Base branch for --source branch."
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"agy model to use. Default: {DEFAULT_MODEL}",
+    )
+    parser.add_argument(
+        "--timeout",
+        default=DEFAULT_TIMEOUT,
+        help=f"agy print timeout. Default: {DEFAULT_TIMEOUT}",
+    )
+    args = parser.parse_args()
+
+    root = _repo_root()
+    diff = _diff(root, args.source, args.base)
+    if not diff.strip():
+        sys.exit(f"No {args.source} changes to summarize.")
+
+    output = _agy(_prompt(diff), model=args.model, timeout=args.timeout, root=root)
+    bullets = _bullets(output)
+    changelog = root / "changelog.md"
+    _insert(changelog, bullets)
+    _run(["git", "add", "changelog.md"], cwd=root)
+    print("\n".join(bullets))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
