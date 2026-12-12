@@ -557,6 +557,7 @@ async def test_workspace_boot_replay_multi_turn_mounts_every_assistant_markdown(
     async with app.run_test(size=(110, 32)) as pilot:
         await pilot.pause(0.1)
         await app._clear_transcript()
+        assert app.runtime is not None
         app.runtime.replace_record(replace(app.runtime.record, tape=tape))
         await replay_tape(app)
         await pilot.pause(0.2)
