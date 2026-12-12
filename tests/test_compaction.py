@@ -999,7 +999,7 @@ def test_prune_tool_output_preserves_memory_tool_results(
     assert contents["bash"] == _PRUNE_PLACEHOLDER
 
 
-# the newest tool-call batch survives prune even when it exceeds the budget.
+# the trailing unread tool-call batch survives normal prune even over budget.
 def test_prune_tool_output_protects_latest_parallel_batch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1010,7 +1010,11 @@ def test_prune_tool_output_protects_latest_parallel_batch(
         store=FileTapeStore(tmp_path / "sessions"),
         provider=FakeProvider([]),
     )
-    runtime.session.config.compact_policy = CompactPolicy(prune_protect_tokens=150)
+    runtime.session.config.compact_policy = CompactPolicy(
+        prune_tool_output=True,
+        prune_protect_tokens=150,
+        prune_minimum_tokens=0,
+    )
     tape = runtime.session.tape
     for turn, call_ids in (("old", ["o1", "o2"]), ("new", ["n1", "n2", "n3", "n4"])):
         tape.append_user(turn)
@@ -1035,7 +1039,7 @@ def test_prune_tool_output_protects_latest_parallel_batch(
                 )
             )
 
-    stats = runtime.prune_tool_output(force=True)
+    stats = runtime.prune_tool_output()
 
     contents = {
         entry.payload["tool_call_id"]: entry.payload["content"]
@@ -1045,6 +1049,102 @@ def test_prune_tool_output_protects_latest_parallel_batch(
     assert stats["pruned_results"] == 2
     assert [contents[i] for i in ("n1", "n2", "n3", "n4")] == ["x" * 400] * 4
     assert [contents[i] for i in ("o1", "o2")] == [_PRUNE_PLACEHOLDER] * 2
+
+
+# overflow recovery (force=True) can still prune inside an oversized latest batch.
+def test_prune_tool_output_force_can_shrink_oversized_latest_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    runtime = build_app_runtime(
+        tmp_path,
+        store=FileTapeStore(tmp_path / "sessions"),
+        provider=FakeProvider([]),
+    )
+    runtime.session.config.compact_policy = CompactPolicy(prune_protect_tokens=150)
+    tape = runtime.session.tape
+    tape.append_user("read big files")
+    calls = [_tool_call(cid, "read", "{}") for cid in ("b1", "b2", "b3")]
+    tape.append_assistant_response(
+        CompletionResponse(
+            choices=[
+                Choice(
+                    finish_reason=FinishReason.TOOL_CALLS,
+                    message=Message(role=Role.ASSISTANT, tool_calls=calls),
+                )
+            ]
+        )
+    )
+    for cid in ("b1", "b2", "b3"):
+        tape.append_tool_result(
+            ToolResult(
+                tool_call_id=cid, tool_name="read", status="ok", content="z" * 800
+            )
+        )
+
+    stats = runtime.prune_tool_output(force=True)
+
+    contents = {
+        entry.payload["tool_call_id"]: entry.payload["content"]
+        for entry in tape.provider_entries()
+        if entry.kind == TapeEntryKind.TOOL_RESULT
+    }
+    assert stats["pruned_results"] == 2
+    assert contents["b3"] == "z" * 800
+    assert contents["b1"] == _PRUNE_PLACEHOLDER
+    assert contents["b2"] == _PRUNE_PLACEHOLDER
+
+
+# once the assistant has replied, an earlier tool batch is no longer protected.
+def test_prune_tool_output_releases_batch_after_assistant_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    runtime = build_app_runtime(
+        tmp_path,
+        store=FileTapeStore(tmp_path / "sessions"),
+        provider=FakeProvider([]),
+    )
+    runtime.session.config.compact_policy = CompactPolicy(
+        prune_tool_output=True,
+        prune_protect_tokens=0,
+        prune_minimum_tokens=0,
+    )
+    tape = runtime.session.tape
+    tape.append_user("inspect")
+    calls = [_tool_call("c1", "bash", "{}"), _tool_call("c2", "bash", "{}")]
+    tape.append_assistant_response(
+        CompletionResponse(
+            choices=[
+                Choice(
+                    finish_reason=FinishReason.TOOL_CALLS,
+                    message=Message(role=Role.ASSISTANT, tool_calls=calls),
+                )
+            ]
+        )
+    )
+    for cid in ("c1", "c2"):
+        tape.append_tool_result(
+            ToolResult(
+                tool_call_id=cid, tool_name="bash", status="ok", content="y" * 400
+            )
+        )
+    tape.append_assistant_response(
+        CompletionResponse(
+            choices=[
+                Choice(
+                    finish_reason=FinishReason.STOP,
+                    message=Message(role=Role.ASSISTANT, content="Done reading."),
+                )
+            ]
+        )
+    )
+
+    stats = runtime.prune_tool_output()
+
+    assert stats["pruned_results"] == 2
 
 
 # auto_10x routing between the cached-prefix and incremental prompts.

@@ -254,7 +254,7 @@ def maybe_threshold_checkpoints(owner: CompactionFlowHost) -> None:
 
 
 def _latest_tool_batch(entries: list[Any]) -> set[int]:
-    """Result ids of the newest tool-call turn; the model may not have read them."""
+    """Result ids of the trailing unread tool-call batch at the tape tail."""
     batch: set[int] = set()
     for entry in reversed(entries):
         if entry.kind == TapeEntryKind.TOOL_RESULT:
@@ -264,7 +264,7 @@ def _latest_tool_batch(entries: list[Any]) -> set[int]:
             "message", {}
         ).get("tool_calls"):
             return batch
-        batch.clear()
+        return set()
     return set()
 
 
@@ -291,7 +291,7 @@ def prune_tool_output(
         if isinstance(meta, dict) and meta.get("pruned"):
             continue
         size = len(str(entry.payload.get("content", ""))) // 4
-        if entry.id in latest_batch or seen < protect:
+        if (not force and entry.id in latest_batch) or seen < protect:
             seen += size
             continue
         if before_id is None:
@@ -480,6 +480,7 @@ async def compact(
             "compacted": len(old),
             "kept_from": split_id,
             "compactor": policy.compactor,
+            "mode": getattr(compactor, "last_mode", None),
             "merged_previous": previous_summary is not None,
         },
     )

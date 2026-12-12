@@ -44,6 +44,9 @@ def replace_record(owner: ReloadHost, record: SessionRecord) -> None:
         tape=record.tape,
     )
     owner.tasks = TaskLedger.from_tape(record.tape.entries)
+    run_state = getattr(owner, "run_state", None)
+    if run_state is not None:
+        run_state.side_query_ledger.clear()
     owner.refresh_task_ledger()
     owner.bind_memory_resolver()
     if owner.rewire_session_fn is not None:
