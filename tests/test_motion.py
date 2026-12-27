@@ -187,7 +187,7 @@ def test_pour_fills_the_cup_monotonically() -> None:
         for i in range(POUR_FRAMES)
     ]
     # The stream crosses the cup mid-pour, so compare resting points only.
-    assert empty[0] > empty[POUR_FRAMES // 2] > empty[-1]
+    assert empty[0] > empty[POUR_FRAMES // 2] > empty[-1] == 0
 
 
 def test_light_palette_changes_ink_but_not_shape() -> None:

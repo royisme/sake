@@ -96,7 +96,7 @@ _CUP: tuple[str, ...] = (
 
 _SPRITE_ROWS = {"bottle": _BOTTLE, "cap": _CAP, "cup": _CUP}
 _CUP_X, _CUP_Y = 34, 23
-_CUP_LEVELS = 4
+_CUP_LEVELS = 5
 
 # 4x4 ordered-dither thresholds, used to fade a row in without extra colors.
 _BAYER = ((0, 8, 2, 10), (12, 4, 14, 6), (3, 11, 1, 9), (15, 7, 13, 5))
