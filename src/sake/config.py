@@ -29,6 +29,8 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, Field, model_validator
 
+from sake.voice_config import VoicePrefs, VoiceService, merge_voice
+
 _CRON_VALIDATION_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
 DEFAULT_SESSION_MAX_STEPS = 60
@@ -148,6 +150,7 @@ class Auth(BaseModel):
     profiles: dict[str, Profile] = Field(default_factory=dict)
     # auth.json is 0600 while prefs files are not, so the bot token belongs here.
     telegram_bot_token: str | None = None
+    voice_services: dict[str, VoiceService] = Field(default_factory=dict)
 
 
 class JobConfig(BaseModel):
@@ -236,6 +239,7 @@ class Prefs(BaseModel):
     memory_extractor: bool | None = None
     codemode: Literal["off", "on", "only"] | None = None
     context_mode: Literal["off", "on"] | None = None
+    voice: VoicePrefs | None = None
 
 
 def global_skills_dir() -> Path:
@@ -284,23 +288,30 @@ def load_auth() -> Auth:
     return Auth.model_validate_json(path.read_text(encoding="utf-8"))
 
 
-def save_auth(auth: Auth) -> None:
-    """Persist credentials atomically with owner-only permissions."""
-    path = _auth_path()
-    payload = auth.model_dump_json(indent=2)
-    fd, tmp_name = tempfile.mkstemp(prefix=".auth.", suffix=".tmp", dir=path.parent)
+def _write_atomic(path: Path, payload: str) -> None:
+    """Replace ``path`` in one step; the new file is readable by its owner only.
+
+    ``mkstemp`` creates the file as 0600, so a crash mid-write leaves the old
+    file intact and never a half-written or world-readable one.
+    """
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.stem}.", suffix=".tmp", dir=path.parent
+    )
     tmp_path = Path(tmp_name)
     try:
-        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
-        path.chmod(0o600)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def save_auth(auth: Auth) -> None:
+    """Persist credentials atomically with owner-only permissions."""
+    _write_atomic(_auth_path(), auth.model_dump_json(indent=2))
 
 
 def load_prefs() -> Prefs:
@@ -313,7 +324,7 @@ def load_prefs() -> Prefs:
 
 def save_prefs(prefs: Prefs) -> None:
     """Persist the GLOBAL default prefs."""
-    _prefs_path().write_text(prefs.model_dump_json(indent=2), encoding="utf-8")
+    _write_atomic(_prefs_path(), prefs.model_dump_json(indent=2))
 
 
 def load_project_prefs(workspace: Path | str) -> Prefs:
@@ -327,7 +338,7 @@ def load_project_prefs(workspace: Path | str) -> Prefs:
 def save_project_prefs(workspace: Path | str, prefs: Prefs) -> None:
     """Persist a project's override prefs."""
     path = project_dir(workspace) / "settings.json"
-    path.write_text(prefs.model_dump_json(indent=2), encoding="utf-8")
+    _write_atomic(path, prefs.model_dump_json(indent=2))
 
 
 def effective_prefs(workspace: Path | str) -> Prefs:
@@ -380,6 +391,7 @@ def effective_prefs(workspace: Path | str) -> Prefs:
         ),
         codemode=p.codemode if p.codemode is not None else g.codemode,
         context_mode=p.context_mode if p.context_mode is not None else g.context_mode,
+        voice=merge_voice(g.voice, p.voice),
     )
 
 
@@ -463,13 +475,4 @@ def record_trust(workspace: Path | str, *, trusted: bool) -> None:
         trusted=trusted,
         workspace=str(Path(workspace).resolve()),
     ).model_dump_json(indent=2)
-    fd, tmp_name = tempfile.mkstemp(prefix=".trust.", suffix=".tmp", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    _write_atomic(path, payload)

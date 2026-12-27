@@ -4,6 +4,11 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+- Add voice input: `/voice setup` connects a speech service (OpenAI, Groq, Qwen, a local server, or a local command), `Ctrl+G` records, and a second model pass cleans up the transcript in the prompt before you send it.
+- Add `register_speech_service` to the extension API so a plugin can supply another speech service.
+- Add `/config` to browse, change, and reset settings, showing whether each value is a default, global, or from the project.
+- Write `settings.json` atomically so an interrupted save cannot corrupt it.
+
 - Redraw the welcome art as liquid motion: an arcing pour that fills the cup, a tumbling cap with spray and mist, and a separate palette for light themes that follows `/theme`.
 
 - Fix `SpillStore` session ID provider recursing into its own store during guarded tool execution.

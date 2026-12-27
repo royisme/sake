@@ -173,6 +173,7 @@ def test_prompt_suggest_disabled_registers_nothing(tmp_path: Path) -> None:
         "prompt_suggest",
         "memory_extractor",
         "cache_efficiency",
+        "speech_services",
     ]
 
 
@@ -442,6 +443,7 @@ def test_build_app_runtime_loads_builtin_when_untrusted_without_workspace_dir(
         "prompt_suggest",
         "memory_extractor",
         "cache_efficiency",
+        "speech_services",
     ]
     assert runtime.extension_manager.diagnostics == []
     assert len(runtime.extension_manager.event_handlers) == 2

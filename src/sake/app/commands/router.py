@@ -11,6 +11,7 @@ from sake.app.commands.add_dir import handle_add_dir
 from sake.app.commands.cache import cache_view
 from sake.app.commands.catalog import FrontendKind
 from sake.app.commands.compose import handle_compose
+from sake.app.commands.config_cmd import handle_config
 from sake.app.commands.context import context_view
 from sake.app.commands.dispatch import COMMANDS
 from sake.app.commands.effects import (
@@ -58,6 +59,7 @@ from sake.app.commands.subagent import handle_subagent
 from sake.app.commands.swarm import handle_swarm, swarm_gate
 from sake.app.commands.task import handle_task
 from sake.app.commands.types import CommandResult
+from sake.app.commands.voice_cmd import handle_voice
 from sake.app.extensions.skills import find_skill, load_skill_prompt
 from sake.app.welcome import format_changelog_view
 from sake.provider.exceptions import LlmError
@@ -437,3 +439,9 @@ class SlashCommandRouter:
 
     async def _cmd_mode(self, args: list[str]) -> CommandResult:
         return await handle_mode(self, args)
+
+    async def _cmd_config(self, args: list[str]) -> CommandResult:
+        return await handle_config(self, args)
+
+    async def _cmd_voice(self, args: list[str]) -> CommandResult:
+        return await handle_voice(self, args)

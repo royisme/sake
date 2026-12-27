@@ -12,6 +12,7 @@ from typing import Any
 from sake.agent.runtime.events import EventHandler, RuntimeEvent
 from sake.agent.tools import ToolDefinition
 from sake.agent.tools.operations import Operations
+from sake.app.voice.types import SpeechServiceFactory
 from sake.provider.client import ProviderClient
 
 logger = logging.getLogger(__name__)
@@ -163,6 +164,7 @@ class ExtensionAPI:
         default_factory=list
     )
     operations: Operations | None = None
+    speech_services: dict[str, SpeechServiceFactory] = field(default_factory=dict)
 
     def register_tool(self, tool: ToolDefinition) -> None:
         self.context.assert_active()
@@ -182,6 +184,11 @@ class ExtensionAPI:
         self.context.assert_active()
         self.providers.append((name, provider))
 
+    def register_speech_service(self, kind: str, factory: SpeechServiceFactory) -> None:
+        """Make ``kind`` selectable as a voice-input service."""
+        self.context.assert_active()
+        self.speech_services[kind] = factory
+
     def use_operations(self, operations: Operations) -> None:
         self.context.assert_active()
         self.operations = operations
@@ -197,3 +204,4 @@ class ExtensionLoadResult:
     contexts: list[ExtensionContext] = field(default_factory=list)
     diagnostics: list[ExtensionDiagnostic] = field(default_factory=list)
     operations: Operations | None = None
+    speech_services: dict[str, SpeechServiceFactory] = field(default_factory=dict)

@@ -76,6 +76,16 @@ class ExpandToolEffect:
     index: int | None = None
 
 
+@dataclass(frozen=True)
+class OpenVoiceSetupEffect:
+    """Open the form that adds a voice-input speech service."""
+
+
+@dataclass(frozen=True)
+class RetryVoiceEffect:
+    """Send the last failed voice recording to the speech service again."""
+
+
 FrontendEffect = (
     NewSessionEffect
     | ClearSessionEffect
@@ -89,6 +99,8 @@ FrontendEffect = (
     | ToggleSidebarEffect
     | SyncTranscriptEffect
     | ExpandToolEffect
+    | OpenVoiceSetupEffect
+    | RetryVoiceEffect
 )
 
 
