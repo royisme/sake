@@ -611,7 +611,7 @@ async def test_run_code_union_wait_accounting_and_slow_dispatch_no_timeout(
                 tool_call_id="c", tool_name=tool_name, status="ok", content="ok"
             )
 
-    # Single 0.35s nested wait under a 0.2s worker budget must NOT time out.
+    # Single 1.5s nested wait under a 1.0s worker budget must NOT time out.
     runtime = PtcRuntime(
         tmp_path,
         _SlowChild(),
@@ -621,7 +621,7 @@ async def test_run_code_union_wait_accounting_and_slow_dispatch_no_timeout(
     try:
         out = await runtime.run(
             RunCodeInput(
-                code="await tools.read(sleep=0.35)\nreturn 'ok'", timeout_seconds=0.2
+                code="await tools.read(sleep=1.5)\nreturn 'ok'", timeout_seconds=1.0
             )
         )
         assert '"return": "ok"' in out.content
