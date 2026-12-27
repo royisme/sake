@@ -6,6 +6,7 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 - Run the test suite in GitHub Actions on Python 3.11 to 3.14.
 - Run the test suite in parallel by default and measure coverage in GitHub Actions only.
+- Fix messages appearing twice when the TUI replays a session while another replay is still running.
 - Fix sidebar task rows wrapping when a scrollbar appears late.
 - Add voice input: `/voice setup` connects a speech service (OpenAI, Groq, Qwen, a local server, or a local command), `Ctrl+G` records, and a second model pass cleans up the transcript in the prompt before you send it.
 - Add `register_speech_service` to the extension API so a plugin can supply another speech service.

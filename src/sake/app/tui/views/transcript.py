@@ -17,6 +17,7 @@ region).
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 from textual.containers import VerticalScroll
@@ -55,6 +56,8 @@ class TranscriptView:
         self.activity_group_closed = False
         self.last_user_prompt = ""
         self._last_user_images: tuple[Any, ...] = ()
+        # Held for a whole replay so two replays cannot mix their messages.
+        self.replay_lock = asyncio.Lock()
 
     @property
     def segment(self) -> SegmentStream | None:
