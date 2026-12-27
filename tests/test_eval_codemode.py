@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -38,7 +39,8 @@ from sake.provider.types import (
 from sake.provider.types.provider_config import ProviderConfig
 
 needs_worker = pytest.mark.skipif(
-    sys.platform != "darwin", reason="the run_code worker sandbox here needs Seatbelt"
+    sys.platform != "darwin" and shutil.which("bwrap") is None,
+    reason="the run_code worker sandbox needs Seatbelt or bubblewrap",
 )
 
 
@@ -192,7 +194,9 @@ async def test_trial_runs_in_the_modes_its_case_asks_for(
     (trial,) = await runner.run_case(case)
 
     assert trial.passed, trial.error
-    assert trial.sandbox_backend == "seatbelt"
+    assert trial.sandbox_backend == (
+        "seatbelt" if sys.platform == "darwin" else "bwrap"
+    )
     assert {"run_code", "ctx_search"} <= provider.tool_names[0]
 
 
