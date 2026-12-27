@@ -254,6 +254,7 @@ def build_welcome_sequence(
     accent: str,
     width: int | None,
     height: int | None,
+    dark: bool = True,
 ) -> FrameSequence:
     """Build the responsive welcome sequence (pixel art + meta, or compact)."""
     if not _is_wide_viewport(width, height):
@@ -262,7 +263,12 @@ def build_welcome_sequence(
             frames=(compact,), interval=0.05, loop=False, final_frame=compact
         )
     seq = welcome_sequence(
-        mode, accent=accent, width=width, height=height, version=ctx.version
+        mode,
+        accent=accent,
+        width=width,
+        height=height,
+        version=ctx.version,
+        dark=dark,
     )
     meta = _build_meta_block(ctx, accent=accent, width=width or 80, narrow=False)
     frames = tuple(_append_meta(frame, meta) for frame in seq.frames)
@@ -286,12 +292,18 @@ def build_settled_welcome(
     accent: str,
     width: int | None,
     height: int | None,
+    dark: bool = True,
 ) -> Text:
     """Build the settled final welcome renderable for ``width`` and ``height``."""
     if not _is_wide_viewport(width, height):
         return _build_narrow_welcome(mode, ctx, accent=accent, width=width or 56)
     base = settled_welcome(
-        mode, accent=accent, width=width, height=height, version=ctx.version
+        mode,
+        accent=accent,
+        width=width,
+        height=height,
+        version=ctx.version,
+        dark=dark,
     )
     meta = _build_meta_block(ctx, accent=accent, width=width or 80, narrow=False)
     return _append_meta(base, meta)
@@ -309,10 +321,16 @@ def play_welcome(
     root = getattr(app, "app", app)
     root._welcome_mode = mode
     resolved_w, resolved_h = dims_fn(app, width, height)
-    accent = theme_for_app(app).get("agent_identity") or "cyan"
+    theme = theme_for_app(app)
+    accent = theme.get("agent_identity") or "cyan"
     ctx = collect_welcome_context(app)
     seq = build_welcome_sequence(
-        mode, ctx, accent=accent, width=resolved_w, height=resolved_h
+        mode,
+        ctx,
+        accent=accent,
+        width=resolved_w,
+        height=resolved_h,
+        dark=theme.mode in ("ink", "dark"),
     )
     box = app.query_one("#welcome", WelcomeBox)
     if len(seq.frames) <= 1:
@@ -334,10 +352,16 @@ def show_welcome_banner(
     resolved_mode: SakeMode = mode or getattr(root, "_welcome_mode", "pour")
     root._welcome_mode = resolved_mode
     resolved_w, resolved_h = dims_fn(app, width, height)
-    accent = theme_for_app(app).get("agent_identity") or "cyan"
+    theme = theme_for_app(app)
+    accent = theme.get("agent_identity") or "cyan"
     ctx = collect_welcome_context(app)
     styled = build_settled_welcome(
-        resolved_mode, ctx, accent=accent, width=resolved_w, height=resolved_h
+        resolved_mode,
+        ctx,
+        accent=accent,
+        width=resolved_w,
+        height=resolved_h,
+        dark=theme.mode in ("ink", "dark"),
     )
     app.query_one("#welcome", WelcomeBox).update(styled)
 

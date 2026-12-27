@@ -6,6 +6,7 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 - Run the test suite in GitHub Actions on Python 3.11 to 3.14.
 - Fix sidebar task rows wrapping when a scrollbar appears late.
+- Redraw the welcome art as liquid motion: an arcing pour that fills the cup, a tumbling cap with spray and mist, and a separate palette for light themes that follows `/theme`.
 
 - Fix `SpillStore` session ID provider recursing into its own store during guarded tool execution.
 

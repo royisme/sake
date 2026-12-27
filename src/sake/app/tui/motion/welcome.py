@@ -90,8 +90,9 @@ def _compose_pixel_frame(
     *,
     accent: str,
     version: str | None = None,
+    dark: bool = True,
 ) -> Text:
-    frame = grid_to_rich(render_grid(mode, index, total))
+    frame = grid_to_rich(render_grid(mode, index, total), dark=dark)
     frame.append_text(
         _wordmark_and_caption(
             mode,
@@ -124,11 +125,12 @@ def sake_frames(
     *,
     accent: str = "yellow",
     version: str | None = None,
+    dark: bool = True,
 ) -> tuple[Text, ...]:
     """Return every pixel-art frame for ``mode`` at uniform display width/height."""
     total = OPEN_FRAMES if mode == "open" else POUR_FRAMES
     return tuple(
-        _compose_pixel_frame(mode, i, total, accent=accent, version=version)
+        _compose_pixel_frame(mode, i, total, accent=accent, version=version, dark=dark)
         for i in range(total)
     )
 
@@ -146,12 +148,15 @@ def settled_welcome(
     width: int | None = None,
     height: int | None = None,
     version: str | None = None,
+    dark: bool = True,
 ) -> Text:
     """Return the settled final frame (pixel art, or wordmark on tiny screens)."""
     if not _fits_pixel_art(width, height):
         return _text_only_frame(mode, accent=accent, version=version)
     total = OPEN_FRAMES if mode == "open" else POUR_FRAMES
-    return _compose_pixel_frame(mode, total - 1, total, accent=accent, version=version)
+    return _compose_pixel_frame(
+        mode, total - 1, total, accent=accent, version=version, dark=dark
+    )
 
 
 def welcome_sequence(
@@ -161,16 +166,17 @@ def welcome_sequence(
     width: int | None = None,
     height: int | None = None,
     version: str | None = None,
+    dark: bool = True,
 ) -> FrameSequence:
     """Build the finite ``open`` (first-trust) or ``pour`` (returning) sequence."""
     final = settled_welcome(
-        mode, accent=accent, width=width, height=height, version=version
+        mode, accent=accent, width=width, height=height, version=version, dark=dark
     )
     if _motion_disabled() or not _fits_pixel_art(width, height):
         return FrameSequence(
             frames=(final,), interval=0.05, loop=False, final_frame=final
         )
-    frames = sake_frames(mode, accent=accent, version=version)
+    frames = sake_frames(mode, accent=accent, version=version, dark=dark)
     duration = OPEN_DURATION_S if mode == "open" else POUR_DURATION_S
     interval = duration / len(frames)
     return FrameSequence(

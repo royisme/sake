@@ -439,6 +439,7 @@ def refresh_after_theme_change(app: Any) -> None:
     ):
         for widget in list(app.query(cls)):
             widget.refresh_theme()
+    chrome.refresh_welcome_banner(app)
     sync_chrome(app)
 
 
