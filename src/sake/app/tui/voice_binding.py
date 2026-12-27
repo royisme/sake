@@ -6,6 +6,7 @@ import contextlib
 from typing import TYPE_CHECKING, Any
 
 from rich.text import Text
+from textual.binding import Binding
 from textual.timer import Timer
 
 from sake import config
@@ -24,6 +25,19 @@ _PHASE_LABEL: dict[VoicePhase, str] = {
 }
 _METER = " ▁▂▃▄▅▆▇█"
 _NOTE_S = 5.0
+
+BINDINGS = (
+    Binding(
+        DEFAULT_VOICE_KEY,
+        "toggle_voice",
+        "Voice input",
+        id="voice",
+        show=False,
+        priority=True,
+    ),
+    # Live only while voice is busy (see check_action); otherwise Esc passes on.
+    Binding("escape", "cancel_voice", show=False, priority=True),
+)
 
 
 def _voice_prefs(app: SakeApp) -> VoicePrefs:
@@ -60,6 +74,13 @@ class DockVoiceSink:
             self._app.notify(message, severity="warning", markup=False)
         native = getattr(self._dock, "set_voice_state", None)
         if callable(native):
+            if phase == "error":
+                # The toast above has the full text; leave nothing stuck here.
+                phase, message = "idle", ""
+            elif phase == "recording":
+                message = f"{_key_label(self._app)} Finish · Esc Cancel"
+            elif phase in _PHASE_LABEL:
+                message = "Esc Cancel"
             native(phase, level=level, elapsed=elapsed, message=message)
             return
         bar = self._dock.key_hints
@@ -78,7 +99,7 @@ class DockVoiceSink:
             return
         if phase == "recording":
             meter = _METER[round(level * (len(_METER) - 1))]
-            key = _voice_key(self._app)
+            key = _key_label(self._app)
             clock = f"{int(elapsed) // 60}:{int(elapsed) % 60:02d}"
             label = f"{label} {meter} {clock}  {key} Finish"
         bar.display = True
@@ -116,6 +137,11 @@ class DockVoiceSink:
 
 def _voice_key(app: SakeApp) -> str:
     return getattr(app, "voice_key", DEFAULT_VOICE_KEY)
+
+
+def _key_label(app: SakeApp) -> str:
+    """The recording key as hints spell it: ``Ctrl+G``."""
+    return "+".join(part.capitalize() for part in _voice_key(app).split("+"))
 
 
 def make_voice(app: SakeApp) -> VoiceController:
@@ -165,7 +191,7 @@ async def open_setup(app: SakeApp) -> None:
         return
     from sake.app.voice.recorder import recorder_command
 
-    message = f"Voice input is ready with {name}. Press {_voice_key(app)} to talk."
+    message = f"Voice input is ready with {name}. Press {_key_label(app)} to talk."
     try:
         recorder_command(_voice_prefs(app).recorder)
     except VoiceError as exc:

@@ -49,7 +49,6 @@ from sake.host.lifecycle import HostLifecycle
 from sake.profile import AgentProfile
 from sake.provider.types import ImageAttachment
 from sake.session import FileTapeStore
-from sake.voice_config import DEFAULT_VOICE_KEY
 
 
 class SakeApp(CrashGuard):
@@ -100,16 +99,7 @@ class SakeApp(CrashGuard):
             priority=True,
         ),
         Binding("ctrl+p", "cycle_model", "Cycle model", show=False, priority=True),
-        Binding(
-            DEFAULT_VOICE_KEY,
-            "toggle_voice",
-            "Voice input",
-            id="voice",
-            show=False,
-            priority=True,
-        ),
-        # Live only while voice is busy (see check_action); otherwise Esc passes on.
-        Binding("escape", "cancel_voice", show=False, priority=True),
+        *voice_binding.BINDINGS,
         Binding("ctrl+l", "redraw", "Redraw screen", show=False, priority=True),
         # ponytail: terminal-style copy. Distinct from app-wide ctrl+c, so no
         # conflict. Fires only when the screen has a non-empty selection.
