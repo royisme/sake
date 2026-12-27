@@ -215,11 +215,11 @@ async def test_copy_button_uses_the_terminal_without_clipboard_command(
         empty_bin.mkdir()
         monkeypatch.setenv("PATH", str(empty_bin))
         await pilot.click(button)
-        await _wait_button_label(pilot, button, "Sent to terminal")
+        await _wait_button_label(pilot, button, "Sent")
         assert button.content_size.height >= 1
-        assert "Sent to terminal" in button.render().plain
+        assert "Sent" in button.render().plain
         await pilot.pause()
-        assert "Sent to terminal" in button.render_line(0).text
+        assert "Sent" in button.render_line(0).text
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX sh clipboard stub")
@@ -237,12 +237,12 @@ async def test_copy_button_uses_the_terminal_when_command_fails(
         record = tmp_path / "failed.bin"
         _install_clipboard_script(tmp_path, monkeypatch, record, exit_code=1)
         await pilot.click(button)
-        await _wait_button_label(pilot, button, "Sent to terminal")
+        await _wait_button_label(pilot, button, "Sent")
         assert record.read_bytes() == fence.code.encode("utf-8")
         assert button.content_size.height >= 1
-        assert "Sent to terminal" in button.render().plain
+        assert "Sent" in button.render().plain
         await pilot.pause()
-        assert "Sent to terminal" in button.render_line(0).text
+        assert "Sent" in button.render_line(0).text
 
 
 @pytest.mark.asyncio

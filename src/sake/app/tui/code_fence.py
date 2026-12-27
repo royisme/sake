@@ -153,7 +153,7 @@ class SakeCodeFence(MarkdownFence):
         app: Any = self.app
         route = await app.deliver_copy(self.code)
         # A terminal never confirms an OSC 52 write, so do not claim it worked.
-        self._set_copy_label("Sent to terminal" if route == "terminal" else "Copied")
+        self._set_copy_label("Sent" if route == "terminal" else "Copied")
         self._stop_copy_timer()
         self._copy_timer = self.set_timer(
             _COPY_FEEDBACK_SECONDS, self._reset_copy_button
