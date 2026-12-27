@@ -165,15 +165,14 @@ async def test_idle_wide_snapshot(
         assert "test-model" in session_text
 
         status = _plain(pilot.app.query_one("#status-line", StatusBar))
-        assert "○ Ready" in status
         assert leaf.split("/")[-1] not in status
         assert "ctx" not in status
-        assert "F1 Help" in status
 
         hints_widget = pilot.app.query_one("#key-hints", KeyHintBar)
         hints = _plain(hints_widget)
-        assert hints == ""
-        assert hints_widget.display is False
+        assert "Shift+Tab Mode" in hints
+        assert "? Shortcuts" in hints
+        assert "Ready" not in hints
 
         composer = pilot.app.query_one("#prompt-input", Composer)
         assert composer.placeholder == ""
@@ -219,7 +218,7 @@ async def test_thinking_state_and_ctrl_o_toggle(
         hints = _plain(pilot.app.query_one("#key-hints", KeyHintBar))
         assert "Esc Esc" in hints
         assert "Ctrl+O" in hints
-        assert "◐ Thinking" in _plain(pilot.app.query_one("#status-line", StatusBar))
+        assert "Thinking" not in hints
 
         assert not thinking.expanded
         toggle_ctrl_o(pilot.app)
@@ -257,7 +256,6 @@ async def test_running_activity_group_collapse_and_narration(
         running_text = _plain(group)
         assert "│" in running_text
         assert "│ two" in running_text
-        assert "● Running" in _plain(pilot.app.query_one("#status-line", StatusBar))
         hints = _plain(pilot.app.query_one("#key-hints", KeyHintBar))
         for token in ("Esc Esc", "Ctrl+O"):
             assert token in hints
@@ -291,8 +289,8 @@ async def test_awaiting_approval_panel_keys_and_dock_morph(
         sync_chrome(pilot.app)
         await pilot.pause()
         assert not input_bar.display
-        assert "◆" in _plain(pilot.app.query_one("#status-line", StatusBar))
-        assert "Awaiting" in _plain(pilot.app.query_one("#status-line", StatusBar))
+        assert "◆" in _plain(pilot.app.query_one("#key-hints", KeyHintBar))
+        assert "Awaiting" in _plain(pilot.app.query_one("#key-hints", KeyHintBar))
 
         task = asyncio.create_task(panel.ask_approval(_approval_question()))
         await pilot.pause()
@@ -412,7 +410,7 @@ async def test_failed_state_and_retry_fix_keys(
         assert "Alt+R Retry" in hints
         assert "Alt+F Fix with sake" in hints
         assert "Ctrl+O Full stderr" in hints
-        assert "✗" in _plain(pilot.app.query_one("#status-line", StatusBar))
+        assert "✗ Failed" in _plain(pilot.app.query_one("#key-hints", KeyHintBar))
 
         composer = pilot.app.query_one("#prompt-input", Composer)
         assert composer.placeholder == ""
@@ -468,8 +466,8 @@ async def test_interrupted_state_and_written_files_summary(
         hints = _plain(pilot.app.query_one("#key-hints", KeyHintBar))
         assert "Enter" in hints
         assert "/undo" in hints
-        assert "⊘" in _plain(pilot.app.query_one("#status-line", StatusBar))
-        assert "Interrupted" in _plain(pilot.app.query_one("#status-line", StatusBar))
+        assert "⊘" in _plain(pilot.app.query_one("#key-hints", KeyHintBar))
+        assert "Interrupted" in _plain(pilot.app.query_one("#key-hints", KeyHintBar))
 
     machine_steps = [
         StepRecord("c1", "write", "a.py", state=StepState.DONE, wrote_file="a.py")
@@ -557,9 +555,8 @@ async def test_narrow_terminal_80x24(
         assert "lines" not in narrow_group.plain
         assert "exit" not in narrow_group.plain
 
+        assert "Ask" in _plain(pilot.app.query_one("#key-hints", KeyHintBar))
         status_text = _plain(pilot.app.query_one("#status-line", StatusBar))
-        assert "○" in status_text
-        assert "Ask" in status_text
         assert "ctx" not in status_text
 
         narrow_status = StatusBar._build_text(
@@ -573,7 +570,6 @@ async def test_narrow_terminal_80x24(
             80,
             theme=get_theme(),
         )
-        assert "● Auto" in narrow_status.plain
         assert "⎇ main" in narrow_status.plain
         assert "mybot" not in narrow_status.plain
         assert "ctx 42%" in narrow_status.plain
@@ -603,7 +599,7 @@ async def test_theme_switch_dark_light_nord(
         pilot.app.theme = "nord"
         await pilot.pause()
         assert pilot.app.theme == "nord"
-        assert "○ Ready" in _plain(pilot.app.query_one("#status-line", StatusBar))
+        assert "Ask" in _plain(pilot.app.query_one("#key-hints", KeyHintBar))
 
 
 @pytest.mark.parametrize(
@@ -622,14 +618,19 @@ def test_no_color_preserves_glyphs_without_hex(
 ) -> None:
     monkeypatch.setenv("NO_COLOR", "1")
     theme = get_theme(no_color=True)
+    hints = KeyHintBar.build_text(state, 120, permission_mode="auto", theme=theme)
+    # The waiting line already shows the working states above the composer.
+    assert (f"{glyph} {label}" in hints.plain) is (
+        state in ("awaiting", "failed", "interrupted")
+    )
     status = StatusBar._build_text(
         StatusBarData(pwd="/tmp/mybot", turn_state=state, ctx_pct=10.0),
         120,
         theme=theme,
     )
-    assert glyph in status.plain
-    assert label in status.plain
-    assert all("#" not in str(span.style) for span in status.spans)
+    assert status.plain == "ctx 10%"
+    for text in (hints, status):
+        assert all("#" not in str(span.style) for span in text.spans)
 
     from sake.app.tui.turn_state import TurnRecord
 
@@ -746,11 +747,9 @@ async def test_header_and_statusbar_sync_thinking_then_running(
         )
         await pilot.pause()
         assert "◐ Thinking" in _plain(app.query_one(TurnHeader))
-        assert "◐ Thinking" in _plain(app.query_one("#status-line", StatusBar))
         await _drive_tool(app, "c1")
         await pilot.pause()
         assert "● Running" in _plain(app.query_one(TurnHeader))
-        assert "● Running" in _plain(app.query_one("#status-line", StatusBar))
 
 
 @pytest.mark.asyncio
@@ -881,13 +880,12 @@ async def test_clear_transcript_resets_failed_state(
         sync_chrome(app.controller)
         await pilot.pause()
         assert sm.state is TurnState.FAILED
-        assert "✗ Failed" in _plain(app.query_one("#status-line", StatusBar))
+        assert "✗ Failed" in _plain(app.query_one("#key-hints", KeyHintBar))
         await app._clear_transcript()
         await pilot.pause()
         assert sm.state is TurnState.IDLE
         assert sm.current_turn is None
-        status = _plain(app.query_one("#status-line", StatusBar))
-        assert "○ Ready" in status
+        status = _plain(app.query_one("#key-hints", KeyHintBar))
         assert "✗" not in status
         assert "Failed" not in status
 

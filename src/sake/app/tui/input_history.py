@@ -10,6 +10,7 @@ from sake.agent.runtime.tape import TapeEntry, TapeEntryKind
 from sake.host.continuation import GOAL_CONTINUATION_PROMPT
 
 _UNSET = object()
+MAX_DRAFTS = 10
 
 
 def auto_nudge_ids(entries: Sequence[TapeEntry], lineage_ids: set[int]) -> set[int]:
@@ -24,7 +25,12 @@ def history_entries(entries: Sequence[TapeEntry], auto_ids: set[int]) -> list[st
     for entry in entries:
         if entry.kind_value != TapeEntryKind.USER or entry.id in auto_ids:
             continue
-        text = entry.payload.get("content")
+        shell = entry.payload.get("shell")
+        text = (
+            f"! {shell.get('command', '')}"
+            if isinstance(shell, dict)
+            else entry.payload.get("content")
+        )
         if not isinstance(text, str) or not text.strip():
             continue
         if (
@@ -46,7 +52,39 @@ class InputHistory:
     """Browse state for one Composer; snapshot taken lazily on first Up."""
 
     def __init__(self) -> None:
+        # Cleared drafts as ``(tape, prompts already sent, text)``.
+        self._drafts: list[tuple[Any, int, str]] = []
         self.reset()
+
+    def _tape_items(self, tape: Any) -> list[str]:
+        lineage = tape.lineage()
+        raw = getattr(tape, "entries", lineage)
+        return history_entries(lineage, auto_nudge_ids(raw, {e.id for e in lineage}))
+
+    def remember_draft(self, runtime: Any, text: str) -> None:
+        """Keep a cleared draft so Up can bring it back in this session."""
+        owner = _owner_of(runtime)
+        if owner is None or not text.strip():
+            return
+        sent = len(self._tape_items(owner[1]))
+        self._drafts = [d for d in self._drafts if d[2] != text][1 - MAX_DRAFTS :]
+        self._drafts.append((owner[1], sent, text))
+
+    def prompts(self, runtime: Any) -> list[str]:
+        """Return sent prompts with cleared drafts in the order they happened."""
+        owner = _owner_of(runtime)
+        if owner is None:
+            return []
+        items = self._tape_items(owner[1])
+        for tape, sent, text in reversed(self._drafts):
+            if tape is owner[1]:
+                items.insert(min(sent, len(items)), text)
+        return items
+
+    def shown_as(self, text: str) -> None:
+        """Record how the recalled entry reads once its ``!`` prefix is removed."""
+        if self._shown is not None:
+            self._shown = text
 
     @property
     def browsing(self) -> bool:
@@ -70,10 +108,7 @@ class InputHistory:
         if not self.browsing:
             if owner is None:
                 return None
-            lineage = owner[1].lineage()
-            raw = getattr(owner[1], "entries", lineage)
-            nudge_ids = auto_nudge_ids(raw, {e.id for e in lineage})
-            items = history_entries(lineage, nudge_ids)
+            items = self.prompts(runtime)
             if not items:
                 return None
             self._items, self._idx = items, len(items) - 1

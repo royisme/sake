@@ -13,7 +13,7 @@ from textual.css.query import NoMatches
 
 from sake.app.tui import chrome, live_sessions
 from sake.app.tui.chrome import show_shortcuts_help
-from sake.app.tui.key_hints import SHORTCUTS_HELP
+from sake.app.tui.key_hints import SHORTCUTS_HELP, KeyHintBar
 from sake.app.tui.osc_status import build_terminal_title, emit_terminal_title
 from sake.app.tui.pending_queue_bar import PendingQueueBar
 from sake.app.tui.session_bar import SessionBar, build_session_bar_data
@@ -252,6 +252,9 @@ def sync_chrome(app: Any) -> None:
             with contextlib.suppress(NoMatches):
                 status = app.query_one("#status-line", StatusBar)
                 status.update(data)
+                app.query_one("#key-hints", KeyHintBar).set_mode(
+                    data.permission_mode, data.mode_badge
+                )
             with contextlib.suppress(NoMatches):
                 bar = app.query_one("#session-bar", SessionBar)
                 bar.update_data(
@@ -404,17 +407,20 @@ def cycle_permission_mode_ui(app: Any) -> None:
     sync_chrome(app)
     with contextlib.suppress(Exception):
         chrome.refresh_welcome_banner(app)
-    if callable(notify) and error:
-        notify(error, severity="warning")
-    elif callable(notify):
-        val = getattr(mode, "value", str(mode))
-        eff_fn = getattr(runtime, "get_effective_permission_mode", None)
-        effective = str(eff_fn()) if callable(eff_fn) else val
-        notify(
-            f"Mode: {val} (effective: {effective})"
-            if effective != val
-            else _MODE_NOTICES.get(val, f"Mode: {val}")
-        )
+    if error:
+        if callable(notify):
+            notify(error, severity="warning")
+        return
+    val = getattr(mode, "value", str(mode))
+    eff_fn = getattr(runtime, "get_effective_permission_mode", None)
+    effective = str(eff_fn()) if callable(eff_fn) else val
+    notice = (
+        f"Mode: {val} (effective: {effective})"
+        if effective != val
+        else _MODE_NOTICES.get(val, f"Mode: {val}")
+    )
+    with contextlib.suppress(NoMatches):
+        app.query_one("#key-hints", KeyHintBar).show_notice(notice)
 
 
 def refresh_after_theme_change(app: Any) -> None:

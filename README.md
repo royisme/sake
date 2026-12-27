@@ -122,7 +122,7 @@ Extensions receive `ctx.side_query()` for untaped `fast`-slot calls and `ctx.spa
 
 | Command | Mode |
 |---|---|
-| `sake` | Full-screen Textual TUI with continuous transcript, tape-backed `Up`/`Down` history, and `Ctrl+B` background jobs |
+| `sake` | Full-screen Textual TUI with continuous transcript, tape-backed `Up`/`Down` history, `Ctrl+R` prompt search, `!` shell commands, and `Ctrl+B` background jobs |
 | `sake --inline` | Zero-Textual primary-buffer inline CLI (`SAKE_UI=inline`) |
 | `sake serve --channel acp` | Agent Client Protocol over stdio for editor integration |
 | `sake serve --channel telegram` | Telegram bot bridge (`sake telegram setup`) |

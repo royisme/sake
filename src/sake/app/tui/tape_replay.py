@@ -14,6 +14,7 @@ from sake.agent.tools import ToolResult
 from sake.app.tape_replay import recorded_response_errors
 from sake.app.tui import streaming, tool_events, turns, ui_sync
 from sake.app.tui.attachments import format_user_transcript, parse_entry_images
+from sake.app.tui.shell_mode import replay_shell_entry
 from sake.app.tui.turn_state import TurnState
 from sake.app.tui.turn_view import ActivityGroupView
 from sake.provider.types import StreamEvent
@@ -115,6 +116,8 @@ async def replay_tape(app: Any) -> None:
 
     for entry in lineage:
         kind = entry.kind_value
+        if kind == TapeEntryKind.USER and await replay_shell_entry(app, entry.payload):
+            continue
         if kind == TapeEntryKind.USER:
             raw_text = entry.payload.get("content")
             text = raw_text if isinstance(raw_text, str) else ""

@@ -25,7 +25,7 @@ class MessageView(Static):
     ]
 
     def __init__(self, content: str = "", **kwargs: Any) -> None:
-        super().__init__(content, **kwargs)
+        super().__init__(content, markup=False, **kwargs)
         self.text = content
 
     def set_text(self, content: str) -> None:

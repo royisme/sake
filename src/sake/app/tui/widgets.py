@@ -14,8 +14,19 @@ from textual.widgets import TextArea
 from sake.agent.harness.queues import BusyMode
 from sake.app.tui.attachments import AttachmentBar
 from sake.app.tui.clipboard import extract_pasted_file_paths
-from sake.app.tui.file_complete import FileMentionAutocomplete, handle_file_mention_key
+from sake.app.tui.composer_edit import (
+    SHELL_PREFIXES,
+    Location,
+    delete_paste_token,
+    has_open_overlay,
+    insert_dictation,
+    newline_from_backslash,
+    paste_text,
+    replace_dictation,
+)
+from sake.app.tui.file_complete import handle_file_mention_key
 from sake.app.tui.input_history import InputHistory
+from sake.app.tui.paste_store import PasteStore
 from sake.app.tui.slash_complete import SlashAutocomplete
 from sake.app.tui.transcript_widgets import (
     ActionSpinner,
@@ -48,6 +59,8 @@ class Composer(TextArea):
         self._narrow = False
         self._pending_controller_tasks: set[asyncio.Task[Any]] = set()
         self._input_history = InputHistory()
+        self.pastes = PasteStore()
+        self.shell_mode = False
 
     @property
     def input_history_browsing(self) -> bool:
@@ -58,7 +71,60 @@ class Composer(TextArea):
         """Exit input history browsing and discard any cached snapshot."""
         self._input_history.reset()
 
+    @property
+    def draft_text(self) -> str:
+        """The draft as the user would retype it: ``!`` prefix, pastes expanded."""
+        text = self.pastes.expand(self.text)
+        return f"! {text}" if self.shell_mode else text
+
+    def recallable_prompts(self, runtime: Any) -> list[str]:
+        """Return this session's prompts and cleared drafts, oldest first."""
+        return self._input_history.prompts(runtime)
+
+    def set_shell_mode(self, active: bool) -> None:
+        """Switch between a prompt for the model and a command for the shell."""
+        if active == self.shell_mode:
+            return
+        self.shell_mode = active
+        self.suggestion = ""
+        self.post_message(self.ShellModeToggled(active))
+
+    def load_prompt(self, text: str) -> None:
+        """Replace the draft with an earlier prompt, ready to edit."""
+        self.reset_input_history()
+        self._apply_history_text(text)
+
+    def clear_draft(self) -> None:
+        """Empty the composer, keeping the draft one Up press away."""
+        if self.text.strip():
+            self._input_history.remember_draft(
+                getattr(self.app, "runtime", None), self.draft_text
+            )
+        self.clear_after_submit()
+
+    def clear_after_submit(self) -> None:
+        """Empty the composer and leave shell mode and history browsing."""
+        self.reset_input_history()
+        self.text = ""
+        self.suggestion = ""
+        self.set_shell_mode(False)
+
+    def insert_dictation(self, text: str) -> tuple[Location, Location]:
+        """Insert dictated text at the cursor; return the range it occupies."""
+        return insert_dictation(self, text)
+
+    def replace_dictation(
+        self, start: Location, end: Location, expected: str, text: str
+    ) -> bool:
+        """Swap dictated text unless the user already edited that range."""
+        return replace_dictation(self, start, end, expected, text)
+
     def _apply_history_text(self, text: str) -> None:
+        is_shell = text.startswith(SHELL_PREFIXES)
+        if is_shell:
+            text = text[1:].lstrip()
+            self._input_history.shown_as(text)
+        self.set_shell_mode(is_shell)
         self.text = text
         self.suggestion = ""
         self.move_cursor(self.document.end)
@@ -158,6 +224,13 @@ class Composer(TextArea):
             super().__init__()
             self.active = active
 
+    class ShellModeToggled(Message):
+        """Posted when a leading ``!`` turns shell mode on, or it is left."""
+
+        def __init__(self, active: bool) -> None:
+            super().__init__()
+            self.active = active
+
     def watch_suggestion(self, old: str, new: str) -> None:
         if bool(old) != bool(new):
             self.post_message(self.SuggestionToggled(bool(new)))
@@ -178,26 +251,6 @@ class Composer(TextArea):
             return
         self._max_lines = max(1, min(self._MAX_LINES, height - 8))
         self._fit_height()
-
-    def _has_open_overlay(self) -> bool:
-        try:
-            app = self.app
-        except RuntimeError:
-            return False
-        stack = getattr(app, "screen_stack", None)
-        if isinstance(stack, list) and len(stack) > 1 and app.screen is not stack[0]:
-            return True
-        for selector in ("#dock-picker", "#approval-panel", "#file-complete"):
-            try:
-                overlay = app.query_one(selector)
-            except NoMatches:
-                continue
-            if getattr(overlay, "is_open", False) or (
-                isinstance(overlay, FileMentionAutocomplete) and overlay.display
-            ):
-                return True
-        query = getattr(app, "query", None)
-        return bool(query(InlineRadioSelect)) if callable(query) else False
 
     def _trigger_shortcuts(self) -> bool:
         try:
@@ -244,7 +297,7 @@ class Composer(TextArea):
             and not self._has_attachments()
             and not self.input_history_browsing
             and (ac is None or not ac.display)
-            and not self._has_open_overlay()
+            and not has_open_overlay(self)
             and self._trigger_shortcuts()
         ):
             event.prevent_default()
@@ -315,10 +368,18 @@ class Composer(TextArea):
                 event.stop()
                 self._schedule_controller_call(action)
                 return
+        if self.shell_mode and not self.text and event.key in ("escape", "backspace"):
+            event.prevent_default()
+            event.stop()
+            self.set_shell_mode(False)
+            return
         # ESC interrupts from the focused composer only, so modal ESC still works.
         if event.key == "escape":
             event.prevent_default()
             event.stop()
+            cancel_voice = getattr(self.app, "cancel_voice", None)
+            if callable(cancel_voice) and cancel_voice():
+                return
             controller = getattr(self.app, "controller", None)
             if controller is not None:
                 # Retain task reference so it is not GC'd mid-run (RUF006).
@@ -333,6 +394,8 @@ class Composer(TextArea):
         if event.key == "enter":
             event.prevent_default()
             event.stop()
+            if newline_from_backslash(self):
+                return
             self.post_message(self.Submitted(self.text, busy_mode="steer"))
             return
         if event.key == "ctrl+d":
@@ -344,6 +407,8 @@ class Composer(TextArea):
             return
         simple_keys: dict[str, Callable[[], Any]] = {
             "ctrl+j": lambda: self.insert("\n"),
+            "shift+enter": lambda: self.insert("\n"),
+            "ctrl+r": lambda: self._schedule_controller_call(self._search_history),
             "ctrl+v": lambda: self.post_message(
                 self.PasteClipboardRequested(image_only=False)
             ),
@@ -359,7 +424,18 @@ class Composer(TextArea):
             event.stop()
             self.post_message(self.PopAttachmentRequested())
             return
+        if event.key == "backspace" and delete_paste_token(self):
+            event.prevent_default()
+            event.stop()
+            return
         await super()._on_key(event)
+
+    async def _search_history(self) -> None:
+        from sake.app.tui.history_search import search_history
+
+        controller = getattr(self.app, "controller", None)
+        if controller is not None:
+            await search_history(controller)
 
     async def _on_paste(self, event: events.Paste) -> None:
         if not event.text:
@@ -373,10 +449,20 @@ class Composer(TextArea):
             event.stop()
             self.post_message(self.PasteFilePaths(tuple(images), tuple(files)))
             return
+        if paste_text(self, event.text):
+            event.prevent_default()
+            event.stop()
+            return
         # Textual dispatches _on_paste along the MRO; returning without
         # prevent_default() lets TextArea._on_paste insert plain text once.
 
     def on_text_area_changed(self, _event: TextArea.Changed) -> None:
+        if not self.shell_mode and self.text.startswith(SHELL_PREFIXES):
+            row, column = self.cursor_location
+            self.text = self.text[1:].lstrip(" ")
+            self.move_cursor((row, max(0, column - 1) if row == 0 else column))
+            self.set_shell_mode(True)
+            return
         self._input_history.note_text(self.text)
         self._fit_height()
         self.post_message(self.TextChanged(self.text))

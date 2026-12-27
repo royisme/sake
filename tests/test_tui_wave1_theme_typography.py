@@ -16,7 +16,7 @@ from textual.widgets._markdown import MarkdownH1, MarkdownParagraph, MarkdownTab
 from sake.app.build import build_app_runtime
 from sake.app.tui import SakeApp
 from sake.app.tui.code_fence import SakeCodeFence
-from sake.app.tui.statusbar import StatusBar
+from sake.app.tui.statusbar import StatusBar, StatusBarData
 from sake.app.tui.theme import get_theme, theme_for_app
 from sake.app.tui.widgets import AssistantMessageView, Composer
 from sake.config import load_prefs
@@ -321,7 +321,9 @@ async def test_no_color_suppresses_theme_colors_but_keeps_text(
         assert "#" not in theme.style("fg", bg="bg", bold=True)
         assert theme.state("done").glyph
     text = StatusBar._build_text(
-        StatusBar._data, 120, theme=get_theme("paper", no_color=True)
+        StatusBarData(pwd="~", branch="main", git_dirty=True, ctx_pct=90.0),
+        120,
+        theme=get_theme("paper", no_color=True),
     )
     assert text.plain
     assert all("#" not in str(span.style) for span in text.spans)

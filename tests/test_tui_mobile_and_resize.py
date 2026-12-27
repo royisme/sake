@@ -322,7 +322,6 @@ async def test_narrow_viewport_adapts_welcome_placeholder_cursor_and_modals(
 
         status_text = str(app.query_one("#status-line", StatusBar).render())
         session_text = str(app.query_one(SessionBar).render())
-        assert "○" in status_text
         assert "ctx" not in status_text
         assert "workspace" in session_text
         assert "claude-opus-5-5" in session_text

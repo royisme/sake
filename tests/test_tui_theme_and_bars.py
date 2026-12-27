@@ -336,11 +336,11 @@ def test_build_session_bar_data_session_index_label() -> None:
 
 def test_hints_idle_default_and_narrow() -> None:
     left, right = hints_for_state("idle")
-    assert left == []
-    assert right is None
+    assert left == [KeyHint("Shift+Tab", "Mode")]
+    assert right == KeyHint("?", "Shortcuts")
     narrow_left, narrow_right = hints_for_state("idle", narrow=True)
-    assert narrow_left == []
-    assert narrow_right is None
+    assert narrow_left == left
+    assert narrow_right == KeyHint("?", "Help")
 
 
 def test_hints_context_warn_overrides_idle_and_done() -> None:
@@ -407,12 +407,12 @@ def test_hints_awaiting_failed_interrupted() -> None:
     assert hints_for_state("unknown-state") == ([], None)
 
 
-def test_key_hint_bar_text_wide_right_aligns_help() -> None:
+def test_key_hint_bar_text_wide_ends_with_help() -> None:
     text = KeyHintBar.build_text("idle", 120, context_warn=True)
     assert "/compact Compact" in text.plain
     assert "? Shortcuts" in text.plain
     assert text.plain.endswith("Shortcuts")
-    assert text.cell_len == 120
+    assert text.cell_len < 120
 
 
 def test_key_hint_bar_narrow_drops_trailing_hints() -> None:

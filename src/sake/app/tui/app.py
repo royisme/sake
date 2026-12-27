@@ -40,6 +40,7 @@ from sake.app.tui.osc_status import (
 from sake.app.tui.routes import Route, SessionRoute, navigate
 from sake.app.tui.session_bar import SessionBar
 from sake.app.tui.session_controller import SessionController
+from sake.app.tui.shell_mode import stop_shell
 from sake.app.tui.swarm_view import SwarmViewAdapter
 from sake.app.tui.theme import DEFAULT_THEME, build_textual_themes
 from sake.app.tui.views import DockView, SidebarView
@@ -62,7 +63,7 @@ class SakeApp(CrashGuard):
 
     BINDINGS: ClassVar[list[BindingType]] = [
         # Ctrl+C never quits: it clears the input, or steers/aborts a running
-        # turn (3-state machine in turns.action_ctrl_c). Quit is on Ctrl+D
+        # turn (3-state machine in gestures.action_ctrl_c). Quit is on Ctrl+D
         # below — the modern CLI convention (ESC interrupts, Ctrl+D quits).
         Binding("ctrl+c", "ctrl_c", "Interrupt / clear", show=False, priority=True),
         Binding(
@@ -253,6 +254,7 @@ class SakeApp(CrashGuard):
         self._swarm_view.close()
         clear_terminal_title(self)
         if self.controller is not None:
+            await stop_shell(self.controller)
             await self.controller._detach_runtime()
         host = getattr(self, "host", None)
         if host is not None and self.host_tui_owned:

@@ -23,6 +23,7 @@ from sake.app.motion.reveal import RevealBuffer
 from sake.app.tui import (
     chrome,
     command_flow,
+    gestures,
     streaming,
     suggestion,
     tool_events,
@@ -60,6 +61,7 @@ class SessionController:
         self._runtime_bus: Any = None
         self._prompt_suggestion_defer_depth: int = 0
         self._deferred_prompt_suggestion: PromptSuggestion | None = None
+        self._shell_task: asyncio.Task[None] | None = None
         # ``_last_ctrl_c`` lives on ``SakeApp`` (tests assign it there).
 
     @property
@@ -350,7 +352,7 @@ class SessionController:
         await streaming.append_message(self, role, content)
 
     async def action_ctrl_c(self) -> None:
-        await turns.action_ctrl_c(self)
+        await gestures.action_ctrl_c(self)
 
     async def action_retry_failed(self) -> None:
         await turns.action_retry_failed(self)
@@ -368,10 +370,10 @@ class SessionController:
         ui_sync.show_shortcuts_help(self)
 
     async def action_ctrl_d(self) -> None:
-        await turns.ctrl_d_quit(self)
+        await gestures.ctrl_d_quit(self)
 
     async def action_escape(self) -> None:
-        await turns.action_escape(self)
+        await gestures.action_escape(self)
 
     async def action_copy_selection(self) -> None:
         await turns.action_copy_selection(self)
