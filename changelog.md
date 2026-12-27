@@ -4,6 +4,9 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+- Make Code Mode work on Linux: a seccomp filter inside bubblewrap forbids subprocesses and further execs, and the worker now sees only the Python runtime instead of the whole filesystem.
+- Name the actual Linux requirements when the Code Mode sandbox cannot start.
+
 - Redraw the welcome art as liquid motion: an arcing pour that fills the cup, a tumbling cap with spray and mist, and a separate palette for light themes that follows `/theme`.
 
 - Fix `SpillStore` session ID provider recursing into its own store during guarded tool execution.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -58,6 +59,11 @@ from sake.capability.tools.local import LocalOperations
 from sake.capability.tools.ptc import PtcError
 from sake.capability.tools.registry import create_core_registry
 from sake.provider.types import ChatCompletionMessageToolCall, Function
+
+needs_worker_sandbox = pytest.mark.skipif(
+    sys.platform != "darwin" and shutil.which("bwrap") is None,
+    reason="the worker sandbox needs Seatbelt (macOS) or bubblewrap (Linux)",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -717,28 +723,26 @@ def test_worker_policy_and_deny_paths(tmp_path: Path) -> None:
     assert any(str(path).endswith(".netrc") for path in deny)
 
 
-async def test_resolve_worker_sandbox_fail_closed_without_opt_in(
+@needs_worker_sandbox
+async def test_resolve_worker_sandbox_is_isolated_without_opt_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("SAKE_CODEMODE_UNSANDBOXED", "0")
-    if sys.platform == "darwin":
-        wrapper, sandboxed, backend = await resolve_worker_sandbox(tmp_path)
-        assert sandboxed is True
-        assert wrapper is not None
-        assert backend == "seatbelt"
-    else:
-        pytest.skip("no OS sandbox backend on this platform")
+    wrapper, sandboxed, backend = await resolve_worker_sandbox(tmp_path)
+    assert sandboxed is True
+    assert wrapper is not None
+    assert backend == ("seatbelt" if sys.platform == "darwin" else "bwrap")
 
 
+@needs_worker_sandbox
 async def test_resolve_worker_sandbox_unsandboxed_opt_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("SAKE_CODEMODE_UNSANDBOXED", "1")
     assert unsandboxed_allowed() is True
     # With a working backend the sandbox is still preferred.
-    if sys.platform == "darwin":
-        _wrapper, sandboxed, _backend = await resolve_worker_sandbox(tmp_path)
-        assert sandboxed is True
+    _wrapper, sandboxed, _backend = await resolve_worker_sandbox(tmp_path)
+    assert sandboxed is True
 
 
 async def test_resolve_worker_sandbox_unavailable_backend_paths(
@@ -761,8 +765,8 @@ async def test_resolve_worker_sandbox_unavailable_backend_paths(
     assert backend == "unsandboxed"
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is darwin-only")
-async def test_seatbelt_worker_cannot_read_ssh_dir(tmp_path: Path) -> None:
+@needs_worker_sandbox
+async def test_worker_cannot_read_ssh_dir(tmp_path: Path) -> None:
     session = _session(tmp_path)
     controller = await _controller_for(session, tmp_path)
     await controller.set_mode("on")
@@ -1003,7 +1007,7 @@ def test_codemode_prompt_section_empty_when_off(tmp_path: Path) -> None:
     assert os.environ.get("SAKE_CODEMODE", "off") == "off"
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="sandboxed worker is darwin-only")
+@needs_worker_sandbox
 async def test_codemode_prompt_and_description_state_run_code_contract(
     tmp_path: Path,
 ) -> None:
@@ -1034,8 +1038,8 @@ async def test_codemode_prompt_and_description_state_run_code_contract(
 # --- security, confinement, lineage, TUI regressions ---------------------------
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="Seatbelt is darwin-only")
-async def test_seatbelt_worker_denies_execv_sibling_and_direct_ws_reads(
+@needs_worker_sandbox
+async def test_worker_denies_execv_sibling_and_direct_ws_reads(
     tmp_path: Path,
 ) -> None:
     ws = tmp_path / "ws"
@@ -1058,7 +1062,8 @@ async def test_seatbelt_worker_denies_execv_sibling_and_direct_ws_reads(
             "    try:\n"
             "        open(path).read()\n"
             "        res[key] = 'LEAKED'\n"
-            "    except PermissionError:\n"
+            # Seatbelt refuses the read; under bwrap the file does not exist.
+            "    except (PermissionError, FileNotFoundError):\n"
             "        res[key] = 'DENIED'\n"
             "try:\n"
             "    os.execv('/bin/echo', ['echo', 'BAD'])\n"
@@ -1079,13 +1084,24 @@ async def test_seatbelt_worker_denies_execv_sibling_and_direct_ws_reads(
         await controller.aclose()
 
 
-async def test_bwrap_fails_closed_for_no_subprocess(tmp_path: Path) -> None:
-    from sake.capability.sandbox.bwrap import BwrapBackend
+async def test_linux_error_names_what_the_sandbox_needs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sake.capability.codemode import sandbox as sandbox_mod
+    from sake.capability.sandbox import SandboxUnavailableError
 
-    policy = build_worker_policy(tmp_path)
-    reason = await BwrapBackend(binary="/bin/true").unavailable_reason(policy)
-    assert reason is not None
-    assert "seccomp" in reason
+    async def _unavailable(_policy: object) -> None:
+        raise SandboxUnavailableError(("bwrap: `bwrap` not found on PATH",))
+
+    monkeypatch.setattr(sandbox_mod, "resolve_sandbox_backend", _unavailable)
+    monkeypatch.setattr(sandbox_mod.sys, "platform", "linux")
+    with pytest.raises(RuntimeError) as caught:
+        await resolve_worker_sandbox(tmp_path)
+
+    message = str(caught.value)
+    assert "`bwrap` not found on PATH" in message
+    assert "user namespaces" in message
+    assert "Seatbelt" not in message
 
 
 async def test_untrusted_only_mode_allows_sandboxed_read_denies_nested_write(
