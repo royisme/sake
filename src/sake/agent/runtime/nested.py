@@ -65,9 +65,9 @@ def is_subagent_context() -> bool:
     return _IN_SUBAGENT.get()
 
 
-_ACTIVE_MODEL_CONTEXT: contextvars.ContextVar[
-    tuple[str | None, str | None] | None
-] = contextvars.ContextVar("sake_active_model_context", default=None)
+_ACTIVE_MODEL_CONTEXT: contextvars.ContextVar[tuple[str | None, str | None] | None] = (
+    contextvars.ContextVar("sake_active_model_context", default=None)
+)
 
 
 def enter_active_model(

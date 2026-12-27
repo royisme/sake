@@ -4,6 +4,8 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+- Fix `SpillStore` session ID provider recursing into its own store during guarded tool execution.
+
 - Add 125KiB image re-encoding and stepped context image budget eviction.
 - Add `?q=` query support to `read` for vision-based image questions, jq-subset JSON/JSONL filtering, and read-only SQLite queries.
 - Add loop guard redirect injection to recover from repeated failing tool calls.

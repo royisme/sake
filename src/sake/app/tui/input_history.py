@@ -15,9 +15,7 @@ _UNSET = object()
 def auto_nudge_ids(entries: Sequence[TapeEntry], lineage_ids: set[int]) -> set[int]:
     """Return USER entry ids injected by ``pre_stop`` auto-nudges."""
     sources = injected_user_sources(entries, lineage_ids)
-    return {
-        uid for uid, source in sources.items() if source in AUTO_INJECTED_SOURCES
-    }
+    return {uid for uid, source in sources.items() if source in AUTO_INJECTED_SOURCES}
 
 
 def history_entries(entries: Sequence[TapeEntry], auto_ids: set[int]) -> list[str]:

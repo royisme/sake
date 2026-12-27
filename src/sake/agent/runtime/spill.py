@@ -49,6 +49,15 @@ class SpillStore:
         outer = PERSIST_GATE.get()
         return lambda: self.can_persist() and outer()
 
+    def session_provider(self) -> Callable[[], str | None]:
+        outer = SESSION_ID_PROVIDER.get()
+
+        def provide() -> str | None:
+            bound = self.session_id_getter()
+            return bound if bound is not None else outer()
+
+        return provide
+
     def resolve_session_id(self, explicit: str | None = None) -> str | None:
         if explicit is not None:
             return explicit

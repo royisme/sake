@@ -102,9 +102,7 @@ async def read_tool(
         return _read_directory(path, data.max_bytes)
     active_model = active_model_fn() if active_model_fn is not None else None
     if data.mode == "image" or (data.mode == "text" and is_supported_image_path(path)):
-        return await asyncio.to_thread(
-            read_image_file, path, active_model=active_model
-        )
+        return await asyncio.to_thread(read_image_file, path, active_model=active_model)
     return _read_text(path, data)
 
 

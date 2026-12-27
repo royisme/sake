@@ -434,7 +434,7 @@ async def run_guarded_handler(
         timeout_seconds=tool_budget,
     )
     token = PERSIST_GATE.set(spill.gate())
-    sid_token = SESSION_ID_PROVIDER.set(spill.resolve_session_id)
+    sid_token = SESSION_ID_PROVIDER.set(spill.session_provider())
     try:
         task = asyncio.create_task(call_handler(definition.handler, arguments, context))
     finally:
