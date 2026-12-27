@@ -10,17 +10,27 @@ own the agent run.
 
 import contextlib
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from textual.css.query import NoMatches
 
 from sake.agent.harness import AdmissionDecision
 from sake.agent.harness.ask import Choice, Question
+from sake.agent.harness.queues import BusyMode
 from sake.agent.loop import LoopStatus
 from sake.app.tui import streaming, suggestion, ui_sync
 from sake.app.tui.attachments import format_user_transcript
 from sake.app.tui.render import message_view, role_tag
+from sake.app.tui.turn_settlement import (
+    handoff_next_pending,
+    has_queues,
+    is_active_owner,
+    is_armed_judge_goal,
+    settle_final_turn,
+    sync_pending_if_active,
+    wait_for_turn,
+)
 from sake.app.tui.turn_state import TurnRecord, TurnState
 from sake.app.tui.turn_view import TurnDivider
 from sake.app.tui.widgets import Composer
@@ -28,13 +38,27 @@ from sake.host import HostTurnResult
 from sake.provider.types import ImageAttachment
 
 
+def _attachment_bar(app: Any) -> Any:
+    with contextlib.suppress(Exception):
+        return app._dock().attachment_bar
+    return None
+
+
+def _has_draft_attachments(app: Any) -> bool:
+    bar = _attachment_bar(app)
+    return bool(bar is not None and bar.has_attachments())
+
+
 def start_turn(
     app: Any,
     text: str,
     images: Sequence[ImageAttachment] = (),
+    busy_mode: BusyMode | None = None,
 ) -> None:
     """Launch the turn through the in-process host."""
-    if images:
+    if busy_mode is not None:
+        app._run_turn(text, tuple(images), busy_mode=busy_mode)
+    elif images:
         app._run_turn(text, tuple(images))
     else:
         app._run_turn(text)
@@ -44,10 +68,13 @@ async def submit_text(
     app: Any,
     text: str,
     images: Sequence[ImageAttachment] = (),
+    busy_mode: BusyMode | None = None,
 ) -> None:
     """Submit one user message or slash command."""
     assert app.mode is not None
-    if images:
+    if busy_mode is not None:
+        await app.mode.submit_text(text, images=tuple(images), busy_mode=busy_mode)
+    elif images:
         await app.mode.submit_text(text, images=tuple(images))
     else:
         await app.mode.submit_text(text)
@@ -59,6 +86,8 @@ async def mount_user_turn(
     images: Sequence[ImageAttachment] = (),
     *,
     wall_time: str | None = None,
+    target_sid: str | None = None,
+    target_runtime: Any = None,
 ) -> TurnRecord:
     """Start a conversation turn and append divider + user message to transcript."""
     attached = tuple(images)
@@ -70,7 +99,11 @@ async def mount_user_turn(
     transcript_view.last_user_prompt = text
     transcript_view.last_user_images = attached
     await transcript_view.append(TurnDivider(turn.started_wall))
+    if not is_active_owner(app, target_sid, target_runtime):
+        return turn
     await transcript_view.append(role_tag("user"))
+    if not is_active_owner(app, target_sid, target_runtime):
+        return turn
     await transcript_view.append(message_view("user", rendered))
     return turn
 
@@ -79,57 +112,118 @@ async def submit_user_turn(
     app: Any,
     text: str,
     images: Sequence[ImageAttachment] = (),
+    busy_mode: BusyMode | None = None,
+    *,
+    target_sid: str | None = None,
+    target_runtime: Any = None,
+    on_busy_admitted: Callable[[], None] | None = None,
 ) -> None:
     """Admit one user turn through the in-process AgentHost."""
-    assert app.runtime is not None and app.host is not None
-    assert app.active_session_id is not None
+    assert app.host is not None
+    sid = target_sid if target_sid is not None else app.active_session_id
+    runtime = target_runtime if target_runtime is not None else app.runtime
+    assert runtime is not None and sid is not None
     attached = tuple(images)
     rendered = format_user_transcript(text, attached)
+    was_process = False
+    cycle_one_settled = False
 
     async def on_turn(ctx: Any) -> Any:
+        nonlocal was_process, cycle_one_settled
         if ctx.decision in (AdmissionDecision.FOLLOW_UP, AdmissionDecision.STEER):
-            with contextlib.suppress(NoMatches):
-                app._dock().enqueue_pending(
-                    text,
-                    display_text=rendered,
-                    mode=ctx.decision.value,
-                )
+            if on_busy_admitted is not None:
+                on_busy_admitted()
+            if is_active_owner(app, sid, runtime):
+                with contextlib.suppress(NoMatches):
+                    dock = app._dock()
+                    if has_queues(runtime):
+                        dock.sync_pending_from_runtime(runtime)
+                    else:
+                        dock.enqueue_pending(
+                            text,
+                            display_text=rendered,
+                            mode=ctx.decision.value,
+                        )
             return None
         if ctx.decision != AdmissionDecision.PROCESS:
             return None
-        await mount_user_turn(app, text, attached)
-        ui_sync.sync_chrome(app)
-        result = (
-            await app._run_agent_turn(text, images=attached)
-            if attached
-            else await app._run_agent_turn(text)
+        was_process = True
+        if is_active_owner(app, sid, runtime):
+            await mount_user_turn(
+                app,
+                text,
+                attached,
+                target_sid=sid,
+                target_runtime=runtime,
+            )
+            if is_active_owner(app, sid, runtime):
+                ui_sync.sync_chrome(app)
+        result = await app._run_agent_turn(
+            text,
+            images=attached,
+            target_sid=sid,
+            target_runtime=runtime,
         )
+        cycle_one_settled = getattr(
+            result, "status", None
+        ) != LoopStatus.MAX_STEPS or not is_armed_judge_goal(runtime)
         return HostTurnResult(loop_result=result)
 
     completed_cleanly = False
+    handed_off = False
     app._prompt_suggestion_defer_depth = (
         getattr(app, "_prompt_suggestion_defer_depth", 0) + 1
     )
     try:
-        submission = (
-            await app.host.submit(
-                app.active_session_id, text, images=attached, on_turn=on_turn
-            )
-            if attached
-            else await app.host.submit(app.active_session_id, text, on_turn=on_turn)
+        submit_kwargs: dict[str, Any] = {"on_turn": on_turn}
+        if attached:
+            submit_kwargs["images"] = attached
+        if busy_mode is not None:
+            submit_kwargs["busy_mode"] = busy_mode
+        submission = await app.host.submit(sid, text, **submit_kwargs)
+        final_result = await wait_for_turn(submission)
+        final_loop = getattr(final_result, "loop_result", None)
+        final_status = getattr(final_loop, "status", None)
+        final_stop_reason = getattr(final_loop, "stop_reason", None)
+        completed_cleanly = was_process and final_status in (
+            LoopStatus.COMPLETED,
+            None,
         )
-        await submission.wait()
-        completed_cleanly = True
+        if was_process:
+            await settle_final_turn(
+                app,
+                final_loop,
+                sid,
+                runtime,
+                cycle_one_settled=cycle_one_settled,
+                update_header=_update_turn_header,
+            )
+            if (
+                final_status == LoopStatus.COMPLETED
+                and final_stop_reason != "tool_terminate"
+            ):
+                handed_off = handoff_next_pending(app, sid, runtime, submit_user_turn)
+                if handed_off:
+                    completed_cleanly = False
+            elif final_status not in (LoopStatus.COMPLETED, None):
+                sync_pending_if_active(app, sid, runtime)
+        elif final_loop is not None and final_status is LoopStatus.TOOL_ERROR:
+            app.notify(final_loop.error or "", severity="error", markup=False)
     finally:
-        # The host lands its terminal status only after ``on_turn`` returns, so
-        # this is the first point where the sidebar sees the post-turn state.
-        ui_sync.finish_turn_chrome(app)
+        active_now = is_active_owner(app, sid, runtime)
+        if was_process and active_now:
+            ui_sync.finish_turn_chrome(app)
         depth = max(0, getattr(app, "_prompt_suggestion_defer_depth", 1) - 1)
         app._prompt_suggestion_defer_depth = depth
         if depth == 0:
             pending = getattr(app, "_deferred_prompt_suggestion", None)
             app._deferred_prompt_suggestion = None
-            if completed_cleanly and pending is not None:
+            if (
+                completed_cleanly
+                and active_now
+                and pending is not None
+                and not handed_off
+            ):
                 await suggestion.on_prompt_suggestion(app, pending)
 
 
@@ -137,22 +231,34 @@ async def run_agent_turn(
     app: Any,
     text: str,
     images: Sequence[ImageAttachment] = (),
+    target_sid: str | None = None,
+    target_runtime: Any = None,
 ) -> Any:
     """Run one PROCESS turn through the agent loop with streaming."""
+    runtime = target_runtime if target_runtime is not None else app.runtime
+    assert runtime is not None
+    if not is_active_owner(app, target_sid, runtime):
+        return (
+            await runtime.submit_user(text, images=images)
+            if images
+            else await runtime.submit_user(text)
+        )
     await app._mount_spinner()
     await streaming.ensure_turn_header(app)
     app._turn_had_assistant = True
     ui_sync.sync_chrome(app)
     app._streamed_any = False
-    assert app.runtime is not None
     try:
         result = (
-            await app.runtime.submit_user(text, images=images)
+            await runtime.submit_user(text, images=images)
             if images
-            else await app.runtime.submit_user(text)
+            else await runtime.submit_user(text)
         )
     finally:
-        await app._stop_stream()
+        if is_active_owner(app, target_sid, runtime):
+            await app._stop_stream()
+    if not is_active_owner(app, target_sid, runtime):
+        return result
     if result.status == LoopStatus.COMPLETED:
         app._transcript.state_machine.complete_turn(
             answer_text=result.assistant_text or ""
@@ -161,27 +267,32 @@ async def run_agent_turn(
             await app._show_assistant_text(result.assistant_text)
     elif result.status == LoopStatus.CANCELLED:
         app._transcript.state_machine.interrupt_turn()
+        streaming.interrupt_spinner(app)
         ui_sync.sync_chrome(app)
         _update_turn_header(app)
     elif result.status == LoopStatus.MAX_STEPS:
-        # ``app.runtime`` is asserted non-None above; the budget comes from the
-        # session's own LoopConfig so the message names the real bound.
-        max_steps = app.runtime.loop_config.max_steps
-        await app._show_assistant_text(
-            f"**stopped:** step budget reached (max_steps={max_steps}) — work so "
-            'far is on the tape; send "continue" to resume, or raise it via '
-            "SAKE_MAX_STEPS / prefs.max_steps."
-        )
-        app._transcript.state_machine.fail_turn(
-            f"step budget reached (max_steps={max_steps})"
-        )
+        if not is_armed_judge_goal(runtime):
+            max_steps = runtime.loop_config.max_steps
+            await app._show_assistant_text(
+                f"**stopped:** step cap reached (max_steps={max_steps}) — "
+                "press Enter to continue, or unset prefs.max_steps / "
+                "set SAKE_MAX_STEPS=0 for unlimited."
+            )
+            if is_active_owner(app, target_sid, runtime):
+                app._transcript.state_machine.interrupt_turn()
+                _update_turn_header(app)
+                sync_pending_if_active(app, target_sid, runtime)
     else:
+        await streaming.finish_thinking_block(app)
         error = result.error or result.stop_reason or result.status.value
         await app._show_assistant_text(f"**error:** {error}")
-        app._transcript.state_machine.fail_turn(error, stderr=result.error or "")
-    app._active_assistant = None
-    app._streamed_any = False
-    app._turn_had_assistant = False
+        if is_active_owner(app, target_sid, runtime):
+            app._transcript.state_machine.fail_turn(error, stderr=result.error or "")
+            streaming.fail_spinner(app, error)
+    if is_active_owner(app, target_sid, runtime):
+        app._active_assistant = None
+        app._streamed_any = False
+        app._turn_had_assistant = False
     return result
 
 
@@ -258,9 +369,14 @@ async def action_ctrl_c(app: Any) -> None:
     running turn (if any) and exits. Ctrl+D remains the single-press quit.
     """
     composer = app.query_one("#prompt-input", Composer)
-    if composer.text:
+    bar = _attachment_bar(app)
+    if composer.text or (bar is not None and bar.has_attachments()):
         composer.reset_input_history()
         composer.text = ""
+        composer.suggestion = ""
+        with contextlib.suppress(Exception):
+            if bar is not None:
+                bar.clear()
         app._hide_slash_complete()
         app._last_ctrl_c = None
         return
@@ -289,7 +405,7 @@ async def action_ctrl_c(app: Any) -> None:
 async def ctrl_d_quit(app: Any) -> None:
     """Quit on Ctrl+D, confirming once when host work is active."""
     composer = app.query_one("#prompt-input", Composer)
-    if composer.text:
+    if composer.text or _has_draft_attachments(app):
         return  # don't discard a draft
     active = []
     host = app.host
@@ -357,7 +473,7 @@ async def abort_turn(app: Any) -> None:
     # has no orphan task.
     await app.host.cancel(app.active_session_id)
     await app._stop_stream()
-    app._stop_spinner()
+    streaming.interrupt_spinner(app)
     msg = "⊘ Interrupted"
     if cancelled:
         msg += f"  ({cancelled} sub-agent{'s' if cancelled != 1 else ''} cancelled)"

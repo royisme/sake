@@ -1,10 +1,16 @@
-"""Compaction and context-overflow recovery flow for ``AgentSession``."""
+"""Compaction flow for ``AgentSession``."""
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
+from sake.agent.harness.compact_triggers import (
+    restored_files_budget,
+    should_compact,
+    user_messages_budget,
+)
 from sake.agent.harness.context_budget import (
     DEFAULT_CONTEXT_WINDOW,
     ContextWindow,
@@ -12,25 +18,22 @@ from sake.agent.harness.context_budget import (
 )
 from sake.agent.harness.memory_flow import freeze_directory_on_compaction
 from sake.agent.harness.run_state import RunState
+from sake.agent.harness.subagents import spec_profile
 from sake.agent.loop import LoopResult
 from sake.agent.runtime import TapeEntryKind
 from sake.agent.runtime.compaction import Compactor, ExtractCompactor, LLMCompactor
+from sake.agent.runtime.compaction.prompts import compaction_prompt
+from sake.agent.runtime.compaction.restore import restore_modified_files
+from sake.agent.runtime.compaction.user_messages import render_user_messages
 from sake.agent.runtime.surface import entries_to_messages, find_balanced_cut_index
+from sake.agent.runtime.tape import TapeEntry
 from sake.agent.runtime.types import MemoryContextProvider
 from sake.provider import model_registry
 from sake.provider.client import ProviderClient
 from sake.provider.clients.converter.media_parts import strip_images_for_text_only
 from sake.provider.types import Message, Role
 
-_COMPACT_SYSTEM = (
-    "You compress prior conversation history. Produce a concise summary that "
-    "preserves decisions made, facts established, file paths, and open tasks. "
-    "Omit pleasantries. Output only the summary."
-)
-
-_STICKY_PRUNE_TOOLS = frozenset(
-    {"skill", "memory", "memory_search", "memory_save", "memory_forget"}
-)
+logger = logging.getLogger(__name__)
 
 
 class CompactionFlowHost(Protocol):
@@ -52,7 +55,11 @@ class CompactionFlowHost(Protocol):
     def session(self) -> Any: ...
 
     async def compact(
-        self, *, keep_recent: int | None = None, force: bool = False
+        self,
+        *,
+        keep_recent: int | None = None,
+        force: bool = False,
+        focus: str = "",
     ) -> str: ...
 
     def prune_tool_output(self, *, force: bool = False) -> dict[str, int]: ...
@@ -69,91 +76,11 @@ class CompactionFlowHost(Protocol):
         self, *, keep_recent: int, force: bool = False
     ) -> int | None: ...
 
-    def _resolve_compactor(self) -> Compactor: ...
+    def _resolve_compactor(self, *, focus: str = "") -> Compactor: ...
 
     def resolve_role_runtime(self, slot: str) -> tuple[ProviderClient, str | None]: ...
 
     def refresh_task_ledger(self) -> None: ...
-
-
-def compaction_ladder(
-    owner: CompactionFlowHost,
-) -> list[tuple[str, Callable[[], Awaitable[bool]]]]:
-    """Progressive context-reduction steps, cheapest first."""
-    keep = owner.session.config.compact_policy.keep_recent_turns
-
-    async def _prune() -> bool:
-        return bool(owner.prune_tool_output(force=True)["pruned_results"])
-
-    async def _summarize(keep_recent: int) -> bool:
-        outcome = await owner.compact(force=True, keep_recent=keep_recent)
-        return outcome.startswith("Compacted")
-
-    return [
-        ("prune_tool_output", _prune),
-        ("summarize_old_turns", lambda: _summarize(keep)),
-        ("summarize_to_last_turn", lambda: _summarize(1)),
-    ]
-
-
-async def retry_after_context_overflow(
-    owner: CompactionFlowHost, result: LoopResult
-) -> LoopResult:
-    """Recover from context overflow with progressive compaction."""
-    policy = owner.session.config.compact_policy
-    owner.session.tape.append_event(
-        "context.overflow",
-        {"message": "Provider rejected context length.", "attempt": 0},
-    )
-    if not policy.retry_on_context_length or policy.max_context_length_retries <= 0:
-        return result
-
-    passes = 0
-    for step_name, reduce in owner._compaction_ladder():
-        if passes >= policy.max_context_length_retries:
-            break
-        try:
-            progressed = await reduce()
-        except Exception as exc:
-            owner.session.tape.append_event(
-                "context.overflow.retry_failed",
-                {
-                    "step": step_name,
-                    "error_type": type(exc).__name__,
-                    "message": str(exc),
-                },
-            )
-            return result
-        window = snapshot(owner.session, owner.model)
-        owner.session.tape.append_event(
-            "context.overflow.compaction",
-            {
-                "step": step_name,
-                "progressed": progressed,
-                "estimate_tokens": window.total,
-                "fits": projected_context_fits(owner, window),
-            },
-        )
-        if not progressed:
-            continue
-        passes += 1
-        retried = await owner._run_agent_once()
-        if retried.error_type != "ContextLengthError":
-            return retried
-        result = retried
-        owner.session.tape.append_event(
-            "context.overflow",
-            {"message": "Retry still exceeded context length.", "attempt": passes},
-        )
-
-    owner.session.tape.append_event(
-        "context.overflow.exhausted",
-        {
-            "message": "Context irreducible after progressive compaction.",
-            "estimate_tokens": snapshot(owner.session, owner.model).total,
-        },
-    )
-    return result
 
 
 def context_window(owner: CompactionFlowHost) -> int:
@@ -170,6 +97,31 @@ def projected_context_fits(owner: CompactionFlowHost, window: ContextWindow) -> 
     return window.total + reserve < context_window
 
 
+async def _compact_or_record_failure(
+    owner: CompactionFlowHost,
+    trigger: str,
+    *,
+    force: bool = False,
+    within_turn: bool = False,
+) -> str | None:
+    """Run automatic compaction; its failure must never cost the user's turn."""
+    try:
+        if within_turn:
+            return await compact(owner, within_turn=True)
+        return await owner.compact(force=force)
+    except Exception as exc:
+        logger.warning("%s compaction failed", trigger, exc_info=exc)
+        owner.session.tape.append_event(
+            "compaction.failed",
+            {
+                "trigger": trigger,
+                "error_type": type(exc).__name__,
+                "message": str(exc),
+            },
+        )
+        return None
+
+
 async def maybe_preflight_compact(owner: CompactionFlowHost) -> None:
     """Compact before the provider call when the projected prompt is too full."""
     if owner.provider is None:
@@ -179,7 +131,9 @@ async def maybe_preflight_compact(owner: CompactionFlowHost) -> None:
     window = snapshot(owner.session, owner.model)
     if context_window <= 0 or projected_context_fits(owner, window):
         return
-    compact_result = await owner.compact(force=True)
+    compact_result = await _compact_or_record_failure(owner, "preflight", force=True)
+    if compact_result is None:
+        return
     owner.session.tape.append_event(
         "context.preflight_compact",
         {
@@ -198,7 +152,8 @@ async def maybe_idle_compact(owner: CompactionFlowHost) -> None:
         return
     window = snapshot(owner.session, owner.model)
     estimate = window.total
-    if owner.session.config.compact_policy.prune_tool_output and estimate >= int(
+    policy = owner.session.config.compact_policy
+    if policy.prune_tool_output and estimate + policy.reserve_tokens >= int(
         threshold * 0.85
     ):
         pruned = owner.prune_tool_output()
@@ -208,7 +163,9 @@ async def maybe_idle_compact(owner: CompactionFlowHost) -> None:
             estimate = window.total
     if not should_compact(owner, window):
         return
-    result = await owner.compact()
+    result = await _compact_or_record_failure(owner, "idle")
+    if result is None:
+        return
     entries = owner.session.tape.entries
     entry_id = entries[-1].id if entries else 0
     label = f"auto_compact_{entry_id}"
@@ -253,97 +210,6 @@ def maybe_threshold_checkpoints(owner: CompactionFlowHost) -> None:
             owner.run_state.fired_thresholds.add(frac)
 
 
-def _latest_tool_batch(entries: list[Any]) -> set[int]:
-    """Result ids of the trailing unread tool-call batch at the tape tail."""
-    batch: set[int] = set()
-    for entry in reversed(entries):
-        if entry.kind == TapeEntryKind.TOOL_RESULT:
-            batch.add(entry.id)
-            continue
-        if entry.kind == TapeEntryKind.ASSISTANT and entry.payload.get(
-            "message", {}
-        ).get("tool_calls"):
-            return batch
-        return set()
-    return set()
-
-
-def prune_tool_output(
-    owner: CompactionFlowHost, *, force: bool = False
-) -> dict[str, int]:
-    """Replace old tool-result bodies with a placeholder."""
-    policy = owner.session.config.compact_policy
-    if not force and not policy.prune_tool_output:
-        return {"pruned_results": 0, "pruned_tokens": 0}
-    protect = policy.prune_protect_tokens
-    seen = 0
-    before_id: int | None = None
-    prunable_tokens = 0
-    prunable_count = 0
-    entries = owner.session.tape.provider_entries()
-    latest_batch = _latest_tool_batch(entries)
-    for entry in reversed(entries):
-        if entry.kind != TapeEntryKind.TOOL_RESULT:
-            continue
-        if entry.payload.get("tool_name") in _STICKY_PRUNE_TOOLS:
-            continue
-        meta = entry.payload.get("metadata") or {}
-        if isinstance(meta, dict) and meta.get("pruned"):
-            continue
-        size = len(str(entry.payload.get("content", ""))) // 4
-        if (not force and entry.id in latest_batch) or seen < protect:
-            seen += size
-            continue
-        if before_id is None:
-            before_id = entry.id + 1
-        prunable_tokens += size
-        prunable_count += 1
-    if before_id is None or (
-        not force and prunable_tokens < policy.prune_minimum_tokens
-    ):
-        return {"pruned_results": 0, "pruned_tokens": 0}
-    owner.session.tape.mark_pruned(before_id, protect=_STICKY_PRUNE_TOOLS)
-    owner.session.tape.append_event(
-        "tool_output_pruned",
-        {
-            "before_id": before_id,
-            "pruned_results": prunable_count,
-            "pruned_tokens": prunable_tokens,
-        },
-    )
-    # Pruning may replace earlier task outputs, so re-pin the ledger in Role.SYSTEM.
-    owner.refresh_task_ledger()
-    return {"pruned_results": prunable_count, "pruned_tokens": prunable_tokens}
-
-
-def raw_compact_threshold(owner: CompactionFlowHost) -> int:
-    """Effective compaction threshold in tokens before the reserve margin."""
-    policy = owner.session.config.compact_policy
-    fraction = policy.compact_at_context_fraction
-    if fraction is not None:
-        window = (
-            model_registry.lookup(owner.model).context_window or DEFAULT_CONTEXT_WINDOW
-        )
-        return int(window * fraction)
-    return owner.session.config.idle_compact_at_tokens
-
-
-def should_compact(
-    owner: CompactionFlowHost,
-    window: ContextWindow,
-    *,
-    force: bool = False,
-) -> bool:
-    """Return whether policy says a compaction attempt should run."""
-    if force:
-        return True
-    threshold = owner._raw_compact_threshold()
-    if threshold <= 0:
-        return False
-    reserve = owner.session.config.compact_policy.reserve_tokens
-    return window.total + reserve >= threshold
-
-
 def find_compact_cut_point(
     owner: CompactionFlowHost,
     *,
@@ -368,13 +234,14 @@ def find_compact_cut_point(
     return branch_entries[cut_index].id
 
 
-def resolve_compactor(owner: CompactionFlowHost) -> Compactor:
+def resolve_compactor(owner: CompactionFlowHost, *, focus: str = "") -> Compactor:
     """Return the active compactor, defaulting to a live-provider LLMCompactor.
 
     The LLMCompactor uses the THINKING role slot when assigned; falls back to
     the session's own provider+model when unset (zero behaviour change until
     the slot is filled).
     """
+    mode = owner.session.config.compact_policy.mode
     if owner.compactor is not None:
         if (
             isinstance(owner.compactor, ExtractCompactor)
@@ -389,12 +256,23 @@ def resolve_compactor(owner: CompactionFlowHost) -> Compactor:
                     "reason": "recall disabled; keeping facts in the summary",
                 },
             )
-            client, model = owner.resolve_role_runtime("thinking")
-            return LLMCompactor(client, model, _COMPACT_SYSTEM)
+            return _llm_compactor(owner, compaction_prompt(mode, focus))
+        if isinstance(owner.compactor, LLMCompactor):
+            owner.compactor.tape = owner.session.tape
         return owner.compactor
     assert owner.provider is not None
+    return _llm_compactor(owner, compaction_prompt(mode, focus))
+
+
+def _llm_compactor(owner: CompactionFlowHost, prompt: str) -> LLMCompactor:
     client, model = owner.resolve_role_runtime("thinking")
-    return LLMCompactor(client, model, _COMPACT_SYSTEM)
+    return LLMCompactor(
+        client,
+        model,
+        prompt,
+        tape=owner.session.tape,
+        profile=spec_profile(owner, "thinking"),
+    )
 
 
 def _build_compaction_prefix_messages(
@@ -422,35 +300,89 @@ def _build_compaction_prefix_messages(
     return messages
 
 
+def _whole_history_cut(visible: list[TapeEntry]) -> int | None:
+    if not visible:
+        return None
+    last = visible[-1]
+    return last.id if last.kind == TapeEntryKind.USER else last.id + 1
+
+
+def _few_users_behind_compaction(visible: list[TapeEntry]) -> bool:
+    return (
+        bool(visible)
+        and visible[0].kind == TapeEntryKind.COMPACTION
+        and visible[0].payload.get("origin") != "handoff"
+        and sum(e.kind == TapeEntryKind.USER for e in visible) < 2
+    )
+
+
+async def finish_compaction(
+    owner: CompactionFlowHost,
+    entry: TapeEntry,
+    event_data: dict[str, Any],
+) -> None:
+    """Run shared post-compaction persistence, ledger sync, and threshold reset."""
+    tape = owner.session.tape
+    await freeze_directory_on_compaction(owner, entry)
+    tape.append_event("compaction", event_data)
+    await tape.flush()
+    # Compaction dropped earlier task tool outputs; re-sync the ledger into Role.SYSTEM.
+    owner.refresh_task_ledger()
+    owner.run_state.fired_thresholds.clear()
+
+
 async def compact(
     owner: CompactionFlowHost,
     *,
     keep_recent: int | None = None,
     force: bool = False,
+    within_turn: bool = False,
+    cut_all: bool = False,
+    focus: str = "",
+    origin: str | None = None,
+    label: str | None = None,
 ) -> str:
-    """Summarize the oldest branch turns into one append-only entry."""
+    """Summarize the oldest branch turns into one append-only entry.
+
+    ``within_turn`` cuts at the end of the whole history (the unsent user message
+    stays raw) and carries the user's own messages verbatim in the entry.
+    """
     if owner.provider is None:
         return "No model selected; run /login or /switch first."
     tape = owner.session.tape
     policy = owner.session.config.compact_policy
-    keep = keep_recent if keep_recent is not None else policy.keep_recent_turns
-    split_id = owner._find_compact_cut_point(keep_recent=keep, force=force)
+    visible = tape.provider_entries()
+    mode = policy.mode
+    within_turn = within_turn or (
+        mode == "sake" and _few_users_behind_compaction(visible)
+    )
+    if within_turn or cut_all or mode != "sake":
+        split_id = _whole_history_cut(visible)
+    else:
+        keep = keep_recent if keep_recent is not None else policy.keep_recent_turns
+        split_id = owner._find_compact_cut_point(keep_recent=keep, force=force)
     if split_id is None:
         return "Nothing to compact yet."
-    visible = tape.provider_entries()
+    carry_users = within_turn or mode == "codex"
     previous_summary: str | None = None
     if visible and visible[0].kind == TapeEntryKind.COMPACTION:
-        previous_summary = str(visible[0].payload.get("content", "")) or None
+        payload = visible[0].payload
+        previous_content = str(payload.get("content", ""))
+        if bare := str(payload.get("summary") or ""):
+            # Without re-carrying user messages, the summary must absorb the carried
+            # ones; restored files follow the summary and would be stale by now.
+            carried = "" if carry_users else previous_content.partition(bare)[0]
+            previous_content = carried + bare
+        previous_summary = previous_content or None
     old = [
         e
         for e in visible
         if e.id < split_id
-        and e.kind != TapeEntryKind.SYSTEM
-        and e.kind != TapeEntryKind.COMPACTION
+        and e.kind not in (TapeEntryKind.SYSTEM, TapeEntryKind.COMPACTION)
     ]
     if not old:
         return "Nothing to compact yet."
-    compactor = owner._resolve_compactor()
+    compactor = owner._resolve_compactor(focus=focus)
     if isinstance(compactor, LLMCompactor):
         await tape.flush()
         prefix_messages = _build_compaction_prefix_messages(owner, visible, split_id)
@@ -466,15 +398,38 @@ async def compact(
             )
     else:
         summary = await compactor.summarize(old, previous_summary=previous_summary)
+    content = f"[Summary of {len(old)} earlier entries]\n{summary}"
+    if carry_users and (
+        user_messages := render_user_messages(
+            tape.entries,
+            tape.lineage(),
+            before_id=split_id,
+            max_tokens=user_messages_budget(owner),
+            model=owner.model,
+        )
+    ):
+        content = f"{user_messages}\n\n{content}"
+    if mode == "claude" and (
+        restored := restore_modified_files(
+            tape.lineage(),
+            owner.session.config.workspace,
+            max_total_tokens=restored_files_budget(owner),
+            model=owner.model,
+        )
+    ):
+        content = f"{content}\n\n{restored}"
     entry = tape.append_compaction(
         keep_from_id=split_id,
-        summary=f"[Summary of {len(old)} earlier entries]\n{summary}",
+        summary=content,
         compacted=len(old),
         source_entry_ids=[e.id for e in old],
+        bare_summary=summary,
+        origin=origin,
+        label=label,
     )
-    await freeze_directory_on_compaction(owner, entry)
-    tape.append_event(
-        "compaction",
+    await finish_compaction(
+        owner,
+        entry,
         {
             "entry_id": entry.id,
             "compacted": len(old),
@@ -482,10 +437,8 @@ async def compact(
             "compactor": policy.compactor,
             "mode": getattr(compactor, "last_mode", None),
             "merged_previous": previous_summary is not None,
+            **({"origin": origin} if origin is not None else {}),
+            **({"label": label} if label is not None else {}),
         },
     )
-    await tape.flush()
-    # Compaction dropped earlier task tool outputs; re-sync the ledger into Role.SYSTEM.
-    owner.refresh_task_ledger()
-    owner.run_state.fired_thresholds.clear()
     return f"Compacted {len(old)} entries into a summary."

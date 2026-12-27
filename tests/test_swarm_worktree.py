@@ -1264,3 +1264,34 @@ async def test_share_spawn_on_detached_main_tree_fails_closed(
         assert not (env.swarm_dir / "worktrees").exists()
     finally:
         await env.close()
+
+
+async def test_share_worker_has_no_extra_roots_and_prompt_points_at_worktree(
+    tmp_path: Path,
+) -> None:
+    env = await _env(tmp_path)
+    try:
+        member, _ = await env.add("backend")
+        wt = _member_worktree(member)
+        sibling, _ = await env.add("frontend")
+        sibling_wt = _member_worktree(sibling)
+        secret = sibling_wt / "secret.txt"
+        secret.write_text("sibling\n", encoding="utf-8")
+
+        worker = env.host.open_session(member.session_id)
+        roots = worker.session.config.roots
+        assert roots is not None
+        assert roots.read_grants == ()
+        prompt = worker.session.config.system_prompt
+        assert f"Working directory: {wt}" in prompt
+        assert f"Working directory: {env.project_root}" not in prompt
+
+        batch = await _within(
+            worker.session.execute_tool_calls(
+                [_tool_call("s1", "read", json.dumps({"path": str(secret)}))]
+            )
+        )
+        assert batch.results[0].status == ToolExecutionStatus.DENIED
+        assert "path_escapes_workspace" in batch.results[0].content
+    finally:
+        await env.close()

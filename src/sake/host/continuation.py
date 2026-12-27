@@ -5,9 +5,10 @@ pause/cancel state) → ``ContinuationDecision``. The host turns the decision
 into a tape event + a next-cycle submission or a terminal state transition;
 this module never schedules tasks, writes tape, or calls a provider.
 
-The inner ``AgentLoop`` remains bounded by ``LoopConfig.max_steps``; long-
-running goal work is chained at the host boundary by re-running bounded loops
-across cycles when (and only when) a judge goal is still active. The
+The inner ``AgentLoop`` honours ``LoopConfig.max_steps`` when set (bounded
+by default for unattended runs, nullable for interactive sessions); long-
+running goal work with a step cap is chained at the host boundary by re-running
+bounded loops across cycles when (and only when) a judge goal is still active. The
 continuation prompt is fixed application text — not LLM-generated planning —
 tagged on the tape as source ``goal``.
 

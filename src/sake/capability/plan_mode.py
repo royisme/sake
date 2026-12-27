@@ -1,7 +1,7 @@
 """Human-cooperation plan mode with a reviewer-gated ``exit_plan_mode`` tool.
 
-Plan mode is a collaboration marker only: it never locks tools, safety stays
-with ``policy`` and ``sandbox``.
+The controller only tracks the planning status. Blocking writes while planning is
+the job of ``PermissionMode.PLAN`` in ``sake.app.policy``.
 """
 
 from collections.abc import Awaitable, Callable
@@ -55,8 +55,20 @@ PLANNING_HINT = (
 class PlanModeController:
     """Owns the plan-mode status and routes exit requests to a reviewer."""
 
-    def __init__(self, *, tape: Any | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        tape: Any | None = None,
+        on_approved: Callable[[], None] | None = None,
+    ) -> None:
         self._tape = tape
+        self._state = PlanState()
+        self.on_approved = on_approved
+
+    def reset(self, *, tape: Any | None = None) -> None:
+        """Reset plan state to inactive and optionally rebind the active tape."""
+        if tape is not None:
+            self._tape = tape
         self._state = PlanState()
 
     @property
@@ -76,6 +88,10 @@ class PlanModeController:
             )
             self._emit("plan.mode", {"status": PlanModeStatus.PLANNING})
         return self.state
+
+    def restore(self) -> None:
+        """Resume planning recorded on the tape, without recording it again."""
+        self._state = PlanState(status=PlanModeStatus.PLANNING, revision=1)
 
     def leave(self) -> PlanState:
         if self._state.status is not PlanModeStatus.INACTIVE:
@@ -103,7 +119,11 @@ class PlanModeController:
                 f"{self._state.status.value}. Call enter() first."
             )
             raise RuntimeError(msg)
+        reviewed = self._state
         approved, note = await reviewer(plan)
+        if self._state is not reviewed:
+            # The user left (or restarted) plan mode while the review was open.
+            return self.state
         if approved:
             self._state = PlanState(
                 status=PlanModeStatus.APPROVED,
@@ -126,6 +146,8 @@ class PlanModeController:
                 "reviewer_note": note,
             },
         )
+        if approved and self.on_approved is not None:
+            self.on_approved()
         return self.state
 
     def _emit(self, event_type: str, data: dict[str, Any]) -> None:
@@ -157,6 +179,8 @@ def make_exit_plan_mode_tool(
         state = await controller.request_exit(plan, reviewer=reviewer)
         if state.status is PlanModeStatus.APPROVED:
             content = "Plan approved. Proceed with implementation."
+        elif state.status is PlanModeStatus.INACTIVE:
+            content = "Plan mode ended during the review; the review was discarded."
         else:
             content = "Plan rejected: keep planning."
             if state.reviewer_note:

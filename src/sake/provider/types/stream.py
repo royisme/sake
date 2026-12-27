@@ -19,6 +19,7 @@ from sake.provider.exceptions import (
     AuthError,
     BadRequestError,
     ContextLengthError,
+    ErrorClass,
     LlmError,
     RateLimitError,
     TimeoutError,
@@ -62,21 +63,33 @@ class StreamError(BaseModel):
     message: str
     status_code: int | None = None
     retryable: bool = False
+    error_class: ErrorClass | None = None
+    retry_after_seconds: float | None = None
 
     @classmethod
     def from_exception(cls, exc: LlmError) -> "StreamError":
         """Build a typed stream error from a normalized provider exception."""
+        error_class = getattr(exc, "error_class", None)
+        if error_class is None and is_retryable_error(exc):
+            error_class = ErrorClass.TRANSIENT
         return cls(
             error_type=type(exc).__name__,
             message=str(exc),
             status_code=getattr(exc, "status_code", None),
             retryable=is_retryable_error(exc),
+            error_class=error_class,
+            retry_after_seconds=getattr(exc, "retry_after_seconds", None),
         )
 
     def to_exception(self) -> LlmError:
         """Convert the payload back to the normalized provider exception family."""
         error_cls = _ERROR_TYPES.get(self.error_type, APIStatusError)
-        return error_cls(self.message, status_code=self.status_code)
+        return error_cls(
+            self.message,
+            status_code=self.status_code,
+            retry_after_seconds=self.retry_after_seconds,
+            error_class=self.error_class,
+        )
 
 
 class StreamEvent(BaseModel):

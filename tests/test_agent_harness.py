@@ -673,39 +673,19 @@ def _stream_retry_events(tape: InMemoryTape) -> list[dict]:
 
 
 @pytest.mark.asyncio
-async def test_submit_user_retries_once_on_retryable_stream_error() -> None:
-    """PROVIDER_ERROR/APIConnectionError then success → success, one retry event."""
-    host = _FakeRunFlowHost([_provider_error("APIConnectionError"), _success()])
-
-    result = await submit_user(host, "hello")  # type: ignore[arg-type]
-
-    assert result.status is LoopStatus.COMPLETED
-    assert host._call_count == 2
-    events = _stream_retry_events(host.session.tape)
-    assert len(events) == 1
-    assert events[0]["error_type"] == "APIConnectionError"
-
-
-@pytest.mark.asyncio
-async def test_submit_user_does_not_retry_twice() -> None:
-    """Two consecutive retryable errors → final result is the second error."""
-    host = _FakeRunFlowHost(
-        [
-            _provider_error("RateLimitError"),
-            _provider_error("TimeoutError"),
-        ]
-    )
+async def test_submit_user_does_not_rerun_on_retryable_provider_error() -> None:
+    host = _FakeRunFlowHost([_provider_error("APIConnectionError")])
 
     result = await submit_user(host, "hello")  # type: ignore[arg-type]
 
     assert result.status is LoopStatus.PROVIDER_ERROR
-    assert result.error_type == "TimeoutError"
-    assert host._call_count == 2  # initial + one retry, no third call
+    assert result.error_type == "APIConnectionError"
+    assert host._call_count == 1
+    assert _stream_retry_events(host.session.tape) == []
 
 
 @pytest.mark.asyncio
 async def test_submit_user_no_retry_for_non_retryable_error() -> None:
-    """Non-retryable error_type → no retry, no stream_retry event."""
     host = _FakeRunFlowHost([_provider_error("AuthError")])
 
     result = await submit_user(host, "hello")  # type: ignore[arg-type]
@@ -716,16 +696,11 @@ async def test_submit_user_no_retry_for_non_retryable_error() -> None:
     assert _stream_retry_events(host.session.tape) == []
 
 
-@pytest.mark.parametrize("kind", [TapeEntryKind.ASSISTANT, TapeEntryKind.TOOL_RESULT])
 @pytest.mark.asyncio
-async def test_submit_user_skips_retry_when_attempt_appended_context(
-    kind: TapeEntryKind,
-) -> None:
-    """A failed attempt that appended context must not be replayed from scratch."""
-
+async def test_submit_user_does_not_rerun_after_context_entries() -> None:
     def append_context(index: int, tape: InMemoryTape) -> None:
         if index == 0:
-            tape.append(kind, {"content": "partial run"})
+            tape.append(TapeEntryKind.ASSISTANT, {"content": "partial run"})
 
     host = _FakeRunFlowHost(
         [_provider_error("RateLimitError"), _success()],
@@ -761,6 +736,122 @@ async def test_submit_user_cancelled_run_skips_post_run_side_effects() -> None:
     assert store.entries == []
     assert host.idle_compactions == 0
     assert host.threshold_checks == 0
+
+
+@pytest.mark.asyncio
+async def test_submit_user_skips_post_run_when_overflow_is_cancelled() -> None:
+    from sake.agent.harness.run_state import GoalOutcome
+
+    cancelled = LoopResult(
+        status=LoopStatus.CANCELLED,
+        steps=[],
+        assistant_text="partial",
+        stop_reason="cancelled",
+        error="cancelled",
+        error_type="CancelledError",
+    )
+    host = _FakeRunFlowHost([_provider_error("ContextLengthError")])
+    host.goal = SimpleNamespace(objective="finish")  # type: ignore[attr-defined]
+    store = _FakeMemoryStore()
+    host.memory_store = store
+
+    def mark_goal(index: int, tape: InMemoryTape) -> None:
+        host.run_state.goal_outcome = GoalOutcome.MET
+
+    host._on_run = mark_goal
+
+    async def overflow(result: LoopResult) -> LoopResult:
+        return cancelled
+
+    host._retry_after_context_overflow = overflow  # type: ignore[method-assign]
+
+    result = await submit_user(host, "hello")  # type: ignore[arg-type]
+
+    assert result.status is LoopStatus.CANCELLED
+    assert store.entries == []
+    assert host.idle_compactions == 0
+    assert host.threshold_checks == 0
+    assert not any(
+        entry.kind == TapeEntryKind.EVENT and entry.payload.get("type") == "goal.wrapup"
+        for entry in host.session.tape.entries
+    )
+
+
+@pytest.mark.asyncio
+async def test_submit_user_exhausts_stream_retries_without_replaying_partial_text(
+    tmp_path: Path,
+) -> None:
+    from collections.abc import AsyncIterator
+    from typing import Any
+
+    from sake.agent.harness.session import AgentSession
+    from sake.agent.loop import LoopConfig, RetryConfig
+    from sake.agent.runtime.engine import RuntimeSession
+    from sake.provider.exceptions import APIConnectionError
+    from sake.provider.types import StreamEvent
+    from sake.provider.types.provider_config import ProviderConfig
+    from sake.session import FileTapeStore
+
+    class DisconnectingProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config = ProviderConfig()
+
+        async def create_chat_completion(
+            self,
+            messages: list[Any],
+            model: str | None = None,
+            **kwargs: Any,
+        ) -> Any:
+            raise AssertionError("streaming was requested")
+
+        async def stream_chat_completion(
+            self,
+            messages: list[Any],
+            model: str | None = None,
+            **kwargs: Any,
+        ) -> AsyncIterator[StreamEvent]:
+            self.calls += 1
+            yield StreamEvent(type="stream_start")
+            yield StreamEvent(type="text", delta="abc")
+            raise APIConnectionError("connection lost")
+
+        def request_options(self, **kwargs: Any) -> dict[str, Any]:
+            return {}
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    store = FileTapeStore(tmp_path / "sessions")
+    record = store.create(cwd=workspace, profile="fake", model="fake-model")
+    seen: list[StreamEvent] = []
+    runtime = RuntimeSession.create(workspace, stream_sinks=[seen.append])
+    provider = DisconnectingProvider()
+    session = AgentSession(
+        workspace=workspace,
+        store=store,
+        record=record,
+        session=runtime,
+        provider=provider,  # type: ignore[arg-type]
+        model="fake-model",
+        loop_config=LoopConfig(
+            stream=True,
+            provider_retry=RetryConfig(
+                max_attempts=3,
+                base_delay_seconds=0,
+                jitter_seconds=0,
+            ),
+        ),
+    )
+
+    result = await session.submit_user("hello")
+
+    assert result.status is LoopStatus.PROVIDER_ERROR
+    assert result.error_class == "transient"
+    assert provider.calls == 3
+    assert [event.delta for event in seen if event.type == "text"] == ["abc"] * 3
+    assert [(m.role, m.content) for m in runtime.tape.provider_messages()] == [
+        ("user", "hello"),
+    ]
 
 
 @pytest.mark.asyncio

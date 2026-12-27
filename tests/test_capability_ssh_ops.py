@@ -477,3 +477,224 @@ async def test_missing_ssh_binary_errors_cleanly_and_aclose_ignores_oserror(
     with pytest.raises(ToolExecutionError, match="failed to launch"):
         await ops.exec("echo hi")
     await ops.aclose()
+
+
+@pytest.mark.asyncio
+async def test_exec_timeout_populates_partial_output_without_exit_code(
+    tmp_path: Path,
+) -> None:
+    ops, _, _ = _make_ops(tmp_path, command_timeout_seconds=0.35)
+    cmd = "printf 'before-out\\n'; printf 'before-err\\n' >&2; sleep 10"
+    with pytest.raises(ToolTimeoutError) as exc_info:
+        await ops.bash(BashInput(cmd=cmd, timeout_seconds=10.0))
+
+    err = exc_info.value
+    assert err.partial_output is not None
+    assert "before-out\n" in err.partial_output
+    assert "stderr:\nbefore-err\n" in err.partial_output
+    assert "exit code" not in err.partial_output
+    assert "exit_code" not in err.metadata
+
+    with pytest.raises(ToolTimeoutError) as silent_info:
+        await ops.bash(BashInput(cmd="sleep 10", timeout_seconds=10.0))
+
+    assert silent_info.value.partial_output is None
+    assert "exit_code" not in silent_info.value.metadata
+    assert silent_info.value.metadata["backend"] == "ssh"
+    assert silent_info.value.metadata["remote_state_unknown"] is True
+
+
+@pytest.mark.asyncio
+async def test_exec_timeout_under_backpressure_and_slow_on_update_returns_promptly(
+    tmp_path: Path,
+) -> None:
+    ops, _, _ = _make_ops(tmp_path, command_timeout_seconds=10.0)
+
+    async def slow_update(_chunk: str, _meta: dict[str, Any] | None) -> None:
+        await asyncio.sleep(2.0)
+
+    ctx = ToolContext(
+        tool_call_id="tc-backpressure",
+        on_update=slow_update,
+        cancel_event=asyncio.Event(),
+    )
+    cmd = "printf START; yes A | head -c 500000; sleep 5"
+    started = time.monotonic()
+    with pytest.raises(ToolTimeoutError, match="timed out") as exc_info:
+        await ops.bash(BashInput(cmd=cmd, timeout_seconds=0.4), context=ctx)
+    elapsed = time.monotonic() - started
+
+    err = exc_info.value
+    assert elapsed < 2.0
+    assert err.partial_output is not None
+    assert "START" in err.partial_output
+    assert len(err.partial_output) <= 300_000
+    assert err.metadata["backend"] == "ssh"
+    assert err.metadata["remote_state_unknown"] is True
+
+
+@pytest.mark.asyncio
+async def test_exec_timeout_bounds_partial_output_on_yes_flood(
+    tmp_path: Path,
+) -> None:
+    ops, _, _ = _make_ops(tmp_path, command_timeout_seconds=10.0)
+    started = time.monotonic()
+    with pytest.raises(ToolTimeoutError, match="timed out") as exc_info:
+        await ops.bash(
+            BashInput(cmd="yes 'some log line key=value'", timeout_seconds=0.4)
+        )
+    elapsed = time.monotonic() - started
+
+    err = exc_info.value
+    assert elapsed < 2.0
+    assert err.partial_output is not None
+    assert len(err.partial_output) <= 300_000
+    assert "some log line key=value" in err.partial_output
+    assert err.metadata["backend"] == "ssh"
+    assert err.metadata["remote_state_unknown"] is True
+
+
+@pytest.mark.asyncio
+async def test_kill_and_reap_unblocks_paused_stream_reader() -> None:
+    from sake.capability.tools.subprocess_io import BoundedStreamBuffer, kill_and_reap
+
+    proc = await asyncio.create_subprocess_exec(
+        "/bin/sh",
+        "-c",
+        "printf START; yes A | head -c 500000; sleep 5",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    # Wait briefly so child fills StreamReader buffer and pauses reading.
+    await asyncio.sleep(0.15)
+    out_buf = BoundedStreamBuffer()
+    err_buf = BoundedStreamBuffer()
+    started = time.monotonic()
+    await kill_and_reap(proc, stdout_buf=out_buf, stderr_buf=err_buf)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0
+    assert proc.returncode is not None
+    assert out_buf.to_bytes().startswith(b"START")
+
+
+@pytest.mark.asyncio
+async def test_ssh_edit_large_file_over_4mib_is_lossless(tmp_path: Path) -> None:
+    ops, remote, _ = _make_ops(tmp_path, command_timeout_seconds=30.0)
+    target = remote / "big.txt"
+    payload = (
+        b"AA\n" + (b"x\n" * 1_100_000) + b"MIDDLE\n" + (b"y\n" * 1_100_000) + b"ZZ\n"
+    )
+    target.write_bytes(payload)
+
+    out = await ops.edit(EditInput(path="big.txt", old="AA\n", new="BB\n"))
+
+    written = target.read_bytes()
+    assert out.metadata["bytes"] == len(payload)
+    assert len(written) == len(payload)
+    assert written.startswith(b"BB\n")
+    assert b"MIDDLE\n" in written
+    assert b"omitted" not in written
+
+
+@pytest.mark.asyncio
+async def test_ssh_exec_and_bash_mark_capture_truncation(tmp_path: Path) -> None:
+    ops, _, _ = _make_ops(tmp_path, command_timeout_seconds=10.0)
+    res = await ops.exec(
+        "python3 -c 'import sys; sys.stdout.write(\"A\" * 8192)'",
+        max_capture_bytes=1024,
+    )
+    assert res.exit_code == 0
+    assert res.raw_total_bytes == 8192
+    assert res.omitted_bytes > 0
+    assert "bytes omitted" in res.stdout
+
+
+@pytest.mark.asyncio
+async def test_ssh_read_paginates_5000_lines_via_runtime_session_without_spill(
+    tmp_path: Path,
+) -> None:
+    import re
+
+    from sake.agent.runtime import RuntimeSession
+    from sake.agent.runtime.surface import entries_to_messages
+    from sake.agent.runtime.types import ToolExecutionStatus
+    from sake.capability.tools import create_core_registry
+    from sake.provider.types import ChatCompletionMessageToolCall, Function, Role
+
+    ops, remote, _ = _make_ops(tmp_path, command_timeout_seconds=30.0)
+    expected_lines = [f"{i:09d}\n" for i in range(1, 5001)]
+    (remote / "five_thousand.txt").write_text("".join(expected_lines), encoding="utf-8")
+    (remote / "bom.txt").write_bytes(b"\xef\xbb\xbfalpha\r\nbeta\r\n")
+
+    bom_out = await ops.read(ReadInput(path="bom.txt"))
+    assert bom_out.content == "alpha\nbeta\n"
+    assert bom_out.metadata["truncated"] is False
+
+    patch_out = await ops.edit(
+        EditInput(
+            path="bom.txt",
+            patch="@@ -1,1 +1,1 @@\n-alpha\n+ALPHA\n",
+        )
+    )
+    assert patch_out.metadata["operation"] == "patch"
+    assert (remote / "bom.txt").read_bytes() == b"\xef\xbb\xbfALPHA\r\nbeta\r\n"
+
+    local_ws = tmp_path / "local_ws"
+    local_ws.mkdir()
+    session = RuntimeSession.create(
+        local_ws,
+        tools=create_core_registry(local_ws, operations=ops),
+    )
+
+    collected: list[str] = []
+    start_line: int | None = None
+    pages = 0
+
+    while True:
+        pages += 1
+        args: dict[str, object] = {
+            "path": "five_thousand.txt",
+            "max_bytes": 60_000,
+        }
+        if start_line is not None:
+            args["start_line"] = start_line
+        call = ChatCompletionMessageToolCall(
+            id=f"ssh-read-p{pages}",
+            type="function",
+            function=Function(name="read", arguments=json.dumps(args)),
+        )
+        batch = await session.execute_tool_calls([call])
+        res = batch.results[0]
+        assert res.status == ToolExecutionStatus.OK.value
+        assert "artifact_path" not in res.metadata
+
+        tool_messages = [
+            msg
+            for msg in entries_to_messages(session.tape.entries)
+            if msg.role == Role.TOOL
+        ]
+        assert tool_messages[-1].tool_call_id == call.id
+        model_text = tool_messages[-1].content
+        assert isinstance(model_text, str)
+        assert len(model_text.encode("utf-8")) <= 20_000
+        assert ".sake/artifacts" not in model_text
+
+        body = model_text.split("[truncated", 1)[0]
+        collected.extend(body.splitlines(keepends=True))
+        if not res.metadata.get("truncated"):
+            assert "[truncated" not in model_text
+            break
+
+        match = re.search(r"start_line=(\d+)", model_text)
+        assert match is not None
+        next_line = int(match.group(1))
+        assert next_line == res.metadata.get("next_start_line")
+        start_line = next_line
+        assert pages < 20
+
+    assert pages >= 3
+    assert collected == expected_lines
+    assert not (local_ws / ".sake" / "artifacts").exists()

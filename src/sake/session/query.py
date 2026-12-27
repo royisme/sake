@@ -25,6 +25,7 @@ class SessionStats(BaseModel):
     llm_calls: int
     prompt_tokens: int
     cached_tokens: int
+    cache_write_tokens: int = 0
     completion_tokens: int
     total_cost_usd: float
     tool_calls: int
@@ -148,6 +149,7 @@ class SessionQuery:
             llm = conn.execute(
                 f"SELECT COUNT(*) AS c, COALESCE(SUM(prompt_tokens),0) AS p, "
                 f"COALESCE(SUM(cached_tokens),0) AS ch, "
+                f"COALESCE(SUM(cache_write_tokens),0) AS cw, "
                 f"COALESCE(SUM(completion_tokens),0) AS cp, "
                 f"COALESCE(SUM(cost_usd),0.0) AS cost FROM session_llm_calls {cond}",
                 params,
@@ -193,6 +195,7 @@ class SessionQuery:
                 llm_calls=int(llm["c"]) if llm else 0,
                 prompt_tokens=int(llm["p"]) if llm else 0,
                 cached_tokens=int(llm["ch"]) if llm else 0,
+                cache_write_tokens=int(llm["cw"]) if llm else 0,
                 completion_tokens=int(llm["cp"]) if llm else 0,
                 total_cost_usd=round(float(llm["cost"]) if llm else 0.0, 8),
                 tool_calls=t_calls,

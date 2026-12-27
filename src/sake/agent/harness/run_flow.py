@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any, Protocol
+from contextvars import ContextVar
+from typing import Any, Literal, Protocol
 
+from sake.agent.harness import queues as _queues
+from sake.agent.harness.compaction_flow import CompactionFlowHost
 from sake.agent.harness.goals import render_goal_wrapup_context
 from sake.agent.harness.memory_flow import (
     auto_memory_eligible,
@@ -14,8 +17,9 @@ from sake.agent.harness.memory_flow import (
     refreeze_directory_after_compaction,
     render_directory,
 )
-from sake.agent.harness.run_state import GoalOutcome, RunState
-from sake.agent.loop import AgentLoop, LoopConfig, LoopResult, LoopStatus
+from sake.agent.harness.mid_turn_compact import maybe_mid_turn_compact
+from sake.agent.harness.run_state import GoalOutcome, MidTurnState, RunState
+from sake.agent.loop import AgentLoop, LoopConfig, LoopResult, LoopStatus, TurnSnapshot
 from sake.agent.loop.types import UserQueueItem
 from sake.agent.memory import MemoryEntry
 from sake.agent.runtime.tape import InMemoryTape, TapeEntryKind
@@ -23,27 +27,12 @@ from sake.provider.client import ProviderClient
 from sake.provider.types import ImageAttachment
 from sake.session import SessionRecord
 
-# Mirrors provider.exceptions retryable classes; LoopResult only carries the
-# type name, so match by name. APIStatusError excluded (may be non-retryable 4xx).
-_RETRYABLE_STREAM_ERRORS = frozenset(
-    {"RateLimitError", "TimeoutError", "APIConnectionError"}
-)
-
-# Entries the provider replays. A failed attempt that appended one already
-# consumed part of the turn, so rerunning the loop from scratch would duplicate
-# context and double the step budget.
-_CONTEXT_ENTRY_KINDS = frozenset({TapeEntryKind.ASSISTANT, TapeEntryKind.TOOL_RESULT})
+# Set by the host around a turn the user did not start (cron, heartbeat, swarm wake).
+# Such a turn may share an interactive session, so the session cannot tell.
+UNATTENDED_TURN: ContextVar[bool] = ContextVar("sake_unattended_turn", default=False)
 
 
-def _attempt_appended_context(tape: InMemoryTape, since_id: int) -> bool:
-    """Whether entries after ``since_id`` include provider-visible turns."""
-    return any(
-        entry.id > since_id and entry.kind in _CONTEXT_ENTRY_KINDS
-        for entry in tape.entries
-    )
-
-
-class RunFlowHost(Protocol):
+class RunFlowHost(CompactionFlowHost, Protocol):
     """The session slice a single turn touches — the widest of the host
     protocols, by design: ``submit_user`` / ``run_agent_once`` orchestrate a
     whole turn and therefore reach into the compaction, goal, queue, and
@@ -128,8 +117,11 @@ async def submit_user(
     _reset_turn_guards(owner.session)
     owner.run_state.task_gate_count = 0
     owner.run_state.goal_outcome = None
+    owner.run_state.mid_turn = MidTurnState()
     if (ensure_ready := getattr(owner, "ensure_mcp_ready", None)) is not None:
         await ensure_ready()
+    if (ensure_modes := getattr(owner, "ensure_modes_ready", None)) is not None:
+        await ensure_modes()
     if owner.provider is None:
         return LoopResult(
             status=LoopStatus.PROVIDER_ERROR,
@@ -153,7 +145,7 @@ async def submit_user(
         if not has_frozen_directory(visible):
             memory_directory = await render_directory(owner)
 
-    checkpoint = owner.session.tape.entries[-1].id if owner.session.tape.entries else 0
+    checkpoint = owner.session.tape.active_leaf_id or 0
     owner.session.tape.append_event(
         "checkpoint.auto",
         {"entry_id": checkpoint, "label": "before_user_message"},
@@ -171,24 +163,15 @@ async def submit_user(
         await refreeze_directory_after_compaction(owner, user_entry)
     result = await owner._run_agent_once()
 
-    # A cancelled run was aborted by the user: rerunning the loop, recording it
-    # as memory, or compacting would issue side effects (including LLM calls)
-    # they stopped.
+    # A cancelled run was aborted: rerunning the loop, recording memory, or
+    # compacting would issue side effects the user stopped.
+    if result.status is not LoopStatus.CANCELLED and (
+        result.error_type == "ContextLengthError"
+    ):
+        result = await owner._retry_after_context_overflow(result)
     if result.status is LoopStatus.CANCELLED:
         await owner.session.tape.flush()
         return result
-
-    if result.error_type == "ContextLengthError":
-        result = await owner._retry_after_context_overflow(result)
-    elif (
-        result.status is LoopStatus.PROVIDER_ERROR
-        and result.error_type in _RETRYABLE_STREAM_ERRORS
-        and not _attempt_appended_context(owner.session.tape, checkpoint)
-    ):
-        owner.session.tape.append_event(
-            "run.stream_retry", {"error_type": result.error_type}
-        )
-        result = await owner._run_agent_once()
 
     if owner.run_state.goal_outcome is not None:
         _record_goal_wrapup(owner, owner.run_state.goal_outcome)
@@ -212,7 +195,8 @@ async def submit_user(
                 {"error_type": type(exc).__name__},
             )
 
-    await owner._maybe_idle_compact()
+    if not owner.run_state.skip_idle_compact:
+        await owner._maybe_idle_compact()
     owner._maybe_threshold_checkpoints()
     await owner.session.tape.flush()
     return result
@@ -223,6 +207,27 @@ async def run_agent_once(owner: RunFlowHost) -> LoopResult:
     if owner.provider is None:
         msg = "provider not configured"
         raise RuntimeError(msg)
+    only_missing = getattr(getattr(owner, "codemode", None), "only_mode_missing", None)
+    if only_missing is not None and only_missing():
+        raise RuntimeError(
+            "Code Mode 'only' is not active. The turn was paused instead of "
+            "offering the full tool surface; resend, or run `/codemode off`."
+        )
+
+    def _requeue(
+        source: Literal["steering", "follow_up"],
+        items: Sequence[UserQueueItem],
+    ) -> None:
+        _queues.requeue_source(owner, source, items)  # type: ignore[arg-type]
+
+    async def _prepare_next_turn(
+        turn: int, snapshot: TurnSnapshot
+    ) -> TurnSnapshot | None:
+        owner.run_state.mid_turn.step += 1
+        prepared = await owner._prepare_next_turn(turn, snapshot)
+        await maybe_mid_turn_compact(owner, turn)
+        return prepared
+
     owner.run_state.run_active = True
     try:
         return await AgentLoop(
@@ -232,9 +237,11 @@ async def run_agent_once(owner: RunFlowHost) -> LoopResult:
             model=owner.model,
             get_steering=owner._drain_steering,
             get_follow_up=owner._drain_follow_up,
-            prepare_next_turn=owner._prepare_next_turn,
+            requeue_pending=_requeue,
+            prepare_next_turn=_prepare_next_turn,
             pre_stop=owner._pre_stop_chain,
             request_kwargs=owner._provider_request_kwargs(),
+            propagate_cancel=True,
         ).run()
     finally:
         owner.run_state.run_active = False

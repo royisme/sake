@@ -70,3 +70,89 @@ def test_redact_module_is_leaf_without_runtime_imports() -> None:
     assert "agent.runtime" not in source
     assert "agent.harness" not in source
     assert "sake." not in source
+
+
+def test_sanitize_head_tail_cut_drops_split_multiline_quoted_secrets() -> None:
+    from sake.redact import sanitize_head_tail_cut
+
+    head = 'safe_before\npassword="line1\\"still_open\nSYNTHETIC_HEAD_LEAK\n'
+    tail = (
+        "partial_first_line\n"
+        "SYNTHETIC_TAIL_LEAK\n"
+        'tail_end"\n'
+        '"api_key": "closed_secret"\n'
+        "it's still fine\n"
+        'msg="paired"\n'
+    )
+    clean_head, clean_tail, dropped = sanitize_head_tail_cut(head, tail)
+    assert clean_head == "safe_before\n"
+    assert "SYNTHETIC_HEAD_LEAK" not in clean_head
+    assert "SYNTHETIC_TAIL_LEAK" not in clean_tail
+    assert "it's still fine\n" in clean_tail
+    assert 'msg="paired"\n' in clean_tail
+    assert '"api_key": "closed_secret"\n' in clean_tail
+    assert dropped > 0
+
+
+def test_sanitize_head_tail_cut_not_cancelled_by_trailing_unclosed_assignment() -> None:
+    from sake.redact import safe_head_tail_trim, sanitize_head_tail_cut
+
+    label = "SYNTHETIC_MULTILINE_TEST"
+
+    for quote in ('"', "'"):
+        tail_unknown = (
+            "partial_line\n"
+            "line\n"
+            f"{label}\n"
+            f"closing{quote}\n"
+            "safe_after\n"
+            f"status={quote}still working"
+        )
+        _, clean_tail_unknown, _ = sanitize_head_tail_cut("safe\n", tail_unknown)
+        assert label not in clean_tail_unknown
+        assert "safe_after\n" in clean_tail_unknown
+        assert f"status={quote}still working" in clean_tail_unknown
+
+        _, clean_tail_known, _ = sanitize_head_tail_cut(
+            "safe\n",
+            tail_unknown,
+            tail_in_secret_quote=quote,
+        )
+        assert label not in clean_tail_known
+        assert "safe_after\n" in clean_tail_known
+        assert f"status={quote}still working" in clean_tail_known
+
+        tail_closed_in_first = (
+            f"end_of_secret{quote}\nsafe_after\nstatus={quote}still working"
+        )
+        _, clean_closed_first, _ = sanitize_head_tail_cut(
+            "safe\n",
+            tail_closed_in_first,
+            tail_in_secret_quote=quote,
+        )
+        assert clean_closed_first == f"safe_after\nstatus={quote}still working"
+
+        tail_never_closed = f"partial\n{label}\nstill_secret_only\n"
+        _, clean_never_closed, _ = sanitize_head_tail_cut(
+            "safe\n",
+            tail_never_closed,
+            tail_in_secret_quote=quote,
+        )
+        assert clean_never_closed == ""
+
+        tail_only_open_log = f"partial\nsafe_line\nstatus={quote}still working"
+        _, clean_open_log, _ = sanitize_head_tail_cut("safe\n", tail_only_open_log)
+        assert clean_open_log == f"safe_line\nstatus={quote}still working"
+
+    raw = (
+        "safe\n" * 45_000
+        + 'password="prefix\n'
+        + "line\n" * 200
+        + label
+        + '\nclosing"\n'
+        + "tail\n" * 20_800
+        + 'status="still working'
+    )
+    trimmed = safe_head_tail_trim(raw, 256 * 1024)
+    assert label not in trimmed
+    assert 'status="still working' in trimmed

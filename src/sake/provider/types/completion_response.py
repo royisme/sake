@@ -20,6 +20,7 @@ def _default_message() -> Message:
 
 class Choice(BaseModel):
     finish_reason: FinishReason | None = None
+    finish_reason_detail: str | None = None
     message: Message = Field(default_factory=_default_message)
     intermediate_messages: list[Message] = Field(default_factory=list)
 
@@ -29,3 +30,4 @@ class CompletionResponse(BaseModel):
 
     choices: list[Choice] = Field(default_factory=lambda: [Choice()])
     usage: CompletionUsage | None = None
+    served_model: str | None = None

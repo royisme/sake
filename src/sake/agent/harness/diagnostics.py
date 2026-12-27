@@ -7,9 +7,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Protocol
 
+from sake.agent.harness.compact_triggers import CLAUDE_WINDOW_CAP, TRIGGER_FRACTION
 from sake.agent.memory.store import FileMemoryStore
 from sake.agent.runtime import RuntimeSession, TapeEntryKind
 from sake.agent.runtime.compaction import Compactor
+from sake.agent.runtime.spill import artifacts_root
 from sake.session import SessionRecord
 
 
@@ -224,14 +226,16 @@ def doctor(owner: DiagnosticsHost) -> str:
     policy = owner.session.config.compact_policy
     kind = "extract" if owner.compactor is not None else policy.compactor
     threshold = owner._raw_compact_threshold()
-    trigger = (
-        f"{int(policy.compact_at_context_fraction * 100)}% of window"
-        if policy.compact_at_context_fraction is not None
-        else "fixed"
-    )
+    fraction = policy.compact_at_context_fraction
+    if policy.mode == "sake" and fraction is None:
+        trigger = "fixed"
+    else:
+        trigger = f"{int((fraction or TRIGGER_FRACTION) * 100)}% of window"
+        if policy.mode == "claude":
+            trigger += f" capped at {CLAUDE_WINDOW_CAP}"
     prune = "on" if policy.prune_tool_output else "off"
     lines.append(
-        f"  [{ok}] compaction: {kind} compactor, "
+        f"  [{ok}] compaction: {kind} compactor, mode {policy.mode}, "
         f"trigger {trigger} (~{threshold} tok), prune {prune}"
     )
     return "\n".join(lines)
@@ -249,7 +253,7 @@ def audit(owner: DiagnosticsHost) -> str:
         and isinstance(e.payload.get("metadata"), dict)
         and e.payload["metadata"].get("truncated")
     ]
-    artifacts_dir = owner.workspace / ".sake" / "artifacts"
+    artifacts_dir = artifacts_root(owner.workspace)
     artifacts = (
         [p for p in artifacts_dir.glob("*.txt")] if artifacts_dir.is_dir() else []
     )
@@ -287,7 +291,8 @@ def audit(owner: DiagnosticsHost) -> str:
         f"  overflow artifacts: {len(artifacts)} ({artifact_bytes:,} bytes)",
         f"    last compaction: {last_compaction if last_compaction else 'none'}"
         f"  goal: {goal}",
-        f"    compactor: {compactor_kind}  pruned tool results: {pruned_events}",
+        f"    compactor: {compactor_kind}  mode: {policy.mode}"
+        f"  pruned tool results: {pruned_events}",
         "  config/safety:",
         f"    active profile: {owner.profile or '-'}@{owner.model or '-'}"
         f"  creds: {'resolved' if owner.provider else 'MISSING'}",

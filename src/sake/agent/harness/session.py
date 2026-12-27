@@ -21,11 +21,13 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, ClassVar, Literal
 
+import sake.agent.harness.compact_triggers as _compact_triggers
 import sake.agent.harness.compaction_flow as _compaction_flow
 import sake.agent.harness.context_budget as _context_budget
 import sake.agent.harness.diagnostics as _diagnostics
 import sake.agent.harness.goals as _goals
 import sake.agent.harness.memory_flow as _memory_flow
+import sake.agent.harness.overflow_recovery as _overflow_recovery
 import sake.agent.harness.provider_options as _provider_options
 import sake.agent.harness.provider_switch as _provider_switch
 import sake.agent.harness.queues as _queues
@@ -33,6 +35,7 @@ import sake.agent.harness.reload as _reload
 import sake.agent.harness.run_flow as _run_flow
 import sake.agent.harness.side_query as _side_query
 import sake.agent.harness.subagents as _subagents
+import sake.agent.harness.tool_output_prune as _tool_output_prune
 from sake.agent.agents import ContextProjection
 from sake.agent.harness.run_state import RunState
 from sake.agent.harness.tasks import TaskLedger
@@ -40,9 +43,7 @@ from sake.agent.judge import JudgeService
 from sake.agent.loop import LoopConfig, LoopResult, TurnSnapshot
 from sake.agent.loop.types import UserQueueItem
 from sake.agent.memory import FileMemoryStore
-from sake.agent.runtime import (
-    RuntimeSession,
-)
+from sake.agent.runtime import RuntimeSession
 from sake.agent.runtime.compaction import Compactor
 from sake.agent.tools import ToolRegistry
 from sake.provider.client import ProviderClient
@@ -91,6 +92,7 @@ class AgentSession:
     steering_queue: deque[UserQueueItem] = field(default_factory=deque)
     follow_up_queue: deque[UserQueueItem] = field(default_factory=deque)
     _queue_lock: Lock = field(default_factory=Lock)
+    _queue_rev: int = 0
     build_registry: RegistryFactory | None = None
     rebuild_prompt: PromptFactory | None = None
     spawn_subagent_fn: SubagentFactory | None = None
@@ -160,7 +162,6 @@ class AgentSession:
         return _goals.transcript_for_judge(self)
 
     def _last_assistant_message_id(self) -> str | None:
-        """Anchor a verdict to the assistant turn it evaluated."""
         return _goals.last_assistant_message_id(self)
 
     async def _record_goal_verdict(
@@ -171,7 +172,6 @@ class AgentSession:
         final: bool,
         capped: bool = False,
     ) -> None:
-        """Persist the verdict in the tape and emit the live bus event."""
         await _goals.record_goal_verdict(
             self, verdict, message_id, final=final, capped=capped
         )
@@ -198,6 +198,12 @@ class AgentSession:
         """Number of sub-agent loops currently running under this session."""
         return self._subagents_in_flight
 
+    @property
+    def effective_permission_mode(self) -> str:
+        """Live effective permission mode string when bound by app composition."""
+        fn = getattr(self, "_effective_permission_mode_fn", None)
+        return str(fn()) if callable(fn) else "auto"
+
     def _provider_request_kwargs(self) -> dict[str, Any]:
         """Pre-translate effective reasoning + max_tokens to provider kwargs."""
         return _provider_options.provider_request_kwargs(self)
@@ -208,11 +214,11 @@ class AgentSession:
 
     def _compaction_ladder(self) -> list[tuple[str, Callable[[], Awaitable[bool]]]]:
         """Progressive context-reduction steps, cheapest first."""
-        return _compaction_flow.compaction_ladder(self)
+        return _overflow_recovery.compaction_ladder(self)
 
     async def _retry_after_context_overflow(self, result: LoopResult) -> LoopResult:
         """Recover from context overflow with progressive compaction."""
-        return await _compaction_flow.retry_after_context_overflow(self, result)
+        return await _overflow_recovery.retry_after_context_overflow(self, result)
 
     def _context_window(self) -> int:
         """The active model's context window in tokens (0 if unknown)."""
@@ -240,6 +246,21 @@ class AgentSession:
         """Queue a follow-up message after the current run would otherwise stop."""
         _queues.follow_up(self, text, images=images)
 
+    def pending_snapshot(self) -> _queues.PendingSnapshot:
+        """Return an atomic snapshot of pending steer/follow-up messages."""
+        return _queues.snapshot(self)
+
+    def pop_pending(
+        self,
+        *,
+        expected_rev: int | None = None,
+        expected_mode: _queues.BusyMode | None = None,
+    ) -> _queues.PoppedQueueItem | None:
+        """Remove and return the bottom displayed pending message, if unchanged."""
+        return _queues.pop_last(
+            self, expected_rev=expected_rev, expected_mode=expected_mode
+        )
+
     def _drain(self, queue: deque[UserQueueItem]) -> list[UserQueueItem]:
         """Drain one or all queued messages according to the session queue mode."""
         return _queues.drain(self, queue)
@@ -248,9 +269,14 @@ class AgentSession:
         return await _queues.drain_steering(self)
 
     async def _drain_follow_up(self) -> list[UserQueueItem]:
-        return await _memory_flow.recall_for_follow_ups(
-            self, await _queues.drain_follow_up(self)
-        )
+        items = await _queues.drain_follow_up(self)
+        if not items:
+            return []
+        try:
+            return await _memory_flow.recall_for_follow_ups(self, items)
+        except BaseException:
+            _queues.requeue_front(self, "follow_up", items)
+            raise
 
     async def _prepare_next_turn(
         self,
@@ -282,7 +308,7 @@ class AgentSession:
 
     def prune_tool_output(self, *, force: bool = False) -> dict[str, int]:
         """Replace old tool-result bodies with placeholders."""
-        return _compaction_flow.prune_tool_output(self, force=force)
+        return _tool_output_prune.prune_tool_output(self, force=force)
 
     async def memory_view(self) -> str:
         """Show long-term lessons and this session's short-term note count."""
@@ -314,7 +340,7 @@ class AgentSession:
 
     def _raw_compact_threshold(self) -> int:
         """Effective compaction threshold in tokens before the reserve margin."""
-        return _compaction_flow.raw_compact_threshold(self)
+        return _compact_triggers.raw_compact_threshold(self)
 
     def _find_compact_cut_point(
         self,
@@ -327,19 +353,16 @@ class AgentSession:
             self, keep_recent=keep_recent, force=force
         )
 
-    def _resolve_compactor(self) -> Compactor:
+    def _resolve_compactor(self, *, focus: str = "") -> Compactor:
         """Return the active compactor."""
-        return _compaction_flow.resolve_compactor(self)
+        return _compaction_flow.resolve_compactor(self, focus=focus)
 
     async def compact(
-        self,
-        *,
-        keep_recent: int | None = None,
-        force: bool = False,
+        self, *, keep_recent: int | None = None, force: bool = False, focus: str = ""
     ) -> str:
         """Summarize the oldest branch turns into one append-only entry."""
         return await _compaction_flow.compact(
-            self, keep_recent=keep_recent, force=force
+            self, keep_recent=keep_recent, force=force, focus=focus
         )
 
     def doctor(self) -> str:

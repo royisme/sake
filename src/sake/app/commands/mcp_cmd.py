@@ -1,4 +1,4 @@
-"""``/mcp``: inspect, connect, disconnect, and reload MCP servers."""
+"""``/mcp``: inspect and manage MCP servers."""
 
 from __future__ import annotations
 
@@ -6,18 +6,19 @@ from typing import TYPE_CHECKING
 
 from sake.agent.tools import ToolRegistry
 from sake.app.commands.types import CommandResult
-from sake.app.mcp_wiring import reload_mcp
+from sake.app.mcp_wiring import reload_mcp, set_mcp_server_enabled
 from sake.capability.integrations.credentials import CredentialResolutionError
-from sake.capability.integrations.mcp_client import McpClientError, sanitize_name_part
+from sake.capability.integrations.mcp_client import McpClientError
 from sake.capability.integrations.mcp_config import McpLoadResult
 from sake.capability.integrations.mcp_manager import MCP_TOOL_PREFIX, McpManager
 
 if TYPE_CHECKING:
+    from sake.agent.harness import AgentSession
     from sake.app.commands.router import SlashCommandRouter
 
 USAGE = (
     "Usage: /mcp [tools [server] | connect <name> | reconnect <name> "
-    "| disconnect <name> | reload]"
+    "| disconnect <name> | enable <server> | disable <server> | reload]"
 )
 
 
@@ -38,6 +39,10 @@ async def handle_mcp(router: SlashCommandRouter, args: list[str]) -> CommandResu
         if not rest:
             return CommandResult(USAGE)
         return await _connect(manager, rest[0], restart=action == "reconnect")
+    if action in ("enable", "disable"):
+        if len(rest) != 1:
+            return CommandResult(USAGE)
+        return await _set_enabled(app, manager, rest[0], enabled=action == "enable")
     if action == "disconnect":
         if not rest:
             return CommandResult(USAGE)
@@ -77,9 +82,24 @@ async def _connect(manager: McpManager, name: str, *, restart: bool) -> CommandR
         return CommandResult(
             f"{verb} '{name}' ({len(specs)} tools): {', '.join(specs)}"
         )
-    prefix = f"{MCP_TOOL_PREFIX}{sanitize_name_part(name)}__"
-    tools = [tool for tool in manager.registry.names() if tool.startswith(prefix)]
+    tools = manager.direct_tool_names(name)
     return CommandResult(f"{verb} '{name}' ({len(tools)} tools): {', '.join(tools)}")
+
+
+async def _set_enabled(
+    app: AgentSession, manager: McpManager, name: str, *, enabled: bool
+) -> CommandResult:
+    try:
+        path = await set_mcp_server_enabled(app, name, enabled=enabled)
+    except KeyError:
+        return CommandResult(f"Unknown MCP server '{name}'.")
+    except OSError as exc:
+        return CommandResult(str(exc))
+    state = "Enabled" if enabled else "Disabled"
+    message = f"{state} MCP server '{name}' in {path}."
+    if enabled and (error := manager.failures.get(name)):
+        message += f" Connection failed: {error}"
+    return CommandResult(message)
 
 
 def _status(result: McpLoadResult, manager: McpManager, *, prefix: str = "") -> str:
@@ -132,14 +152,18 @@ def _tools(registry: ToolRegistry, manager: McpManager, server: str | None) -> s
         if registered:
             return "\n".join(registered)
         return "No MCP tools available."
-    prefix = (
-        f"{MCP_TOOL_PREFIX}{sanitize_name_part(server)}__"
-        if server
-        else MCP_TOOL_PREFIX
+    names = set(
+        manager.registry.names()
+        if server is None
+        else manager.direct_tool_names(server)
     )
     lines = [
         f"{tool.name}  {tool.description}".rstrip()
         for tool in registry.definitions()
-        if tool.name.startswith(prefix)
+        if tool.name in names
     ]
-    return "\n".join(lines) if lines else f"No registered tools matching '{prefix}*'."
+    if lines:
+        return "\n".join(lines)
+    if server is not None:
+        return f"No MCP tools available for '{server}'."
+    return "No MCP tools available."

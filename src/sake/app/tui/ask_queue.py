@@ -174,7 +174,7 @@ class AskQueue:
             if entry.deadline is not None:
                 remaining = entry.deadline - time.monotonic()
                 if remaining <= 0:
-                    entry.future.set_result(deny_default(entry.question))
+                    self._resolve_denied(entry)
                     continue
             entry.shown = True
             self._current = entry
@@ -187,7 +187,9 @@ class AskQueue:
                     else await show_task
                 )
             except TimeoutError:
-                entry.future.set_result(deny_default(entry.question))
+                self._show_task = None
+                self._current = None
+                self._resolve_denied(entry)
                 continue
             except asyncio.CancelledError:
                 self._show_task = None
@@ -195,15 +197,19 @@ class AskQueue:
                 worker = asyncio.current_task()
                 if worker is not None and worker.cancelling():
                     show_task.cancel()
+                    self._resolve_denied(entry)
+                    for queued in list(self._queue):
+                        self._resolve_denied(queued)
+                    self._queue.clear()
                     raise
                 # The display task was cancelled under us (cancel_session,
                 # cancel_all, or an abandoned awaiter): release and advance.
-                if not entry.future.done():
-                    entry.future.set_result(deny_default(entry.question))
+                self._resolve_denied(entry)
                 continue
             except Exception:
-                if not entry.future.done():
-                    entry.future.set_result(deny_default(entry.question))
+                self._show_task = None
+                self._current = None
+                self._resolve_denied(entry)
                 continue
             self._show_task = None
             self._current = None

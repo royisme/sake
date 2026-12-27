@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 from dataclasses import dataclass
@@ -10,14 +11,19 @@ from typing import Any
 
 from textual import events
 from textual.app import ComposeResult
-from textual.containers import Vertical
+from textual.containers import Vertical, VerticalScroll
 from textual.markup import escape as markup_escape
 from textual.widgets import Input, Static
 
 from sake.agent.harness.ask import Question
 from sake.app.commands.picker import PickerRequest
 
-_ALLOW_VALUES = frozenset({"once", "always", "allow_once", "allow_session", "accept"})
+_BROAD_LABELS = {
+    "always": "Allow session",
+    "allow_session": "Allow session",
+    "allow_run": "Allow this run",
+}
+_ALLOW_VALUES = frozenset({"once", "allow_once", "accept", *_BROAD_LABELS})
 _PREFIX_RE = re.compile(r"^\s*(\[swarm:[^\]]+\])\s*")
 _TOOL_RE = re.compile(r"Allow tool\s+`([^`]+)`\s*\?")
 _EXIT_RE = re.compile(r"active session\(s\) and exit")
@@ -113,6 +119,10 @@ class ApprovalPanel(Vertical):
         height: auto;
         color: $text;
     }
+    ApprovalPanel #approval-detail {
+        height: auto;
+        max-height: 12;
+    }
     ApprovalPanel #approval-command {
         height: auto;
         background: $background;
@@ -152,7 +162,8 @@ class ApprovalPanel(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Static("", id="approval-header")
-        yield Static("", id="approval-command")
+        with VerticalScroll(id="approval-detail"):
+            yield Static("", id="approval-command")
         yield Static(
             "[bold $warning]y[/] Allow once  "
             "[bold $warning]a[/] Allow session  "
@@ -169,6 +180,18 @@ class ApprovalPanel(Vertical):
     @property
     def _command(self) -> Static:
         return self.query_one("#approval-command", Static)
+
+    @property
+    def _actions(self) -> Static:
+        return self.query_one("#approval-actions", Static)
+
+    @property
+    def _detail(self) -> VerticalScroll:
+        return self.query_one("#approval-detail", VerticalScroll)
+
+    @property
+    def _has_always(self) -> bool:
+        return any(value in self._values for value in _BROAD_LABELS)
 
     @property
     def _edit_input(self) -> Input:
@@ -189,7 +212,7 @@ class ApprovalPanel(Vertical):
         return self._deny_value()
 
     def _always_value(self) -> str:
-        for value in ("always", "allow_session"):
+        for value in _BROAD_LABELS:
             if value in self._values:
                 return value
         return self._once_value()
@@ -203,6 +226,7 @@ class ApprovalPanel(Vertical):
         self.edited_command = None
         self._editing = False
         self._render_prompt()
+        self._sync_key_hints(self._has_always)
         edit_input = self._edit_input
         edit_input.value = ""
         edit_input.remove_class("visible")
@@ -217,6 +241,7 @@ class ApprovalPanel(Vertical):
             self._editing = False
             self._edit_input.remove_class("visible")
             self.styles.display = "none"
+            self._sync_key_hints(True)
 
     def cancel(self) -> None:
         """Abort the pending prompt as a cancelled deny."""
@@ -239,6 +264,35 @@ class ApprovalPanel(Vertical):
         )
         command = f"$ {parts.detail}" if parts.is_shell else parts.detail
         self._command.update(markup_escape(command))
+        segments = ["[bold $warning]y[/] Allow once"]
+        if self._has_always:
+            label = _BROAD_LABELS[self._always_value()]
+            segments.append(f"[bold $warning]a[/] {label}")
+        segments += [
+            "[bold $warning]e[/] Edit & run",
+            "[bold $warning]n[/] Deny",
+            "[bold $warning]PgUp/PgDn[/] Scroll",
+        ]
+        self._actions.update("  ".join(segments))
+
+    def _sync_key_hints(self, allow_session: bool) -> None:
+        with contextlib.suppress(Exception):
+            bar = self.app.query_one("#key-hints")
+            setter = getattr(bar, "set_allow_session", None)
+            if callable(setter):
+                label = _BROAD_LABELS.get(self._always_value(), "Allow session")
+                setter(allow_session, label=label)
+
+    def _scroll_detail(self, key: str) -> None:
+        detail = self._detail
+        if key == "pageup":
+            detail.scroll_page_up(animate=False)
+        elif key == "pagedown":
+            detail.scroll_page_down(animate=False)
+        elif key == "up":
+            detail.scroll_relative(y=-3, animate=False)
+        elif key == "down":
+            detail.scroll_relative(y=3, animate=False)
 
     def _resolve(self, value: str, *, cancelled: bool) -> None:
         if self._future is not None and not self._future.done():
@@ -284,10 +338,14 @@ class ApprovalPanel(Vertical):
             event.prevent_default()
             event.stop()
             self._resolve(self._once_value(), cancelled=False)
-        elif event.key == "a":
+        elif event.key == "a" and self._has_always:
             event.prevent_default()
             event.stop()
             self._resolve(self._always_value(), cancelled=False)
+        elif event.key in ("pageup", "pagedown", "up", "down"):
+            event.prevent_default()
+            event.stop()
+            self._scroll_detail(event.key)
         elif event.key == "e":
             event.prevent_default()
             event.stop()

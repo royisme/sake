@@ -16,6 +16,7 @@ so there is no separate synthetic request. A non-404 error (auth, rate limit,
 
 from __future__ import annotations
 
+import copy
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
@@ -23,6 +24,7 @@ from sake.provider.client import ProviderClient
 from sake.provider.clients.openai import OpenAIProvider
 from sake.provider.clients.openai_responses import OpenAIResponsesProvider
 from sake.provider.exceptions import APIStatusError
+from sake.provider.streaming import COMMITTED_STREAM_EVENTS, closing_stream
 from sake.provider.types.completion_response import CompletionResponse
 from sake.provider.types.message import MessageInput
 from sake.provider.types.provider import ProviderMetadata
@@ -69,13 +71,27 @@ class OpenAIAutoClient(ProviderClient):
             self._responses = OpenAIResponsesProvider(provider_config)
             self._chat = OpenAIProvider(provider_config)
         # None = unprobed; True = use Responses; False = use Chat.
-        self._use_responses: bool | None = None
+        self._route_state: dict[str, bool | None] = {"use_responses": None}
         self._on_route_decided = on_route_decided
+
+    @property
+    def _use_responses(self) -> bool | None:
+        return self._route_state["use_responses"]
+
+    @_use_responses.setter
+    def _use_responses(self, value: bool | None) -> None:
+        self._route_state["use_responses"] = value
 
     @property
     def converter(self) -> Any:
         """Expose the active converter (tests/runtime read it off the client)."""
         return self._responses.converter
+
+    def with_no_sdk_retries(self) -> OpenAIAutoClient:
+        view = copy.copy(self)
+        view._responses = self._responses.with_no_sdk_retries()
+        view._chat = self._chat.with_no_sdk_retries()
+        return view
 
     async def _decide(self, supports: bool) -> None:
         self._use_responses = supports
@@ -115,29 +131,39 @@ class OpenAIAutoClient(ProviderClient):
         **kwargs: Any,
     ) -> AsyncIterator[StreamEvent]:
         if self._use_responses is None:
+            saw_error = False
+            saw_done = False
+            committed = False
             try:
-                stream = self._responses.stream_chat_completion(
-                    messages, model, **kwargs
-                )
-                # Drive the stream under the try so a 404 surfaced mid-iteration
-                # (the SDK raises on the first chunk for a missing route) still
-                # triggers the fallback.
-                async for event in stream:
-                    yield event
-            except APIStatusError as exc:
-                if exc.status_code == _ROUTE_NOT_FOUND:
-                    await self._decide(False)
-                    async for event in self._chat.stream_chat_completion(
-                        messages, model, **kwargs
-                    ):
+                # A missing route raises when the stream opens, on the first pull.
+                async with closing_stream(
+                    self._responses.stream_chat_completion(messages, model, **kwargs)
+                ) as stream:
+                    async for event in stream:
+                        if event.type == "error":
+                            saw_error = True
+                        saw_done = saw_done or event.type == "done"
+                        committed = committed or event.type in COMMITTED_STREAM_EVENTS
                         yield event
+            except APIStatusError as exc:
+                if exc.status_code == _ROUTE_NOT_FOUND and not committed:
+                    await self._decide(False)
+                    async with closing_stream(
+                        self._chat.stream_chat_completion(messages, model, **kwargs)
+                    ) as stream:
+                        async for event in stream:
+                            yield event
                     return
                 raise
-            await self._decide(True)
+            if saw_done and not saw_error:
+                await self._decide(True)
             return
         client = self._responses if self._use_responses else self._chat
-        async for event in client.stream_chat_completion(messages, model, **kwargs):
-            yield event
+        async with closing_stream(
+            client.stream_chat_completion(messages, model, **kwargs)
+        ) as stream:
+            async for event in stream:
+                yield event
 
     async def list_models(self) -> list[str]:
         # Both API paths share the same /models endpoint; never probe Responses here.

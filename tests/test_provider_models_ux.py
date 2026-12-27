@@ -359,7 +359,7 @@ def _verify_profile(name: str, provider: Any) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_model_picker_fast_labels_and_never_dumps_litellm(
+async def test_model_picker_fast_labels_and_never_dumps_bundled_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime = _make_runtime(tmp_path, monkeypatch)
@@ -402,7 +402,7 @@ async def test_model_picker_fast_labels_and_never_dumps_litellm(
     values = [c.value for c in q.options]
     assert labels[0] == "● local@qwen4-sc117-iq2xs  (ctx 300k)"
     assert "  local@qwen-unknown  (ctx ?)" in labels
-    assert "  openrouter@claude-opus-4-8  (ctx 200k)" in labels
+    assert "  openrouter@claude-opus-4-8  (ctx 1m)" in labels
     assert values[-1] == REFRESH_CHOICE
     assert "↻ Refresh models from provider (local)" in labels[-1]
     assert all("deepseek-chat" not in v for v in values)
@@ -654,7 +654,7 @@ async def test_provider_add_auth_error_never_leaks_api_key(
 
 
 @pytest.mark.asyncio
-async def test_models_command_preserves_role_action_without_litellm(
+async def test_models_command_preserves_role_action_without_bundled_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime = _make_runtime(tmp_path, monkeypatch)

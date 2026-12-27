@@ -14,6 +14,15 @@ from textual.widgets import Static
 
 from sake.app.tui.theme import SakeTheme, get_theme, theme_for_app
 
+SHORTCUTS_HELP = (
+    "Enter Send/Steer · Ctrl+Q/Alt+Enter Queue · ↑ Recall queued/history · "
+    "Ctrl+J Newline · Ctrl+T Focus blocks · ↑/↓ Select block · Enter Toggle block · "
+    "Ctrl+O Reasoning/output · Ctrl+B Background · Esc Esc Interrupt · "
+    "Alt+R Retry · Alt+F Fix · Shift+Tab Cycle mode · F2 Workspace · "
+    "F6 Switch pane · ? / F1 Help · "
+    "Ctrl+P Switch model · Ctrl+D Quit · / Commands"
+)
+
 
 @dataclass(frozen=True)
 class KeyHint:
@@ -29,45 +38,52 @@ def hints_for_state(
     context_warn: bool = False,
     narrow: bool = False,
     suggestion: bool = False,
+    allow_session: bool = True,
+    allow_label: str = "Allow session",
+    pending: bool = False,
 ) -> tuple[list[KeyHint], KeyHint | None]:
     """Return the ``(left, right)`` hints for a turn state."""
     if state in ("idle", "done"):
-        help_hint = KeyHint("F1", "Help" if narrow else "Shortcuts")
+        help_hint = KeyHint("?", "Help" if narrow else "Shortcuts")
         if context_warn:
             left = [KeyHint("/compact", "Compact"), KeyHint("/new", "New session")]
             if suggestion:
                 left = [KeyHint("Tab", "Accept"), *left]
             return (left[:2] if narrow else left), help_hint
-        left = [
-            KeyHint("Enter", "Send"),
-            KeyHint("Ctrl+J", "Newline"),
-            KeyHint("↑", "History"),
-            KeyHint("Ctrl+V", "Paste image"),
-        ]
-        if suggestion:
-            left = [KeyHint("Tab", "Accept"), *left]
-        return (left[:2] if narrow else left), help_hint
+        if pending:
+            left = [KeyHint("↑", "Queue")]
+            if suggestion:
+                left = [KeyHint("Tab", "Accept"), *left]
+            return left, help_hint
+        if not suggestion:
+            return [], None
+        return [KeyHint("Tab", "Accept")], help_hint
     if state == "thinking":
-        left = [KeyHint("Esc Esc", "Stop"), KeyHint("Ctrl+O", "Reasoning")]
+        left = [
+            KeyHint("Esc Esc", "Stop"),
+            KeyHint("Enter", "Steer"),
+            KeyHint("Ctrl+Q", "Queue"),
+            KeyHint("Ctrl+O", "Details"),
+        ]
         if narrow:
             return left[:1], KeyHint("?", "Help")
         return left, None
     if state == "running":
         left = [
-            KeyHint("Esc Esc", "Interrupt"),
+            KeyHint("Esc Esc", "Stop"),
+            KeyHint("Enter", "Steer"),
+            KeyHint("Ctrl+Q", "Queue"),
             KeyHint("Ctrl+B", "Background"),
-            KeyHint("Ctrl+O", "Full output"),
+            KeyHint("Ctrl+O", "Details"),
         ]
         if narrow:
             return left[:1], KeyHint("?", "Help")
         return left, None
     if state == "awaiting":
-        return [
-            KeyHint("y", "Allow once"),
-            KeyHint("a", "Allow session"),
-            KeyHint("e", "Edit"),
-            KeyHint("n", "Deny"),
-        ], None
+        left = [KeyHint("y", "Allow once")]
+        if allow_session:
+            left.append(KeyHint("a", allow_label))
+        return [*left, KeyHint("e", "Edit"), KeyHint("n", "Deny")], None
     if state == "failed":
         left = [
             KeyHint("Alt+R", "Retry"),
@@ -123,15 +139,32 @@ class KeyHintBar(Static):
         *,
         context_warn: bool = False,
         suggestion: bool = False,
+        allow_session: bool = True,
         **kwargs: Any,
     ) -> None:
         self._state = state
         self._context_warn = context_warn
         self._suggestion = suggestion
+        self._allow_session = allow_session
+        self._allow_label = "Allow session"
+        self._pending = False
         super().__init__(
-            self.build_text(state, 0, context_warn=context_warn, suggestion=suggestion),
+            self.build_text(
+                state,
+                0,
+                context_warn=context_warn,
+                suggestion=suggestion,
+                allow_session=allow_session,
+            ),
             **kwargs,
         )
+        left, right = hints_for_state(
+            state,
+            context_warn=context_warn,
+            suggestion=suggestion,
+            allow_session=allow_session,
+        )
+        self.display = bool(left or right)
 
     def _apply_text(self, text: Text) -> None:
         if text == self.__dict__.get("_applied_text"):
@@ -145,12 +178,25 @@ class KeyHintBar(Static):
             theme = theme_for_app(self.app)
         except RuntimeError:
             theme = get_theme()
+        left, right = hints_for_state(
+            self._state,
+            context_warn=self._context_warn,
+            narrow=0 < width < 100,
+            suggestion=self._suggestion,
+            allow_session=self._allow_session,
+            allow_label=self._allow_label,
+            pending=self._pending,
+        )
+        self.display = bool(left or right)
         self._apply_text(
             self.build_text(
                 self._state,
                 width,
                 context_warn=self._context_warn,
                 suggestion=self._suggestion,
+                allow_session=self._allow_session,
+                allow_label=self._allow_label,
+                pending=self._pending,
                 theme=theme,
             )
         )
@@ -159,10 +205,33 @@ class KeyHintBar(Static):
         """Re-render at the new width immediately."""
         self._refresh(_event.size.width)
 
-    def set_state(self, state: str, *, context_warn: bool = False) -> None:
+    def set_state(
+        self,
+        state: str,
+        *,
+        context_warn: bool = False,
+        allow_session: bool | None = None,
+    ) -> None:
         """Re-render hints for ``state``."""
         self._state = state
         self._context_warn = context_warn
+        if allow_session is not None:
+            self._allow_session = allow_session
+        self._refresh(self.content_size.width or self.size.width)
+
+    def set_pending(self, active: bool) -> None:
+        """Show the queue hint while follow-ups are waiting."""
+        normalized = bool(active)
+        if self._pending == normalized:
+            return
+        self._pending = normalized
+        self._refresh(self.content_size.width or self.size.width)
+
+    def set_allow_session(self, active: bool, *, label: str = "Allow session") -> None:
+        """Toggle and name the ``a`` hint for the current state."""
+        if (self._allow_session, self._allow_label) == (bool(active), label):
+            return
+        self._allow_session, self._allow_label = bool(active), label
         self._refresh(self.content_size.width or self.size.width)
 
     def set_suggestion(self, active: bool) -> None:
@@ -189,6 +258,9 @@ class KeyHintBar(Static):
         *,
         context_warn: bool = False,
         suggestion: bool = False,
+        allow_session: bool = True,
+        allow_label: str = "Allow session",
+        pending: bool = False,
         theme: SakeTheme | None = None,
     ) -> Text:
         """Build hint text, right-aligning the help hint and dropping overflow."""
@@ -199,6 +271,9 @@ class KeyHintBar(Static):
             context_warn=context_warn,
             narrow=narrow,
             suggestion=suggestion,
+            allow_session=allow_session,
+            allow_label=allow_label,
+            pending=pending,
         )
         if width <= 0:
             out = _hint_text(left, resolved)

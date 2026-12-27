@@ -6,6 +6,7 @@ from sake.capability.integrations.credentials import (
     CredentialResolver,
     EnvAndMappingCredentialResolver,
     expand_credentials,
+    expand_env_vars,
     scrub_resolved_secrets,
 )
 from sake.capability.integrations.lsp_stdio import (
@@ -68,6 +69,7 @@ __all__ = [
     "SshTargetConfig",
     "create_lsp_tools",
     "expand_credentials",
+    "expand_env_vars",
     "load_mcp_configs",
     "mcp_prompt_section",
     "project_mcp_directory",

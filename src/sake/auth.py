@@ -14,6 +14,7 @@ from typing import Any, Literal
 from sake import config
 from sake.provider.client import ProviderClient, ProviderClientFactory
 from sake.provider.model_registry import lookup
+from sake.provider.types.provider_config import ProviderConfig
 
 
 @dataclass(frozen=True)
@@ -67,7 +68,9 @@ def client_for_profile(name: str, model: str | None = None) -> ProviderClient:
         # defaults), then hand the resolved config to the auto client.
         updates = {k: v for k, v in overrides.items() if v is not None}
         factory = ProviderClientFactory(data)
-        resolved = factory.config.model_copy(update=updates)
+        resolved = ProviderConfig.model_validate(
+            {**factory.config.model_dump(), **updates}
+        )
         ProviderClientFactory._apply_metadata_defaults(resolved)
 
         async def _persist(supports: bool) -> None:

@@ -23,13 +23,13 @@ from sake.agent.tools.types import (
     ToolPermission,
     ToolSideEffect,
 )
-from sake.capability.integrations.mcp_client import McpToolSpec, sanitize_name_part
+from sake.capability.integrations.mcp_client import McpServerConfig, McpToolSpec
+from sake.capability.integrations.mcp_protocol import sanitize_name_part
 from sake.capability.tools.utils import coerce_input
 
 INDEX_FILENAME = "INDEX.md"
 TOOLS_DIRNAME = "tools"
 _DESC_MAX_CHARS = 120
-_FS_TOOL_TIMEOUT_S = 60.0
 
 
 class _ServerStatusLike(Protocol):
@@ -90,22 +90,64 @@ class McpFsProjection:
     entries: tuple[McpFsEntry, ...] = ()
 
     def resolve_tool(self, server: str, tool: str) -> str:
-        """Accept raw tool name, projected filename, or ``tools/<file>``."""
+        """Accept raw tool name, projected filename, or ``tools/<file>``.
+
+        An explicit ``tools/`` prefix matches the projected ``file_name`` first;
+        otherwise an exact ``raw_name`` wins before filename aliases, and an
+        alias shared by several tools raises ``ValueError``.
+        """
         candidate = tool.strip()
-        if candidate.startswith(f"{TOOLS_DIRNAME}/"):
+        has_tools_prefix = candidate.startswith(f"{TOOLS_DIRNAME}/")
+        if has_tools_prefix:
             candidate = candidate[len(TOOLS_DIRNAME) + 1 :]
+            by_filename = {
+                entry.raw_name
+                for entry in self.entries
+                if entry.server == server and entry.file_name == candidate
+            }
+            if len(by_filename) == 1:
+                return next(iter(by_filename))
+            if len(by_filename) > 1:
+                joined = ", ".join(sorted(by_filename))
+                raise ValueError(
+                    f"ambiguous MCP tool filename {tool!r} "
+                    f"for server {server!r}: {joined}"
+                )
+        # An exact raw name wins before any suffix stripping: a tool literally
+        # named ``lookup.json`` must not collapse onto ``lookup``.
+        if any(
+            entry.server == server and entry.raw_name == candidate
+            for entry in self.entries
+        ):
+            return candidate
         if candidate.endswith(".json"):
             candidate = candidate[:-5]
-        for entry in self.entries:
-            if entry.server != server:
-                continue
-            stem = (
+            # Stripped name that is itself a raw tool still beats a filename
+            # alias belonging to another tool.
+            if any(
+                entry.server == server and entry.raw_name == candidate
+                for entry in self.entries
+            ):
+                return candidate
+        aliased = {
+            entry.raw_name
+            for entry in self.entries
+            if entry.server == server
+            and candidate
+            in (
                 entry.file_name[:-5]
                 if entry.file_name.endswith(".json")
-                else entry.file_name
+                else entry.file_name,
+                entry.file_name,
             )
-            if candidate in (entry.raw_name, stem, entry.file_name):
-                return entry.raw_name
+        }
+        if len(aliased) == 1:
+            return next(iter(aliased))
+        if len(aliased) > 1:
+            joined = ", ".join(sorted(aliased))
+            raise ValueError(
+                f"ambiguous MCP tool filename {tool!r} for server {server!r}: {joined}"
+            )
         return tool
 
 
@@ -190,6 +232,7 @@ def make_fs_tools(
     connect_server: Callable[[str], Awaitable[Sequence[McpToolSpec]]],
     call_server: Callable[[str, str, dict[str, Any]], Awaitable[ToolOutput]],
     get_projection: Callable[[], McpFsProjection | None],
+    get_config: Callable[[str], McpServerConfig | None] | None = None,
 ) -> list[ToolDefinition]:
     """Build the two constant-size MCP tools (``mcp__activate`` and ``mcp__call``)."""
 
@@ -233,6 +276,40 @@ def make_fs_tools(
         )
         return await call_server(data.server, raw_tool, data.arguments)
 
+    def resolve_target(server: str, tool: object) -> str:
+        projection = get_projection()
+        if projection is None or not isinstance(tool, str):
+            return tool if isinstance(tool, str) else ""
+        return projection.resolve_tool(server, tool)
+
+    # Dispatcher/policy read this to bind approvals and receipts to the
+    # resolved raw tool instead of the caller's (possibly aliased) string.
+    call_handler.mcp_resolve_target = resolve_target  # type: ignore[attr-defined]
+
+    def _server_config(arguments: Any) -> McpServerConfig | None:
+        if isinstance(arguments, dict):
+            server = arguments.get("server")
+        else:
+            server = getattr(arguments, "server", None)
+        if get_config is None or not isinstance(server, str):
+            return None
+        return get_config(server)
+
+    def activate_timeout(arguments: Any) -> float | None:
+        # Startup runs initialize and tools/list as separate requests, each
+        # bounded by the startup budget, so the guard backstops both.
+        config = _server_config(arguments)
+        if config is None:
+            return None
+        return 2 * config.effective_startup_timeout_seconds
+
+    def call_timeout(arguments: Any) -> float | None:
+        # A cold call also pays the two startup requests before the call.
+        config = _server_config(arguments)
+        if config is None:
+            return None
+        return 2 * config.effective_startup_timeout_seconds + config.timeout_seconds
+
     return [
         ToolDefinition(
             name=f"{prefix}activate",
@@ -244,7 +321,7 @@ def make_fs_tools(
             handler=activate_handler,
             side_effect=ToolSideEffect.NETWORK,
             permission=ToolPermission.NETWORK,
-            timeout_seconds=_FS_TOOL_TIMEOUT_S,
+            timeout_resolver=activate_timeout,
         ),
         ToolDefinition(
             name=f"{prefix}call",
@@ -256,7 +333,7 @@ def make_fs_tools(
             handler=call_handler,
             side_effect=ToolSideEffect.NETWORK,
             permission=ToolPermission.NETWORK,
-            timeout_seconds=_FS_TOOL_TIMEOUT_S,
+            timeout_resolver=call_timeout,
         ),
     ]
 
@@ -270,29 +347,23 @@ def mcp_prompt_section(
     active = [status for status in statuses if status.enabled]
     if not active:
         return ""
-    summary = ", ".join(
-        f"{s.name} ({f'connected, {s.tool_count} tools' if s.connected else s.loading})"
-        for s in active
+    summary = ", ".join(sorted(s.name for s in active))
+    return "\n".join(
+        [
+            f"MCP tools directory (flattened files): {root}",
+            f"- Servers: {summary}",
+            (
+                f"- Read `{root / INDEX_FILENAME}` or "
+                f"`{root / TOOLS_DIRNAME}/<tool>.json` for tool schemas."
+            ),
+            (
+                "- Call `mcp__activate(server='...')` to connect a server; call "
+                "`mcp__call(server='...', tool='...', arguments={...})` to invoke "
+                "any tool, or discover tools via Code Mode "
+                "`search_tools`/`describe_tool`."
+            ),
+        ]
     )
-    lines = [
-        f"MCP tools directory (flattened files): {root}",
-        f"- Servers: {summary}",
-        (
-            f"- Read `{root / INDEX_FILENAME}` or "
-            f"`{root / TOOLS_DIRNAME}/<tool>.json` for tool schemas."
-        ),
-        (
-            "- Call `mcp__activate` with a server name to connect an on-demand "
-            "server and refresh its tool files; call `mcp__call` with `server`, "
-            "`tool`, and `arguments` to invoke any tool."
-        ),
-    ]
-    if entries:
-        tool_list = ", ".join(entry.file_name[:-5] for entry in entries[:25])
-        if len(entries) > 25:
-            tool_list += f", … (+{len(entries) - 25} more in INDEX.md)"
-        lines.append(f"- Projected tools: {tool_list}")
-    return "\n".join(lines)
 
 
 def _clear_projection(tools_dir: Path, index_path: Path) -> None:

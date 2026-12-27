@@ -6,6 +6,8 @@ import time
 from typing import Any, Literal
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from sake.agent.loop import ToolExecutionBatch
 from sake.agent.runtime.events import (
     AfterToolCall,
@@ -14,18 +16,27 @@ from sake.agent.runtime.events import (
     BeforeToolCall,
     EventBus,
 )
+from sake.agent.runtime.executor_results import (
+    merge_timeout_partial,
+    partial_outcome_scope,
+)
 from sake.agent.runtime.executor_support import (
+    HookRewriteInvalid,
     arguments_summary,
     batch_has_side_effects,
     batch_is_concurrent,
     decode_arguments,
+    error_result,
+    interrupted_result,
     run_tool_batch,
+    validation_error_result,
 )
 from sake.agent.runtime.pipeline import ToolExecutionPipeline
 from sake.agent.runtime.tape import InMemoryTape
 from sake.agent.runtime.tool_events import ToolEvent, ToolUpdate
 from sake.agent.runtime.types import (
     RuntimeConfig,
+    ToolExecutionStatus,
     ToolPolicyCallback,
     ToolPolicyRequest,
 )
@@ -53,6 +64,12 @@ class ToolExecutor:
         self.policy = policy
         self.bus = bus
         self.pipeline = ToolExecutionPipeline(self, config, tools)
+        self.pipeline.spill.session_id_getter = self._session_id
+
+    def _session_id(self) -> str | None:
+        meta = getattr(self.tape, "meta", None)
+        sid = getattr(meta, "id", None)
+        return sid if isinstance(sid, str) and sid else None
 
     async def execute(
         self,
@@ -68,18 +85,56 @@ class ToolExecutor:
         """
         step = self.pipeline.freeze()
         if batch_has_side_effects(step.tools, tool_calls):
-            await self.tape.flush()
-        results = await run_tool_batch(
-            tool_calls,
-            self._execute_one,
-            self.tape.append_tool_result,
-            concurrent=batch_is_concurrent(step.tools, tool_calls),
-        )
+            try:
+                await self.tape.flush()
+            except BaseException:
+                self._record_interrupted(tool_calls)
+                raise
+        with partial_outcome_scope():
+            results = await run_tool_batch(
+                tool_calls,
+                self._execute_one,
+                self.tape.append_tool_result,
+                concurrent=batch_is_concurrent(step.tools, tool_calls),
+            )
         return ToolExecutionBatch(results=results)
+
+    def _record_interrupted(
+        self, tool_calls: list[ChatCompletionMessageToolCall]
+    ) -> None:
+        recorded: set[str] = set()
+        for tool_call in tool_calls:
+            if tool_call.id in recorded:
+                continue
+            self.tape.append_tool_result(interrupted_result(tool_call))
+            recorded.add(tool_call.id)
 
     def reset_turn_guards(self) -> None:
         """Clear per-turn tool guards; call at the start of a new user turn."""
         self.pipeline.reset_turn()
+
+    async def dispatch_nested(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        parent_call_id: str,
+        seq: int,
+        parent_name: str = "run_code",
+        max_result_bytes: int = 8 * 1024 * 1024,
+    ) -> ToolResult:
+        """Execute one audited nested tool call without writing to main tape."""
+        from sake.agent.runtime.nested import dispatch_nested as _dispatch_nested
+
+        return await _dispatch_nested(
+            self,
+            name,
+            arguments,
+            parent_call_id=parent_call_id,
+            seq=seq,
+            parent_name=parent_name,
+            max_result_bytes=max_result_bytes,
+        )
 
     async def _execute_one(
         self,
@@ -92,7 +147,29 @@ class ToolExecutor:
             tool_call.function.name, raw_arguments or tool_call.function.arguments
         )
         await self.emit_event("start", tool_call, arguments=raw_arguments)
-        admitted = await self.pipeline.pre_execute(tool_call, started)
+        try:
+            admitted = await self.pipeline.pre_execute(tool_call, started)
+        except HookRewriteInvalid as exc:
+            if exc.definition is not None:
+                admitted = validation_error_result(
+                    tool_call.id,
+                    tool_call.function.name,
+                    exc.definition,
+                    exc.validation_error,
+                    source="hook_rewrite",
+                )
+            else:
+                admitted = error_result(
+                    tool_call,
+                    ToolExecutionStatus.INVALID_ARGUMENTS,
+                    {
+                        "error": "validation_error",
+                        "message": "invalid arguments",
+                        "source": "hook_rewrite",
+                    },
+                    metadata={"source": "hook_rewrite"},
+                    started=started,
+                )
         if isinstance(admitted, ToolResult):
             result = admitted
         else:
@@ -102,8 +179,11 @@ class ToolExecutor:
             result = await self.pipeline.post_execute(
                 tool_call, admitted.definition, admitted.arguments, outcome, started
             )
-        result = repeats.apply(result, repeat_count)
+            result = merge_timeout_partial(result)
+        # Interceptors verify envelope hashes; the reminder is appended after
+        # they ran so it cannot invalidate an otherwise intact envelope.
         result = await self.after_tool_call(tool_call, result)
+        result = repeats.apply(result, repeat_count)
         await self.emit_event("finish", tool_call, result=result)
         return result
 
@@ -126,7 +206,10 @@ class ToolExecutor:
             return arguments, None
         rewritten = emitted.arguments
         if not isinstance(rewritten, definition.input_model):
-            rewritten = definition.input_model.model_validate(rewritten)
+            try:
+                rewritten = definition.input_model.model_validate(rewritten)
+            except ValidationError as exc:
+                raise HookRewriteInvalid(exc, definition) from exc
         return rewritten, emitted.decision
 
     async def after_tool_call(
@@ -203,7 +286,17 @@ class ToolExecutor:
         if inspect.isawaitable(decision):
             decision = await decision
         if decision.allowed and decision.metadata.get("approval_required") is True:
-            return await self._approval_decision(tool_call, definition, arguments)
+            allow_always = decision.metadata.get("allow_always", True) is not False
+            approved = await self._approval_decision(
+                tool_call, definition, arguments, allow_always=allow_always
+            )
+            if not approved.allowed:
+                return approved
+            # The mode or trust may have changed while the prompt was open.
+            recheck = self.policy(request)
+            if inspect.isawaitable(recheck):
+                recheck = await recheck
+            return approved if recheck.allowed and not recheck.fatal else recheck
         return decision
 
     async def _approval_decision(
@@ -211,6 +304,8 @@ class ToolExecutor:
         tool_call: ChatCompletionMessageToolCall,
         definition: Any,
         arguments: Any,
+        *,
+        allow_always: bool = True,
     ) -> PolicyDecision:
         """Ask the active front-end to approve a side-effecting tool call.
 
@@ -219,6 +314,10 @@ class ToolExecutor:
         """
         if self.bus is None:
             return PolicyDecision(allowed=False, reason=_NO_APPROVAL_HANDLER)
+        options = [ApprovalOption("once", "Allow once", "allow_once")]
+        if allow_always:
+            options.append(ApprovalOption("always", "Allow always", "allow_always"))
+        options.append(ApprovalOption("deny", "Deny", "reject_once"))
         request = ApprovalRequest(
             request_id=f"approval-{uuid4().hex}",
             tool_name=definition.name,
@@ -227,11 +326,7 @@ class ToolExecutor:
             permission=definition.permission.value,
             arguments_summary=arguments_summary(arguments),
             timeout_seconds=self.config.approval_timeout_seconds,
-            options=[
-                ApprovalOption("once", "Allow once", "allow_once"),
-                ApprovalOption("always", "Allow always", "allow_always"),
-                ApprovalOption("deny", "Deny", "reject_once"),
-            ],
+            options=options,
         ).bind()
         approval = request
         try:
@@ -249,6 +344,7 @@ class ToolExecutor:
         except asyncio.CancelledError:
             approval.cancel()
             raise
-        if answer in ("once", "always"):
+        accepted = ("once", "always") if allow_always else ("once",)
+        if answer in accepted:
             return PolicyDecision(allowed=True, reason=f"tool approved: {answer}")
         return PolicyDecision(allowed=False, reason="user denied tool call")

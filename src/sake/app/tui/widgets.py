@@ -4,22 +4,25 @@ import asyncio
 from collections.abc import Callable
 from inspect import isawaitable
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 from textual import events
-from textual.app import ComposeResult
-from textual.binding import Binding, BindingType
-from textual.containers import Vertical
 from textual.css.query import NoMatches
 from textual.message import Message
-from textual.widgets import Label, Markdown, OptionList, Static, TextArea
-from textual.widgets.option_list import Option
+from textual.widgets import TextArea
 
+from sake.agent.harness.queues import BusyMode
 from sake.app.tui.attachments import AttachmentBar
-from sake.app.tui.clipboard import extract_pasted_image_paths
+from sake.app.tui.clipboard import extract_pasted_file_paths
+from sake.app.tui.file_complete import FileMentionAutocomplete, handle_file_mention_key
 from sake.app.tui.input_history import InputHistory
-from sake.app.tui.motion import WaitLine
 from sake.app.tui.slash_complete import SlashAutocomplete
+from sake.app.tui.transcript_widgets import (
+    ActionSpinner,
+    AssistantMessageView,
+    InlineRadioSelect,
+    MessageView,
+)
 
 # Textual 8.2.8 only renders `TextArea.suggestion` when `placeholder` is empty.
 COMPOSER_PLACEHOLDER = ""
@@ -32,14 +35,7 @@ PLACEHOLDERS_BY_STATE: dict[str, tuple[str, str]] = {
 
 
 class Composer(TextArea):
-    """Multi-line input editor (dock zone).
-
-    Enter submits the turn; Ctrl+J inserts a newline. The box grows with its
-    content up to ``_MAX_LINES`` then scrolls internally.
-
-    Posts :class:`TextChanged` on every edit so the app can drive the
-    slash-autocomplete dropdown.
-    """
+    """Multi-line input editor in the dock zone."""
 
     _MAX_LINES = 10
 
@@ -66,6 +62,24 @@ class Composer(TextArea):
         self.text = text
         self.suggestion = ""
         self.move_cursor(self.document.end)
+
+    def _has_attachments(self) -> bool:
+        try:
+            bar = self.app.query_one("#attachment-bar", AttachmentBar)
+        except NoMatches:
+            return False
+        return bar.has_attachments()
+
+    def _has_pending_queue(self) -> bool:
+        try:
+            if getattr(self.app.query_one("#pending-queue-bar"), "items", ()):
+                return True
+        except NoMatches:
+            pass
+        runtime = getattr(self.app, "runtime", None)
+        return any(
+            getattr(runtime, a, None) for a in ("steering_queue", "follow_up_queue")
+        )
 
     def _refresh_placeholder(self) -> None:
         wide, narrow = PLACEHOLDERS_BY_STATE.get(
@@ -95,9 +109,22 @@ class Composer(TextArea):
     class Submitted(Message):
         """Posted when the user presses Enter on a non-empty composer."""
 
-        def __init__(self, value: str) -> None:
+        def __init__(self, value: str, busy_mode: BusyMode = "steer") -> None:
             super().__init__()
             self.value = value
+            self.busy_mode: BusyMode = busy_mode
+
+    class RecallPendingRequested(Message):
+        def __init__(
+            self,
+            revision: int | None,
+            mode: BusyMode | None,
+            runtime: Any,
+        ) -> None:
+            super().__init__()
+            self.revision = revision
+            self.mode: BusyMode | None = mode
+            self.runtime = runtime
 
     class TextChanged(Message):
         """Posted on every edit; carries the full composer text."""
@@ -113,12 +140,13 @@ class Composer(TextArea):
             super().__init__()
             self.image_only = image_only
 
-    class PasteImagePaths(Message):
-        """Posted when pasted text resolves cleanly to local image file paths."""
+    class PasteFilePaths(Message):
+        """Posted when pasted text resolves cleanly to local file paths."""
 
-        def __init__(self, paths: tuple[Path, ...]) -> None:
+        def __init__(self, images: tuple[Path, ...], files: tuple[Path, ...]) -> None:
             super().__init__()
-            self.paths = paths
+            self.images = images
+            self.files = files
 
     class PopAttachmentRequested(Message):
         """Posted when Backspace/Ctrl+Backspace should remove the last attachment."""
@@ -149,14 +177,81 @@ class Composer(TextArea):
         if height <= 0:
             return
         self._max_lines = max(1, min(self._MAX_LINES, height - 8))
-        self.styles.height = min(self.text.count("\n") + 1, self._max_lines)
+        self._fit_height()
+
+    def _has_open_overlay(self) -> bool:
+        try:
+            app = self.app
+        except RuntimeError:
+            return False
+        stack = getattr(app, "screen_stack", None)
+        if isinstance(stack, list) and len(stack) > 1 and app.screen is not stack[0]:
+            return True
+        for selector in ("#dock-picker", "#approval-panel", "#file-complete"):
+            try:
+                overlay = app.query_one(selector)
+            except NoMatches:
+                continue
+            if getattr(overlay, "is_open", False) or (
+                isinstance(overlay, FileMentionAutocomplete) and overlay.display
+            ):
+                return True
+        query = getattr(app, "query", None)
+        return bool(query(InlineRadioSelect)) if callable(query) else False
+
+    def _trigger_shortcuts(self) -> bool:
+        try:
+            app = self.app
+        except RuntimeError:
+            return False
+        action = getattr(app, "action_show_shortcuts", None)
+        if not callable(action):
+            controller = getattr(app, "controller", None)
+            action = getattr(controller, "action_show_shortcuts", None)
+        if not callable(action):
+            return False
+        self._schedule_controller_call(action)
+        return True
+
+    def _handle_autocomplete_key(
+        self, ac: SlashAutocomplete, event: events.Key
+    ) -> bool:
+        actions = {
+            "up": ac.action_cursor_up,
+            "shift+tab": ac.action_cursor_up,
+            "down": ac.action_cursor_down,
+            "escape": ac.action_cancel,
+        }
+        if event.key == "enter" and ac.selected_command is not None:
+            action = ac.action_select_current
+        else:
+            action = actions.get(event.key)
+        if action is None:
+            return False
+        event.prevent_default()
+        event.stop()
+        action()
+        return True
 
     async def _on_key(self, event: events.Key) -> None:
-        # Keep focus in Composer while delegating keys to the visible dropdown.
         try:
             ac = self.app.query_one(SlashAutocomplete)
         except NoMatches:
             ac = None
+        if (
+            event.character == "?"
+            and not self.text
+            and not self._has_attachments()
+            and not self.input_history_browsing
+            and (ac is None or not ac.display)
+            and not self._has_open_overlay()
+            and self._trigger_shortcuts()
+        ):
+            event.prevent_default()
+            event.stop()
+            return
+        if (ac is None or not ac.display) and handle_file_mention_key(self, event):
+            return
         if event.key == "tab":
             event.prevent_default()
             event.stop()
@@ -167,31 +262,28 @@ class Composer(TextArea):
             if self.suggestion:
                 self.insert(self.suggestion)
             return
-        if ac is not None and ac.display:
-            if event.key == "enter":
-                if ac.selected_command is not None:
-                    event.prevent_default()
-                    event.stop()
-                    ac.action_select_current()
-                    return
-                # No highlighted command (empty-state dropdown) — fall through
-                # to the normal Enter-submit path below so the user can still
-                # submit the typed text (e.g. an unknown /command).
-            elif event.key == "up":
-                event.prevent_default()
-                event.stop()
-                ac.action_cursor_up()
-                return
-            elif event.key == "down":
-                event.prevent_default()
-                event.stop()
-                ac.action_cursor_down()
-                return
-            elif event.key == "escape":
-                event.prevent_default()
-                event.stop()
-                ac.action_cancel()
-                return
+        if ac is not None and ac.display and self._handle_autocomplete_key(ac, event):
+            return
+        if (
+            event.key == "up"
+            and self.selection.is_empty
+            and not self.text
+            and not self._has_attachments()
+            and not self.input_history_browsing
+            and self._has_pending_queue()
+        ):
+            event.prevent_default()
+            event.stop()
+            rev, mode, rt = None, None, getattr(self.app, "runtime", None)
+            try:
+                bar = self.app.query_one("#pending-queue-bar")
+                rev = getattr(bar, "revision", None)
+                mode = getattr(bar, "bottom_mode", None)
+                rt = getattr(bar, "runtime_ref", rt)
+            except NoMatches:
+                pass
+            self.post_message(self.RecallPendingRequested(rev, mode, rt))
+            return
         if event.key in ("up", "down") and self.selection.is_empty:
             loc, runtime = self.cursor_location, getattr(self.app, "runtime", None)
             if event.key == "up" and self.navigator.is_first_wrapped_line(loc):
@@ -213,6 +305,7 @@ class Composer(TextArea):
             event.key == "enter"
             and self._turn_state == "interrupted"
             and not self.text
+            and not self._has_attachments()
             and (ac is None or not ac.display)
         ):
             controller = getattr(self.app, "controller", None)
@@ -222,13 +315,7 @@ class Composer(TextArea):
                 event.stop()
                 self._schedule_controller_call(action)
                 return
-        # ESC: close the slash dropdown if open (handled above); otherwise
-        # interrupt a running turn (two-press, MiMo-style). Routed through the
-        # controller's action_escape — idle ESC is a no-op there. Done here in
-        # the Composer (the focused widget) rather than as an app-level
-        # priority binding so modal/dialog ESC (sessions picker, login) keeps
-        # working: those dialogs aren't focused, so this never fires while a
-        # dialog is up.
+        # ESC interrupts from the focused composer only, so modal ESC still works.
         if event.key == "escape":
             event.prevent_default()
             event.stop()
@@ -237,10 +324,16 @@ class Composer(TextArea):
                 # Retain task reference so it is not GC'd mid-run (RUF006).
                 self._pending_escape = asyncio.create_task(controller.action_escape())
             return
+        if event.key == "alt+enter":
+            event.prevent_default()
+            event.stop()
+            if ac is None or not ac.display:
+                self.post_message(self.Submitted(self.text, busy_mode="follow_up"))
+            return
         if event.key == "enter":
             event.prevent_default()
             event.stop()
-            self.post_message(self.Submitted(self.text))
+            self.post_message(self.Submitted(self.text, busy_mode="steer"))
             return
         if event.key == "ctrl+d":
             event.prevent_default()
@@ -249,31 +342,23 @@ class Composer(TextArea):
             if controller is not None:
                 self._pending_ctrl_d = asyncio.create_task(controller.action_ctrl_d())
             return
-        if event.key == "ctrl+j":
+        simple_keys: dict[str, Callable[[], Any]] = {
+            "ctrl+j": lambda: self.insert("\n"),
+            "ctrl+v": lambda: self.post_message(
+                self.PasteClipboardRequested(image_only=False)
+            ),
+            "ctrl+backspace": lambda: self.post_message(self.PopAttachmentRequested()),
+        }
+        if (handler := simple_keys.get(event.key)) is not None:
             event.prevent_default()
             event.stop()
-            self.insert("\n")
+            handler()
             return
-        if event.key == "ctrl+v":
-            event.prevent_default()
-            event.stop()
-            self.post_message(self.PasteClipboardRequested(image_only=False))
-            return
-        if event.key == "ctrl+backspace":
+        if event.key == "backspace" and not self.text and self._has_attachments():
             event.prevent_default()
             event.stop()
             self.post_message(self.PopAttachmentRequested())
             return
-        if event.key == "backspace" and not self.text:
-            try:
-                bar = self.app.query_one("#attachment-bar", AttachmentBar)
-            except NoMatches:
-                bar = None
-            if bar is not None and bar.has_attachments():
-                event.prevent_default()
-                event.stop()
-                self.post_message(self.PopAttachmentRequested())
-                return
         await super()._on_key(event)
 
     async def _on_paste(self, event: events.Paste) -> None:
@@ -282,161 +367,25 @@ class Composer(TextArea):
             event.stop()
             self.post_message(self.PasteClipboardRequested(image_only=True))
             return
-        paths = extract_pasted_image_paths(event.text)
-        if paths:
+        images, files = extract_pasted_file_paths(event.text)
+        if images or files:
             event.prevent_default()
             event.stop()
-            self.post_message(self.PasteImagePaths(tuple(paths)))
+            self.post_message(self.PasteFilePaths(tuple(images), tuple(files)))
             return
         # Textual dispatches _on_paste along the MRO; returning without
         # prevent_default() lets TextArea._on_paste insert plain text once.
 
     def on_text_area_changed(self, _event: TextArea.Changed) -> None:
         self._input_history.note_text(self.text)
-        self.styles.height = min(self.text.count("\n") + 1, self._max_lines)
+        self._fit_height()
         self.post_message(self.TextChanged(self.text))
 
+    def on_resize(self, _event: events.Resize) -> None:
+        self.call_after_refresh(self._fit_height)
 
-class MessageView(Static):
-    """One transcript message."""
-
-    # ponytail: 8.x `ALLOW_SELECT` opt-in; without this Static does not respond
-    # to drag-select and the terminal cannot copy. Mirrors pi-tui's "free
-    # selection" — Textual owns the selection range, we just turn the bit on.
-    ALLOW_SELECT = True
-
-    # ponytail: Static's default BINDINGS is empty, so ctrl+a / ctrl+shift+c
-    # never reach the widget. Add select-all (works with the app's existing
-    # ctrl+shift+c copy binding) so the user can grab an entire message
-    # without drag-select.
-    BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("ctrl+a", "select_all", "Select all", show=False),
-    ]
-
-    def __init__(self, content: str = "", **kwargs: Any) -> None:
-        super().__init__(content, **kwargs)
-        self.text = content
-
-    def set_text(self, content: str) -> None:
-        """Update the rendered content and test-visible text."""
-        self.text = content
-        self.update(content)
-
-    def action_select_all(self) -> None:
-        # ponytail: `text_select_all` is the 8.x entry point that
-        # populates `Widget.text_selection`; `get_selected_text` on the
-        # screen then returns this widget's content.
-        self.text_select_all()
-
-
-class AssistantMessageView(Markdown):
-    """Assistant message rendered as Markdown (streaming-friendly).
-
-    Subclasses Textual's ``Markdown`` widget so the agent's streamed output is
-    rendered incrementally via ``Markdown.get_stream()`` / ``MarkdownStream``
-    (low-jitter, auto-batching, syntax-highlighted code blocks). Unlike
-    ``Static`` it parses **markdown** (markdown-it), not Rich console markup,
-    so literal ``[`` in content is safe — no markup-injection.
-
-    Constructed with no initial markdown (lazy parse). A ``.text`` property
-    mirrors ``Markdown.source`` so existing test helpers that read
-    ``view.text`` keep working transparently.
-    """
-
-    # ponytail: same rationale as MessageView — opt the markdown render tree
-    # into Textual's selection API so Ctrl+Shift+C / drag-select works.
-    ALLOW_SELECT = True
-
-    # ponytail: same ctrl+a binding as MessageView. See note there.
-    BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("ctrl+a", "select_all", "Select all", show=False),
-    ]
-
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-
-    @property
-    def text(self) -> str:
-        """Accumulated markdown source (compat with ``MessageView.text``)."""
-        return self.source
-
-    def action_select_all(self) -> None:
-        self.text_select_all()
-
-
-class ActionSpinner(WaitLine):
-    """Transcript waiting widget shown while the agent works.
-
-    Compatibility wrapper over :class:`WaitLine` (kind ``model_wait``):
-    ``stop()`` settles a factual completion line and ``interrupt()`` settles
-    ``✗ Interrupted (Ns)``.
-    """
-
-    def __init__(self, label: str | None = None, **kwargs: Any) -> None:
-        super().__init__(label=label, kind="model_wait", **kwargs)
-
-
-class InlineRadioSelect(Vertical):
-    """In-transcript radio prompt: question label + focusable OptionList.
-
-    Usage::
-
-        widget = InlineRadioSelect("Trust this directory?", ["Yes", "No"])
-        await parent.mount(widget)
-        answer = await widget.ask()   # suspends until user selects
-
-    The widget focuses its inner OptionList on mount and removes itself once
-    a selection is made. The asyncio.Future is set with the *string* value of
-    the chosen option.
-    """
-
-    DEFAULT_CSS = """
-    InlineRadioSelect {
-        height: auto;
-    }
-    InlineRadioSelect OptionList {
-        height: auto;
-    }
-    """
-
-    def __init__(
-        self,
-        question: str,
-        options: list[str],
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(**kwargs)
-        self._question = question
-        self._options = options
-        # Created lazily on mount (inside the running loop) — not in __init__,
-        # so constructing the widget outside a loop (REPL/inspection) is safe
-        # and we never hit the deprecated asyncio.get_event_loop().
-        self.result: asyncio.Future[str] | None = None
-
-    def compose(self) -> ComposeResult:
-        yield Label(self._question)
-        yield OptionList(
-            *[Option(opt, id=f"opt_{i}") for i, opt in enumerate(self._options)],
-        )
-
-    def on_mount(self) -> None:
-        # Create the future here: Textual mounts inside a running event loop,
-        # so get_running_loop() is valid. Done here (not __init__) to keep
-        # __init__ loop-free and avoid the deprecated get_event_loop().
-        if self.result is None:
-            self.result = asyncio.get_running_loop().create_future()
-        self.query_one(OptionList).focus()
-
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        """Resolve the future with the selected option's prompt text."""
-        if self.result is not None and not self.result.done():
-            self.result.set_result(str(event.option.prompt))
-        self.remove()
-
-    async def ask(self) -> str:
-        """Await until the user makes a selection. Returns the chosen option text."""
-        assert self.result is not None, "ask() called before mount"
-        return await self.result
+    def _fit_height(self) -> None:
+        self.styles.height = min(self.wrapped_document.height, self._max_lines)
 
 
 __all__ = [

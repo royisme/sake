@@ -344,3 +344,86 @@ async def test_executor_cancels_tool_task_on_outer_cancellation(tmp_path) -> Non
         await outer
 
     assert torn_down.is_set(), "tool handler task was orphaned — not cancelled"
+
+
+@pytest.mark.asyncio
+async def test_executor_sets_cancel_signal_on_outer_cancellation(tmp_path) -> None:
+    entered = asyncio.Event()
+    cancel_seen_on_cancel = asyncio.Event()
+
+    async def blocking_handler(
+        _input_data: BaseModel,
+        context: ToolContext,
+    ) -> ToolOutput:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if context.cancel_event.is_set():
+                cancel_seen_on_cancel.set()
+            raise
+        return ToolOutput(content="unreachable")
+
+    registry = ToolRegistry(
+        [
+            ToolDefinition(
+                name="blocking",
+                description="Blocks forever.",
+                input_model=EchoInput,
+                handler=blocking_handler,
+                side_effect=ToolSideEffect.NONE,
+                permission=ToolPermission.READ_WORKSPACE,
+            ),
+        ]
+    )
+    executor = _make_executor(tmp_path, registry=registry)
+
+    outer = asyncio.create_task(
+        executor.execute([_tool_call("c1", "blocking", '{"value": "x"}')])
+    )
+    await asyncio.wait_for(entered.wait(), 2)
+    outer.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+
+    assert cancel_seen_on_cancel.is_set()
+
+
+@pytest.mark.asyncio
+async def test_executor_timeout_stays_timeout_when_handler_swallows_cancel(
+    tmp_path,
+) -> None:
+    cancel_seen = asyncio.Event()
+
+    async def swallowing_handler(
+        _input_data: BaseModel,
+        context: ToolContext,
+    ) -> ToolOutput:
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            if context.cancel_event.is_set():
+                cancel_seen.set()
+            return ToolOutput(content="swallowed cancel")
+        return ToolOutput(content="never")
+
+    registry = ToolRegistry(
+        [
+            ToolDefinition(
+                name="swallow",
+                description="Swallows cancellation.",
+                input_model=EchoInput,
+                handler=swallowing_handler,
+                side_effect=ToolSideEffect.NONE,
+                permission=ToolPermission.READ_WORKSPACE,
+                timeout_seconds=0.02,
+            ),
+        ]
+    )
+    executor = _make_executor(tmp_path, registry=registry)
+
+    batch = await executor.execute([_tool_call("c1", "swallow", '{"value": "x"}')])
+
+    assert batch.results[0].status == ToolExecutionStatus.TIMEOUT.value
+    assert cancel_seen.is_set()

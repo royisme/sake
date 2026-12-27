@@ -178,10 +178,17 @@ async def test_composer_question_mark_inserts_text_normally() -> None:
         composer = dock.composer
         composer.focus()
         dock.apply_turn_state("failed")
-        await pilot.press("?", "space", "q", "u", "e", "s", "t", "i", "o", "n")
+        await pilot.press(
+            "w", "h", "y", "?", "space", "q", "u", "e", "s", "t", "i", "o", "n"
+        )
         await pilot.pause()
-        assert composer.text == "? question"
+        assert composer.text == "why? question"
         assert app.controller.calls == []
+        composer.text = ""
+        await pilot.press("?")
+        await pilot.pause()
+        assert composer.text == ""
+        assert app.controller.calls == ["shortcuts"]
 
 
 @pytest.mark.asyncio

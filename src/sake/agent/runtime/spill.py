@@ -1,130 +1,60 @@
 """Spill oversized tool output to workspace artifacts with TTL and quota GC."""
 
 import asyncio
-import re
+import hashlib
 import time
+from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-ARTIFACTS_DIR = Path(".sake") / "artifacts"
-_UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+from sake.agent.runtime.spill_fs import (
+    ARTIFACTS_DIR,
+    SpillGcStats,
+    SpillPolicy,
+    artifacts_root,
+    collect,
+    head_tail,
+    persist,
+    safe_call_id,
+)
+
+# Inherited by stores nobody binds: the one inside run_code, and a sub-agent's.
+PERSIST_GATE = ContextVar[Callable[[], bool]]("persist_gate", default=lambda: True)
+SESSION_ID_PROVIDER = ContextVar[Callable[[], str | None]](
+    "spill_session_id", default=lambda: None
+)
 
 
 class SpillRef(BaseModel):
-    """Pointer to the full text of a tool output that was spilled to disk."""
-
     artifact_path: str
     call_id: str
     session_id: str | None = None
     full_bytes: int
     preview_bytes: int
     line_count: int
+    preview_sha256: str = ""
+    full_sha256: str = ""
     truncated: bool = True
 
 
-class SpillPolicy(BaseModel):
-    """Inline cap, preview split, and artifact quota for a SpillStore."""
-
-    max_inline_bytes: int = Field(default=200_000, ge=1)
-    head_ratio: float = Field(default=0.6, ge=0.1, le=0.9)
-    max_total_bytes: int = Field(default=50 * 1024 * 1024, ge=1)
-    max_age_seconds: int = Field(default=7 * 86400, ge=1)
-
-
-class SpillGcStats(BaseModel):
-    """Outcome of one artifact collection pass."""
-
-    removed_files: int
-    reclaimed_bytes: int
-    remaining_bytes: int
-
-
-def safe_call_id(call_id: str) -> str:
-    return _UNSAFE_CHARS.sub("_", call_id) or "result"
-
-
-def artifacts_root(workspace: Path) -> Path:
-    return workspace / ARTIFACTS_DIR
-
-
-def head_tail(text: str, max_bytes: int, head_ratio: float) -> tuple[str, str]:
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text, ""
-    head_bytes = int(max_bytes * head_ratio)
-    head = encoded[:head_bytes].decode("utf-8", errors="ignore")
-    tail = encoded[-(max_bytes - head_bytes) :].decode("utf-8", errors="ignore")
-    return head, tail
-
-
-def persist(
-    workspace: Path,
-    call_id: str,
-    text: str,
-    session_id: str | None,
-    policy: SpillPolicy,
-) -> Path | None:
-    root = artifacts_root(workspace)
-    try:
-        directory = root / safe_call_id(session_id or "default")
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"{safe_call_id(call_id)}.txt"
-        path.write_text(text, encoding="utf-8")
-    except OSError:
-        return None
-    collect(root, policy, time.time())
-    return path
-
-
-def collect(root: Path, policy: SpillPolicy, now: float) -> SpillGcStats:
-    removed = 0
-    reclaimed = 0
-    kept: list[tuple[float, int, Path]] = []
-    try:
-        candidates = [path for path in root.rglob("*.txt") if path.is_file()]
-    except OSError:
-        candidates = []
-    for path in candidates:
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        if now - stat.st_mtime > policy.max_age_seconds:
-            if _remove(path):
-                removed += 1
-                reclaimed += stat.st_size
-        else:
-            kept.append((stat.st_mtime, stat.st_size, path))
-    kept.sort(key=lambda item: item[0])
-    remaining = sum(size for _mtime, size, _path in kept)
-    for _mtime, size, path in kept:
-        if remaining <= policy.max_total_bytes:
-            break
-        if _remove(path):
-            removed += 1
-            reclaimed += size
-            remaining -= size
-    return SpillGcStats(
-        removed_files=removed,
-        reclaimed_bytes=reclaimed,
-        remaining_bytes=remaining,
-    )
-
-
-def _remove(path: Path) -> bool:
-    try:
-        path.unlink()
-    except OSError:
-        return False
-    return True
-
-
 class SpillStore:
-    """Cap tool output inline, spilling the full text to ``.sake/artifacts``."""
-
     def __init__(self, policy: SpillPolicy | None = None) -> None:
         self.policy = policy or SpillPolicy()
+        self.can_persist: Callable[[], bool] = lambda: True
+        self.session_id_getter: Callable[[], str | None] = lambda: None
+
+    def gate(self) -> Callable[[], bool]:
+        outer = PERSIST_GATE.get()
+        return lambda: self.can_persist() and outer()
+
+    def resolve_session_id(self, explicit: str | None = None) -> str | None:
+        if explicit is not None:
+            return explicit
+        if (bound := self.session_id_getter()) is not None:
+            return bound
+        return SESSION_ID_PROVIDER.get()()
 
     async def spill(
         self,
@@ -135,39 +65,58 @@ class SpillStore:
         session_id: str | None = None,
         max_bytes: int,
     ) -> tuple[str, SpillRef | None]:
-        """Return the inline preview and the spill reference, or ``(text, None)``.
-
-        Oversized text keeps a UTF-8 safe head and tail; the full text goes to
-        ``.sake/artifacts/<session_id>/<call_id>.txt``. A failed write still
-        returns the head preview and no reference.
-        """
-        if len(text.encode("utf-8")) <= max_bytes:
+        if len(full := text.encode("utf-8")) <= max_bytes:
             return text, None
         head, tail = head_tail(text, max_bytes, self.policy.head_ratio)
-        artifact = await asyncio.to_thread(
-            persist, workspace, call_id, text, session_id, self.policy
-        )
+        note = f"output truncated to {max_bytes} bytes; full {len(full)} bytes"
+        if not self.gate()():
+            return f"{head}\n\n[{note} not saved: read-only session]\n\n{tail}", None
+        resolved_sid = self.resolve_session_id(session_id)
+        try:
+            artifact = await asyncio.to_thread(
+                persist, workspace, call_id, text, resolved_sid, self.policy
+            )
+        except OSError:
+            artifact = None
         if artifact is None:
-            return head, None
+            omitted = len(full) - len(head.encode("utf-8")) - len(tail.encode("utf-8"))
+            tag = f"{note}; {omitted} bytes omitted; not saved: spill write failed"
+            return f"{head}\n\n[{tag}]\n\n{tail}", None
         preview = (
-            f"{head}\n\n[output truncated to {max_bytes} bytes; full "
-            f"{len(text.encode('utf-8'))} bytes saved to {artifact} — use the "
+            f"{head}\n\n[{note} saved to {artifact} — use the "
             f"`read` tool on that path to view the rest.]\n\n{tail}"
         )
+        raw_preview = preview.encode("utf-8")
         return preview, SpillRef(
             artifact_path=str(artifact),
             call_id=call_id,
-            session_id=session_id,
-            full_bytes=len(text.encode("utf-8")),
-            preview_bytes=len(preview.encode("utf-8")),
+            session_id=resolved_sid,
+            full_bytes=len(full),
+            preview_bytes=len(raw_preview),
             line_count=len(text.splitlines()),
+            preview_sha256=hashlib.sha256(raw_preview).hexdigest(),
+            full_sha256=hashlib.sha256(full).hexdigest(),
         )
 
     async def gc(self, workspace: Path) -> SpillGcStats:
-        """Drop expired artifacts, then oldest ones until the quota is met."""
-        try:
-            return await asyncio.to_thread(
-                collect, artifacts_root(workspace), self.policy, time.time()
-            )
-        except OSError:
-            return SpillGcStats(removed_files=0, reclaimed_bytes=0, remaining_bytes=0)
+        root = artifacts_root(workspace)
+        base = workspace if root == workspace / ARTIFACTS_DIR else root.parent
+        return await asyncio.to_thread(
+            collect, root, self.policy, time.time(), workspace=base
+        )
+
+
+__all__ = [
+    "ARTIFACTS_DIR",
+    "PERSIST_GATE",
+    "SESSION_ID_PROVIDER",
+    "SpillGcStats",
+    "SpillPolicy",
+    "SpillRef",
+    "SpillStore",
+    "artifacts_root",
+    "collect",
+    "head_tail",
+    "persist",
+    "safe_call_id",
+]

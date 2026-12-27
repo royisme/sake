@@ -144,6 +144,9 @@ async def switch_session(app: Any, session_id: str) -> None:
     attach_runtime_listeners(app, runtime)
     app.runtime = runtime
     app.app.active_session_id = session_id
+    from sake.app.tui.turn_settlement import seed_success_dedup
+
+    seed_success_dedup(app, session_id, runtime)
     app.turns = app.host._manager_for(session_id)
     app.router = SlashCommandRouter(
         runtime,

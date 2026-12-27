@@ -1,10 +1,19 @@
+import asyncio
+import builtins
 import os
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from importlib import import_module
 from typing import Any, ClassVar
 
-from sake.provider.exceptions import LlmError, ProviderError, normalize_api_error
+from sake.provider.exceptions import (
+    ErrorClass,
+    LlmError,
+    ProviderError,
+    TimeoutError,
+    normalize_api_error,
+)
+from sake.provider.streaming import CloseOnce, closing_stream, guard_idle
 from sake.provider.types.completion_response import CompletionResponse
 from sake.provider.types.enums import ReasoningLevel, Role
 from sake.provider.types.message import MessageInput
@@ -36,6 +45,10 @@ class ProviderClient(ABC):
 
     def __init__(self, config: ConfigInput) -> None:
         self.config = _coerce_config(config)
+
+    def with_no_sdk_retries(self) -> "ProviderClient":
+        """Return a view whose managed calls disable vendor SDK retries."""
+        return self
 
     @abstractmethod
     async def create_chat_completion(
@@ -153,18 +166,35 @@ class ProviderClient(ABC):
         """Map a provider-agnostic reasoning hint to provider kwargs."""
         return {}
 
-    async def _create(self, coro: Any) -> Any:
+    async def _create(
+        self,
+        coro: Any,
+        *,
+        deadline: float | None = None,
+        timeout_seconds: float | None = None,
+    ) -> Any:
         """Await a vendor SDK call, normalizing any error.
 
         Shared construction-wrap for both the non-stream ``create_*`` and the
         stream ``_relay_stream`` path. Per ``provider-layer.md`` (§Error
         normalization) pre-stream request construction failures raise a
-        normalized ``LlmError`` — this is that single seam.
+        normalized ``LlmError`` — this is that single seam. ``deadline`` is an
+        absolute event-loop time bounding a stream open.
         """
+        guard = asyncio.timeout_at(deadline)
         try:
-            return await coro
+            async with guard:
+                return await coro
         except LlmError:
             raise
+        except builtins.TimeoutError as exc:
+            if not guard.expired():
+                raise normalize_api_error(exc) from exc
+            after = f" after {timeout_seconds:g}s" if timeout_seconds else ""
+            raise TimeoutError(
+                f"stream open timed out{after} (stage=open)",
+                error_class=ErrorClass.TRANSIENT,
+            ) from exc
         except Exception as exc:
             raise normalize_api_error(exc) from exc
 
@@ -172,19 +202,42 @@ class ProviderClient(ABC):
         self,
         vendor_stream: Any,
         model: str,
+        *,
+        first_deadline: float | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Iterate a vendor stream, emitting normalized ``StreamEvent`` objects.
 
         Finalizes the terminal ``done`` event's ``partial`` snapshot, and
         converts a mid-stream vendor failure into a typed ``error`` event
         (distinct from a construction failure, which raises in ``_create`` —
-        see ``provider-layer.md`` §Streaming).
+        see ``provider-layer.md`` §Streaming). The stream ends at ``done``, so a
+        later stall or error cannot overwrite a complete reply.
         """
+        first_budget = self.config.stream_first_timeout
+        if first_deadline is not None:
+            first_budget = max(0.0, first_deadline - asyncio.get_running_loop().time())
+        vendor_stream = CloseOnce(vendor_stream)
+        chunks = guard_idle(
+            vendor_stream,
+            first_budget=first_budget,
+            first_timeout=self.config.stream_first_timeout,
+            idle_timeout=self.config.stream_idle_timeout,
+        )
         try:
-            async for event in self.converter.convert_stream(vendor_stream):
-                if event.type == "done" and event.response is not None:
-                    event.partial = event.response.choices[0].message
-                yield event
+            # ``vendor_stream`` is closed here too: a guard closed before its first
+            # chunk never enters its own cleanup.
+            async with (
+                closing_stream(vendor_stream),
+                closing_stream(chunks),
+                closing_stream(self.converter.convert_stream(chunks)) as events,
+            ):
+                async for event in events:
+                    if event.type == "done":
+                        if event.response is not None:
+                            event.partial = event.response.choices[0].message
+                        yield event
+                        return
+                    yield event
         except LlmError as exc:
             yield StreamEvent(type="error", error=StreamError.from_exception(exc))
         except Exception as exc:
@@ -215,7 +268,7 @@ class ProviderClient(ABC):
             kwargs["api_key"] = config.api_key
         if config.base_url:
             kwargs["base_url"] = config.base_url
-        if config.timeout:
+        if config.timeout is not None:
             kwargs["timeout"] = config.timeout
         return kwargs
 
@@ -267,8 +320,9 @@ class ProviderClientFactory:
         metadata and the environment (e.g. ``$ANTHROPIC_API_KEY``). The input
         config is never mutated — overrides and defaults land on a fresh copy.
         """
+        base = _coerce_config(config)
         updates = {k: v for k, v in overrides.items() if v is not None}
-        resolved = _coerce_config(config).model_copy(update=updates)
+        resolved = ProviderConfig.model_validate({**base.model_dump(), **updates})
         if resolved.provider:
             cls._apply_metadata_defaults(resolved)
         return cls(resolved).create_client()

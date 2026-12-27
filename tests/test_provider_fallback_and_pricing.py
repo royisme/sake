@@ -515,6 +515,71 @@ async def test_fallback_client_never_switches_model_after_content_was_emitted() 
     assert events == []
 
 
+async def test_fallback_client_switches_after_thinking_only() -> None:
+    primary = _FakeClient(
+        [
+            StreamEvent(type="stream_start"),
+            StreamEvent(type="thinking_delta", delta="hm"),
+            _error_event(TimeoutError("idle")),
+        ]
+    )
+    client = FallbackProviderClient(
+        [_target("a", primary), _target("b", _FakeClient(_stream("hello")))]
+    )
+
+    received = await _drain(client.stream_chat_completion([]))
+
+    assert [e.type for e in received] == [
+        "stream_start",
+        "thinking_delta",
+        "stream_start",
+        "text_delta",
+        "done",
+    ]
+
+
+async def test_fallback_client_treats_stream_without_done_as_failure() -> None:
+    primary = _FakeClient([StreamEvent(type="stream_start")])
+    secondary = _FakeClient(_stream("hello"))
+    client = FallbackProviderClient(
+        [_target("a", primary), _target("b", secondary)],
+        circuit_config=CircuitBreakerConfig(failure_threshold=1),
+    )
+
+    for _ in range(2):
+        received = await _drain(client.stream_chat_completion([]))
+        assert received[-1].type == "done"
+
+    assert len(primary.calls) == 1
+    assert len(secondary.calls) == 2
+
+
+async def test_fallback_client_closes_failed_stream_before_next_target() -> None:
+    order: list[str] = []
+
+    class _Tracked(_FakeClient):
+        async def stream_chat_completion(
+            self, messages: list[Any], model: str | None = None, **kwargs: Any
+        ) -> AsyncIterator[StreamEvent]:
+            order.append("open")
+            try:
+                for event in self.steps[0]:
+                    yield event
+            finally:
+                order.append("close")
+
+    client = FallbackProviderClient(
+        [
+            _target("a", _Tracked([_error_event(TimeoutError("idle"))])),
+            _target("b", _Tracked(_stream("hello"))),
+        ]
+    )
+
+    await _drain(client.stream_chat_completion([]))
+
+    assert order == ["open", "close", "open", "close"]
+
+
 async def test_fallback_client_reraises_mid_stream_exception_without_switching() -> (
     None
 ):
@@ -573,3 +638,56 @@ async def test_fallback_client_counts_consecutive_failures_per_target() -> None:
 
     assert primary.calls == [None] * 5
     assert answers == ["b", "b", "ok", "b", "fine"]
+
+
+class _NoRetryClient(ProviderClient):
+    def __init__(self, name: str, *, no_retry: bool = False) -> None:
+        super().__init__({"model": "m"})
+        self.name = name
+        self.no_retry = no_retry
+
+    def with_no_sdk_retries(self) -> _NoRetryClient:
+        return _NoRetryClient(self.name, no_retry=True)
+
+    async def create_chat_completion(
+        self, messages: list[Any], model: str | None = None, **kwargs: Any
+    ) -> CompletionResponse:
+        return _ok(self.name)
+
+    async def stream_chat_completion(
+        self, messages: list[Any], model: str | None = None, **kwargs: Any
+    ) -> AsyncIterator[StreamEvent]:
+        for event in _stream(self.name):
+            yield event
+
+
+async def test_fallback_with_no_sdk_retries_wraps_targets_and_shares_circuits() -> None:
+    primary = _NoRetryClient("primary")
+    secondary = _NoRetryClient("secondary")
+    client = FallbackProviderClient(
+        [_target("a", primary, "ma"), _target("b", secondary, "mb")],
+        circuit_config=CircuitBreakerConfig(
+            failure_threshold=1,
+            cooldown_seconds=60.0,
+        ),
+        on_fallback=_recorder([]),
+        allow_auth_fallback=True,
+        clock=lambda: 5.0,
+    )
+
+    view = client.with_no_sdk_retries()
+
+    assert view is not client
+    assert [target.name for target, _ in view.targets] == ["a", "b"]
+    assert [target.model for target, _ in view.targets] == ["ma", "mb"]
+    assert all(target_client.no_retry for _, target_client in view.targets)
+    assert not any(target_client.no_retry for _, target_client in client.targets)
+    assert view._circuits is client._circuits
+    assert view._on_fallback is client._on_fallback
+    assert view._clock is client._clock
+    assert view._allow_auth_fallback is True
+
+    view._record_failure(0)
+    assert client._circuits[0].failures == 1
+    response = await view.create_chat_completion([])
+    assert response.choices[0].message.content == "secondary"

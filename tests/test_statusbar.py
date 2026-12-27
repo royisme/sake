@@ -144,13 +144,17 @@ def test_all_turn_states_show_glyph_label_elapsed_and_errors(
         assert label in row
     if state in ("thinking", "running"):
         assert "2.1s" in row
-    assert "ctx" in row
-    assert "↑1.0k" in row and "↓200" in row
+    assert "ctx 24%" in row
+    assert "↑" not in row and "↓" not in row and "cached" not in row
+    if state in ("thinking", "running"):
+        assert "Esc Esc Stop" in row
+    if state in ("idle", "done"):
+        assert "F1 Help" in row
 
 
 def test_pwd_branch_and_git_dirty_indicator(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NO_COLOR", raising=False)
-    assert "~/proj" in _lines(StatusBarData(pwd="~/proj"), width=120)[0]
+    assert "~/proj" not in _lines(StatusBarData(pwd="~/proj"), width=120)[0]
     row = _lines(StatusBarData(pwd="~/proj", branch="main"), width=120)[0]
     assert "⎇ main" in row
     assert "dirty" not in row
@@ -159,7 +163,7 @@ def test_pwd_branch_and_git_dirty_indicator(monkeypatch: pytest.MonkeyPatch) -> 
     text = StatusBar._build_text(dirty_data, 120)
     assert "⎇ main" in text.plain
     assert "● dirty" in text.plain
-    yellow = get_theme("dark", no_color=False).get("yellow")
+    yellow = get_theme(no_color=False).get("yellow")
     assert any(
         text.plain[span.start : span.end] == " ● dirty" and str(span.style) == yellow
         for span in text.spans
@@ -180,14 +184,14 @@ def test_shortens_path_preserving_branch() -> None:
         token_out=3_100,
     )
     row = _lines(data, width=140)[0]
-    assert "~/software/myproject/python/mybot" in row
+    assert "~/software/myproject/python/mybot" not in row
     assert "⎇ feat/ux-statusbar-claudecode" in row
     assert "● dirty" in row
-    assert "ctx" in row and "▰▰" in row
-    assert "↑12.4k ↓3.1k" in row
+    assert "ctx 24%" in row and "▰" not in row
+    assert "↑" not in row and "$" not in row
     narrower = _lines(data, width=100)[0]
     assert cell_len(narrower) <= 100
-    assert "mybot" in narrower
+    assert "⎇ feat/ux-statusbar-claudecode" in narrower
 
 
 def test_truncates_extremely_long_path() -> None:
@@ -238,10 +242,10 @@ def test_progressive_narrow_degradation_keeps_status_glyph(width: int) -> None:
     row = _lines(data, width=width)[0]
     assert cell_len(row) <= width
     assert "●" in row
-    if width >= 20:
-        assert "Running" in row or "Run" in row
+    if width >= 40:
+        assert "⎇ feat/x" in row
     if width < 84:
-        assert "⎇" not in row
+        assert "Ready" not in row and "Running" not in row
         assert "▰" not in row
 
 
@@ -297,7 +301,8 @@ def test_format_model_parts_deduplicates_prefixes(
 def test_ctx_gauge_known_window_wide_and_medium() -> None:
     data = StatusBarData(pwd="~", ctx_used=48_000, ctx_pct=24.0, ctx_window=200_000)
     wide = _lines(data, width=120)[0]
-    assert "ctx ▰▰▱▱▱▱▱▱▱▱ 48k / 200k" in wide
+    assert "ctx 24%" in wide
+    assert "▰" not in wide and "48k" not in wide
     medium = _lines(data, width=60)[0]
     assert "ctx 24%" in medium
     assert "▰" not in medium
@@ -307,10 +312,11 @@ def test_ctx_gauge_handles_missing_used_or_window() -> None:
     no_used = _lines(
         StatusBarData(pwd="~", ctx_pct=0.0, ctx_window=200_000), width=120
     )[0]
-    assert "ctx ▱▱▱▱▱▱▱▱▱▱ 0%" in no_used
+    assert "ctx 0%" in no_used
+    assert "▰" not in no_used
     pct_only = _lines(StatusBarData(pwd="~", ctx_pct=75.0), width=120)[0]
-    assert "75%" in pct_only
-    assert "▰▰▰▰▰▰▰▰" in pct_only
+    assert "ctx 75%" in pct_only
+    assert "▰" not in pct_only
     unknown_used = _lines(StatusBarData(pwd="~", ctx_used=14_200, ctx_window=None))[0]
     assert "ctx 14.2k" in unknown_used
     assert "/200k" not in unknown_used and "200k" not in unknown_used
@@ -322,7 +328,7 @@ def test_ctx_gauge_handles_missing_used_or_window() -> None:
 
 def test_ctx_turns_yellow_at_80_plus(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NO_COLOR", raising=False)
-    yellow = get_theme("dark", no_color=False).get("yellow")
+    yellow = get_theme(no_color=False).get("yellow")
     for pct, expect_yellow in [(0.0, False), (79.9, False), (80.0, True), (95.0, True)]:
         text = StatusBar._build_text(
             StatusBarData(
@@ -356,8 +362,8 @@ def test_tokens_and_width_degradation() -> None:
         cost=0.042,
     )
     wide = _lines(full_data, width=120)[0]
-    assert "↑12.4k ↓3.1k · 85% cached" in wide
-    assert "$" not in wide
+    assert "ctx 24%" in wide
+    assert "↑" not in wide and "cached" not in wide and "$" not in wide
     tight = _lines(full_data, width=38)[0]
     assert cell_len(tight) <= 38
     assert "↑" not in tight
@@ -372,10 +378,7 @@ def test_tokens_show_only_positive_cache_hits(
         pwd="~", token_in=88_900, token_out=308, cache_hit_pct=cache_hit_pct
     )
     row = _lines(data, width=width)[0]
-    expected = "↑88.9k ↓308"
-    if cache_hit_pct == 86:
-        expected += " · 86% cached"
-    assert row.endswith(expected)
+    assert "↑" not in row and "↓" not in row and "cached" not in row
 
 
 def test_wide_tier_drops_cache_before_tokens() -> None:
@@ -388,9 +391,11 @@ def test_wide_tier_drops_cache_before_tokens() -> None:
         token_out=308,
         cache_hit_pct=86,
     )
-    assert "↑88.9k ↓308 · 86% cached" in _lines(data, width=120)[0]
+    wide_row = _lines(data, width=120)[0]
+    assert "↑" not in wide_row and "cached" not in wide_row
+    assert "⎇ main ● dirty PLAN" in wide_row
     row = _lines(data, width=100)[0]
-    assert "↑88.9k ↓308" in row
+    assert "↑" not in row
     assert "cached" not in row
     assert "⎇ main ● dirty PLAN" in row
     assert cell_len(row) <= 100
@@ -412,7 +417,8 @@ def test_session_tape_cache_hits_reach_status_bar(tmp_path: Path) -> None:
 
     data = build_status_data(runtime)
     assert data.cache_hit_pct == 86
-    assert "↑88.9k ↓308 · 86% cached" in _lines(data, width=160)[0]
+    assert data.token_in == 88_900 and data.token_out == 308
+    assert "↑" not in _lines(data, width=160)[0]
 
 
 def test_mode_badge_and_run_states() -> None:
@@ -638,7 +644,7 @@ def test_resolve_context_window_precedence(monkeypatch: pytest.MonkeyPatch) -> N
     assert resolve_context_window("local/qwen4-sc117-iq2xs", "local") == 131_072
     assert resolve_context_window("local/stripped-model", "local") == 65_536
     assert resolve_context_window("local/other-model", "local") == 32_768
-    assert resolve_context_window("glm-5.1", "invalid") == 128_000
+    assert resolve_context_window("glm-5.1", "invalid") == 202_752
     assert resolve_context_window("local/unknown", "invalid") is None
     assert resolve_context_window("local/unknown", None) is None
     assert CONTEXT_WINDOW == 200_000
@@ -647,7 +653,7 @@ def test_resolve_context_window_precedence(monkeypatch: pytest.MonkeyPatch) -> N
         raise ValueError("bad json")
 
     monkeypatch.setattr(config, "load_auth", _corrupt_auth)
-    assert resolve_context_window("glm-5.1", "local") == 128_000
+    assert resolve_context_window("glm-5.1", "local") == 202_752
     assert resolve_context_window("local/unknown", "local") is None
 
 
@@ -663,7 +669,7 @@ def test_build_status_data_fresh_session_never_fabricates_window_or_pct(
     )
     data = build_status_data(rt)
     assert data.ctx_window is None
-    assert data.ctx_used == 0
+    assert data.ctx_used is None
     assert data.ctx_pct is None
     assert data.token_in is None
     assert data.token_out is None
@@ -677,7 +683,7 @@ def test_build_status_data_fresh_session_never_fabricates_window_or_pct(
     assert "$0.000" not in rendered
     assert "qwen4-sc117-iq2xs" not in rendered
     assert "Ready" in rendered
-    assert "ctx 0" in rendered
+    assert "ctx " not in rendered
 
 
 def test_build_status_data_after_turns_uses_real_context_and_telemetry(

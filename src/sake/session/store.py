@@ -4,10 +4,14 @@ Rewrites use atomic replacement; corrupt entry lines are skipped after preservin
 ``.corrupt`` copy of the original file.
 """
 
+from __future__ import annotations
+
 import asyncio
 import json
 import os
 import shutil
+import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +25,62 @@ from sake.agent.runtime import InMemoryTape, TapeEntry, TapeEntryKind
 
 SESSION_META_KIND = "SESSION_META"
 TAPE_ENTRY_KIND = "TAPE_ENTRY"
+DEFAULT_SESSION_TITLE = "New session"
+_TITLE_MAX_CHARS = 80
+
+
+def is_untitled_title(title: str) -> bool:
+    """Return True when ``title`` carries no identity beyond the default."""
+    return title.strip() in {
+        "",
+        DEFAULT_SESSION_TITLE,
+        f"Fork of {DEFAULT_SESSION_TITLE}",
+    }
+
+
+def _user_text(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return " ".join(_user_text(item) for item in value)
+    if isinstance(value, dict):
+        for key in ("text", "content"):
+            text = _user_text(value.get(key))
+            if text:
+                return text
+    return ""
+
+
+def derive_title_from_text(value: object) -> str | None:
+    """Derive a one-line session title from a user message body."""
+    cleaned = " ".join(_user_text(value).split())
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cc")
+    if not cleaned:
+        return None
+    if len(cleaned) > _TITLE_MAX_CHARS:
+        return cleaned[: _TITLE_MAX_CHARS - 1].rstrip() + "…"
+    return cleaned
+
+
+def derive_title_from_entry_dict(entry: object) -> str | None:
+    """Derive a session title from a raw tape entry mapping, if it is a user entry."""
+    if not isinstance(entry, dict) or entry.get("kind") != TapeEntryKind.USER.value:
+        return None
+    payload = entry.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    return derive_title_from_text(payload.get("content"))
+
+
+def derive_session_title(entries: Iterable[TapeEntry]) -> str | None:
+    """Derive a session title from the first substantive user entry."""
+    for entry in entries:
+        if entry.kind_value != TapeEntryKind.USER.value:
+            continue
+        title = derive_title_from_text(entry.payload.get("content"))
+        if title is not None:
+            return title
+    return None
 
 
 class SessionMeta(BaseModel):
@@ -43,7 +103,7 @@ class SessionRecord:
     """Loaded session metadata plus its writable tape."""
 
     meta: SessionMeta
-    tape: "FileTape"
+    tape: FileTape
     path: Path
 
 
@@ -74,6 +134,20 @@ class FileTape(InMemoryTape):
         entry = super().append(kind, payload, parent_id=parent_id)
         self.meta.updated = entry.created_at
         self._append_entry_line(entry)
+        if (
+            entry.kind_value == TapeEntryKind.USER.value
+            and is_untitled_title(self.meta.title)
+            and (derived := derive_session_title(self._entries)) is not None
+        ):
+            if self.meta.title.strip() == f"Fork of {DEFAULT_SESSION_TITLE}":
+                derived = derive_title_from_text(f"Fork of {derived}") or derived
+            previous_title = self.meta.title
+            self.meta.title = derived
+            try:
+                self.rewrite()
+            except Exception:
+                self.meta.title = previous_title
+                raise
         return entry
 
     def freeze_memory_directory(self, entry_id: int, directory: str) -> None:
@@ -156,7 +230,7 @@ class FileTapeStore:
         cwd: Path,
         profile: str | None = None,
         model: str | None = None,
-        title: str = "New session",
+        title: str = DEFAULT_SESSION_TITLE,
         session_id: str | None = None,
         entries: list[TapeEntry] | None = None,
         internal: bool = False,
@@ -193,31 +267,54 @@ class FileTapeStore:
         meta, entries = _read_session_file(path)
         return SessionRecord(meta=meta, tape=FileTape(path, meta, entries), path=path)
 
-    def list(self, *, include_internal: bool = False) -> list[SessionMeta]:
+    def list(
+        self,
+        limit: int | None = None,
+        *,
+        include_internal: bool = False,
+    ) -> list[SessionMeta]:
         """List session metadata by newest file mtime first.
 
-        Internal (swarm worker) sessions are hidden unless ``include_internal``.
+        When ``limit`` is set, sort candidate files by ``st_mtime`` descending
+        first so only the newest ``limit`` valid files are read. Internal (swarm
+        worker) sessions are hidden unless ``include_internal``.
         """
-        metas = []
+        if limit is not None and limit <= 0:
+            return []
+        candidates: list[tuple[float, int, str, Path]] = []
         for path in self.sessions_dir.glob("*.jsonl"):
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            candidates.append((st.st_mtime, st.st_mtime_ns, path.name, path))
+        candidates.sort(reverse=True)
+        metas: list[SessionMeta] = []
+        for _, _, _, path in candidates:
             try:
                 meta, _ = _read_session_file(path, entries=False)
             except (OSError, ValueError, json.JSONDecodeError):
                 continue
             if meta.internal and not include_internal:
                 continue
-            metas.append((path.stat().st_mtime, meta))
-        newest_first = sorted(metas, key=lambda item: item[0], reverse=True)
-        return [meta for _, meta in newest_first]
+            metas.append(meta)
+            if limit is not None and len(metas) >= limit:
+                break
+        return metas
 
     def newest(self, *, include_internal: bool = False) -> SessionMeta | None:
         """Return the newest session metadata, if any."""
-        sessions = self.list(include_internal=include_internal)
+        sessions = self.list(limit=1, include_internal=include_internal)
         return sessions[0] if sessions else None
 
-    def list_sessions(self, *, include_internal: bool = False) -> list[SessionMeta]:
+    def list_sessions(
+        self,
+        limit: int | None = None,
+        *,
+        include_internal: bool = False,
+    ) -> list[SessionMeta]:
         """Alias of :meth:`list`."""
-        return self.list(include_internal=include_internal)
+        return self.list(limit=limit, include_internal=include_internal)
 
     def _path_for(self, session_id: str) -> Path:
         return self.sessions_dir / f"{session_id}.jsonl"
@@ -248,18 +345,28 @@ def _read_session_file(
         msg = f"Corrupt session meta: {path}"
         raise ValueError(msg) from exc
     if not entries:
+        derived_title: str | None = None
         for line in lines[1:]:
+            if derived_title is None and '"kind": "user"' in line:
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError:
+                    data = None
+                if isinstance(data, dict) and data.get("kind") == TAPE_ENTRY_KIND:
+                    derived_title = derive_title_from_entry_dict(data.get("entry"))
             if '"meta_update"' not in line:
                 continue
             try:
                 data = json.loads(line)
-                if data.get("kind") != TAPE_ENTRY_KIND:
+                if not isinstance(data, dict) or data.get("kind") != TAPE_ENTRY_KIND:
                     continue
                 entry = TapeEntry.model_validate(data["entry"])
-            except (json.JSONDecodeError, ValidationError):
+            except (json.JSONDecodeError, ValidationError, KeyError):
                 continue
             if entry.kind == TapeEntryKind.META_UPDATE:
                 meta = _apply_meta_update(meta, entry)
+        if derived_title is not None and is_untitled_title(meta.title):
+            meta.title = derived_title
         return meta, []
     tape_entries = []
     skipped = False

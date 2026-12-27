@@ -2,23 +2,15 @@
 
 from __future__ import annotations
 
-import json
+import asyncio
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, create_model
-
 from sake.agent.tools.registry import ToolRegistry
-from sake.agent.tools.types import (
-    ToolDefinition,
-    ToolExecutionError,
-    ToolOutput,
-    ToolPermission,
-    ToolSideEffect,
-)
+from sake.agent.tools.types import ToolDefinition, ToolExecutionError, ToolOutput
 from sake.capability.integrations.credentials import (
     CredentialResolutionError,
     CredentialResolver,
@@ -30,9 +22,6 @@ from sake.capability.integrations.mcp_client import (
     McpServerConfig,
     McpStdioClient,
     McpToolSpec,
-    Transport,
-    registered_tool_name,
-    sanitize_name_part,
 )
 from sake.capability.integrations.mcp_fs import (
     McpFsProjection,
@@ -41,35 +30,30 @@ from sake.capability.integrations.mcp_fs import (
     project_mcp_directory,
 )
 from sake.capability.integrations.mcp_http import McpHttpClient
-from sake.capability.tools.utils import coerce_input
+from sake.capability.integrations.mcp_tools import (
+    McpActivateInput as McpActivateInput,
+)
+from sake.capability.integrations.mcp_tools import (
+    McpCallInput as McpCallInput,
+)
+from sake.capability.integrations.mcp_tools import (
+    McpServerStatus as McpServerStatus,
+)
+from sake.capability.integrations.mcp_tools import (
+    _input_model as _input_model,
+)
+from sake.capability.integrations.mcp_tools import (
+    _unique as _unique,
+)
+from sake.capability.integrations.mcp_tools import (
+    make_activate_tool,
+    make_call_tool,
+    make_server_tool,
+)
 
 logger = logging.getLogger(__name__)
 MCP_TOOL_PREFIX = "mcp__"
 McpExposeMode = Literal["direct", "fs"]
-
-
-class McpActivateInput(BaseModel):
-    """Input for the lazy ``mcp__<server>__activate`` tool (takes nothing)."""
-
-
-class McpCallInput(BaseModel):
-    """Input for the lazy ``mcp__<server>__call`` dispatcher."""
-
-    name: str
-    arguments: dict[str, Any] = Field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class McpServerStatus:
-    """One server's configuration and live state, as shown by ``/mcp``."""
-
-    name: str
-    transport: Transport
-    loading: str
-    enabled: bool
-    connected: bool
-    tool_count: int
-    last_error: str | None = None
 
 
 class McpManager:
@@ -89,14 +73,19 @@ class McpManager:
         on_registry_changed: Callable[[ToolRegistry], None] | None = None,
         expose_mode: McpExposeMode = "direct",
         fs_root: Path | None = None,
+        allowed_tools: frozenset[str] | None = None,
     ) -> None:
         self._resolver = resolver or EnvAndMappingCredentialResolver()
         self._on_registry_changed = on_registry_changed
         self._expose_mode: McpExposeMode = expose_mode
         self._fs_root = fs_root
+        self._allowed_tools = allowed_tools
         self._fs_projection: McpFsProjection | None = None
         self._configs: dict[str, McpServerConfig] = {}
+        self._direct_tool_servers: dict[str, str] = {}
+        self._lazy_tool_names: dict[str, tuple[str, str]] = {}
         self._clients: dict[str, McpClient] = {}
+        self._connect_inflight: dict[str, asyncio.Task[McpClient]] = {}
         self._registry = ToolRegistry()
         self.failures: dict[str, str] = {}
 
@@ -126,6 +115,8 @@ class McpManager:
         """Compact progressive-disclosure prompt block when ``fs_root`` is set."""
         if self._fs_root is None or self._expose_mode != "fs":
             return ""
+        if self._allowed_tools is not None and not self._registry.names():
+            return ""
         entries = self._fs_projection.entries if self._fs_projection is not None else ()
         return mcp_prompt_section(self._fs_root, self.server_statuses(), entries)
 
@@ -133,6 +124,18 @@ class McpManager:
     def registry(self) -> ToolRegistry:
         """Registry as of the last ``reconcile`` or lazy activation."""
         return self._registry
+
+    def direct_tool_names(self, server: str) -> list[str]:
+        """Return the registered direct-mode names owned by a server."""
+        return [
+            name
+            for name in self._registry.names()
+            if self._direct_tool_servers.get(name) == server
+        ]
+
+    def lazy_tool_names(self) -> dict[str, tuple[str, str]]:
+        """Snapshot each lazy server's assigned (activate, call) names."""
+        return self._lazy_tool_names.copy()
 
     @property
     def configs(self) -> list[McpServerConfig]:
@@ -172,8 +175,10 @@ class McpManager:
     async def reconcile(self, configs: Sequence[McpServerConfig]) -> list[str]:
         """Apply a new config set: stop removed/changed servers, start eager ones."""
         stale = self._apply(configs)
+        await self._cancel_inflight(stale)
         for name in stale:
-            await self._clients.pop(name).close()
+            if (client := self._clients.pop(name, None)) is not None:
+                await client.close()
         if not await self.start_eager() or stale:
             self._rebuild_registry()
         return self._registry.names()
@@ -189,10 +194,13 @@ class McpManager:
             and name not in self.failures
         ]
         for config in pending:
+            if self._configs.get(config.name) != config:
+                continue
             try:
                 await self._connect(config)
             except (McpClientError, CredentialResolutionError) as exc:
-                self.failures[config.name] = str(exc)
+                if self._configs.get(config.name) == config:
+                    self.failures[config.name] = str(exc)
                 logger.error("mcp server %s failed to start: %s", config.name, exc)
         if pending:
             self._rebuild_registry()
@@ -202,27 +210,27 @@ class McpManager:
         """Connect (or restart) one server; a failure is recorded and re-raised."""
         config = self._configs[name]
         if not config.enabled:
-            raise McpClientError(f"{name} is disabled in its config")
+            raise McpClientError(f"MCP server '{name}' is disabled")
         if restart:
             await self.disconnect(name)
         self.failures.pop(name, None)
         try:
             await self._connect(config)
         except (McpClientError, CredentialResolutionError) as exc:
-            self.failures[name] = str(exc)
+            if self._configs.get(name) == config:
+                self.failures[name] = str(exc)
             raise
         finally:
             self._rebuild_registry()
 
     async def disconnect(self, name: str) -> McpClient | None:
-        """Close one running server and drop its tools (lazy tools return).
-
-        Returns the closed client, or None when the server was not running.
-        """
+        """Close one running server and drop its tools (lazy tools return)."""
         client = self._clients.pop(name, None)
+        if name in self._configs:
+            self._rebuild_registry()
+        await self._cancel_inflight([name])
         if client is not None:
             await client.close()
-            self._rebuild_registry()
         return client
 
     def sync_into(self, target: ToolRegistry) -> None:
@@ -239,48 +247,99 @@ class McpManager:
             target.register(tool)
 
     async def close_all(self) -> None:
+        self._configs = {}
+        self._direct_tool_servers.clear()
+        self._lazy_tool_names.clear()
+        await self._cancel_inflight()
         clients, self._clients = list(self._clients.values()), {}
         for client in clients:
             await client.close()
-        self._configs = {}
         self.failures = {}
         self._registry = ToolRegistry()
         if self._fs_root is not None:
             self._fs_projection = project_mcp_directory(self._fs_root, (), ())
         self._notify_changed()
 
+    async def _cancel_inflight(self, names: Sequence[str] | None = None) -> None:
+        keys = list(self._connect_inflight) if names is None else list(names)
+        tasks = [
+            task
+            for name in keys
+            if (task := self._connect_inflight.pop(name, None)) is not None
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     def _apply(self, configs: Sequence[McpServerConfig]) -> list[str]:
         desired = {config.name: config for config in configs}
         if len(desired) != len(configs):
             raise ValueError("duplicate mcp server name")
+        active = set(self._clients) | set(self._connect_inflight)
         stale = [
-            name
-            for name in self._clients
-            if desired.get(name) != self._configs.get(name)
+            name for name in active if desired.get(name) != self._configs.get(name)
         ]
         self._configs = desired
         self.failures = {}
         return stale
 
     async def _connect(self, config: McpServerConfig) -> McpClient:
-        client: McpClient = (
-            McpHttpClient(config, resolver=self._resolver)
-            if config.transport == "http"
-            else McpStdioClient(config, resolver=self._resolver)
-        )
+        existing = self._clients.get(config.name)
+        if existing is not None and existing.connected:
+            return existing
+        task = self._connect_inflight.get(config.name)
+        if task is None or task.done():
+            task = asyncio.create_task(self._attempt_connect(config))
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            self._connect_inflight[config.name] = task
         try:
-            await client.start()
-        except BaseException:
-            await client.close()
-            raise
-        self._clients[config.name] = client
-        self.failures.pop(config.name, None)
-        return client
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cur = asyncio.current_task()
+            if cur is not None and cur.cancelling() > 0:
+                raise
+            raise McpClientError(
+                f"MCP server '{config.name}' connection interrupted"
+            ) from None
+
+    async def _attempt_connect(self, config: McpServerConfig) -> McpClient:
+        try:
+            existing = self._clients.get(config.name)
+            if existing is not None and existing.connected:
+                return existing
+            if existing is not None:
+                self._clients.pop(config.name, None)
+                with suppress(Exception):
+                    await existing.close()
+            client: McpClient = (
+                McpHttpClient(config, resolver=self._resolver)
+                if config.transport == "http"
+                else McpStdioClient(config, resolver=self._resolver)
+            )
+            try:
+                await client.start()
+            except BaseException:
+                await client.close()
+                raise
+            if self._configs.get(config.name) != config:
+                await client.close()
+                raise asyncio.CancelledError
+            self._clients[config.name] = client
+            self.failures.pop(config.name, None)
+            self._rebuild_registry()
+            return client
+        finally:
+            if self._connect_inflight.get(config.name) is asyncio.current_task():
+                self._connect_inflight.pop(config.name, None)
 
     async def _client_for(self, name: str) -> McpClient:
+        config = self._configs[name]
+        if not config.enabled:
+            raise McpClientError(f"MCP server '{name}' is disabled")
         client = self._clients.get(name)
         if client is None or not client.connected:
-            client = await self._connect(self._configs[name])
+            client = await self._connect(config)
             self._rebuild_registry()
         return client
 
@@ -291,7 +350,9 @@ class McpManager:
         metadata = {"server": server, "tool": tool, "is_error": result.is_error}
         if result.is_error:
             raise ToolExecutionError(result.content, metadata=metadata)
-        return ToolOutput(content=result.content, metadata=metadata)
+        return ToolOutput(
+            content=result.content, metadata=metadata, images=result.images
+        )
 
     def _rebuild_registry(self) -> None:
         if self._fs_root is not None:
@@ -309,25 +370,53 @@ class McpManager:
                     connect_server=self._connect_tools,
                     call_server=self._call,
                     get_projection=lambda: self._fs_projection,
+                    get_config=lambda s: self._configs.get(s),
                 ):
                     registry.register(tool)
-            self._registry = registry
-            self._notify_changed()
+            self._publish(registry)
             return
         used: set[str] = set()
+        self._direct_tool_servers = {}
+        self._lazy_tool_names = {}
         for name, config in self._configs.items():
             if not config.enabled:
                 continue
             client = self._clients.get(name)
             if client is not None and client.connected:
-                for spec in client.tools:
-                    tool_name = _unique(spec.registered_name, used)
-                    registry.register(self._server_tool(spec, config, tool_name))
+                tools = [
+                    make_server_tool(
+                        spec,
+                        config,
+                        _unique(spec.registered_name, used),
+                        call_server=self._call,
+                    )
+                    for spec in client.tools
+                ]
             elif config.loading == "on_demand":
-                registry.register(self._activate_tool(name, config, used))
-                registry.register(self._call_tool(name, config, used))
+                activate = make_activate_tool(
+                    name, config, used, connect_tools=self._activate_tools
+                )
+                call = make_call_tool(
+                    name, config, used, activate.name, call_server=self._call
+                )
+                self._lazy_tool_names[name] = (activate.name, call.name)
+                tools = [activate, call]
+            else:
+                continue
+            for tool in tools:
+                registry.register(tool)
+                self._direct_tool_servers[tool.name] = name
+        self._publish(registry)
+
+    def _publish(self, registry: ToolRegistry) -> None:
+        if self._allowed_tools is not None:
+            registry = registry.allowed(self._allowed_tools)
         self._registry = registry
         self._notify_changed()
+
+    async def _activate_tools(self, server: str) -> list[ToolDefinition]:
+        await self._client_for(server)
+        return [self._registry.get(name) for name in self.direct_tool_names(server)]
 
     async def _connect_tools(self, server: str) -> Sequence[McpToolSpec]:
         return (await self._client_for(server)).tools
@@ -335,115 +424,3 @@ class McpManager:
     def _notify_changed(self) -> None:
         if self._on_registry_changed is not None:
             self._on_registry_changed(self._registry)
-
-    def _server_tool(
-        self, spec: McpToolSpec, config: McpServerConfig, tool_name: str
-    ) -> ToolDefinition:
-        async def handler(input_data: BaseModel) -> ToolOutput:
-            arguments = input_data.model_dump(exclude_none=True)
-            return await self._call(spec.server_name, spec.raw_name, arguments)
-
-        description = (
-            spec.description
-            or f"MCP tool '{spec.raw_name}' from server '{spec.server_name}'."
-        )
-        return self._definition(
-            tool_name, description, _input_model(spec), handler, config
-        )
-
-    def _activate_tool(
-        self, name: str, config: McpServerConfig, used: set[str]
-    ) -> ToolDefinition:
-        async def handler(input_data: BaseModel) -> ToolOutput:
-            client = await self._client_for(name)
-            listing = [
-                {
-                    "name": spec.registered_name,
-                    "description": spec.description,
-                    "parameters": spec.parameters,
-                }
-                for spec in client.tools
-            ]
-            content = json.dumps(listing, indent=2)
-            return ToolOutput(content=content, metadata={"server": name})
-
-        prefix = f"mcp__{sanitize_name_part(name)}__<tool>"
-        description = (
-            f"Connect to MCP server '{name}' on demand and list its tools, "
-            f"callable as '{prefix}'."
-        )
-        return self._definition(
-            _unique(registered_tool_name(name, "activate"), used),
-            description,
-            McpActivateInput,
-            handler,
-            config,
-        )
-
-    def _call_tool(
-        self, name: str, config: McpServerConfig, used: set[str]
-    ) -> ToolDefinition:
-        async def handler(input_data: BaseModel) -> ToolOutput:
-            data = coerce_input(input_data, McpCallInput)
-            return await self._call(name, data.name, data.arguments)
-
-        activate = registered_tool_name(name, "activate")
-        description = (
-            f"Call tool 'name' on MCP server '{name}' with JSON 'arguments'; "
-            f"connects on first use. '{activate}' lists the tools."
-        )
-        return self._definition(
-            _unique(registered_tool_name(name, "call"), used),
-            description,
-            McpCallInput,
-            handler,
-            config,
-        )
-
-    def _definition(
-        self,
-        name: str,
-        description: str,
-        input_model: type[BaseModel],
-        handler: Any,
-        config: McpServerConfig,
-    ) -> ToolDefinition:
-        return ToolDefinition(
-            name=name,
-            description=description,
-            input_model=input_model,
-            handler=handler,
-            side_effect=ToolSideEffect.NETWORK,
-            permission=ToolPermission.NETWORK,
-            timeout_seconds=config.timeout_seconds,
-        )
-
-
-def _unique(name: str, used: set[str]) -> str:
-    """Keep sanitized names distinct when two servers collide after cleaning."""
-    candidate, index = name, 2
-    while candidate in used:
-        candidate = f"{name}_{index}"
-        index += 1
-    used.add(candidate)
-    return candidate
-
-
-def _input_model(spec: McpToolSpec) -> type[BaseModel]:
-    """Build a permissive input model from the server's JSON schema."""
-    raw = spec.parameters if isinstance(spec.parameters, dict) else {}
-    properties = raw.get("properties")
-    properties = properties if isinstance(properties, dict) else {}
-    required = raw.get("required")
-    required = set(required) if isinstance(required, list) else set()
-    fields: dict[str, Any] = {}
-    for field_name, prop in properties.items():
-        description = prop.get("description") if isinstance(prop, dict) else None
-        default = ... if field_name in required else None
-        fields[field_name] = (Any, Field(default=default, description=description))
-    model_name = f"Mcp_{sanitize_name_part(spec.registered_name)}_Input"
-    config = ConfigDict(extra="allow")
-    try:
-        return create_model(model_name, __config__=config, **fields)
-    except ValueError:
-        return create_model(model_name, __config__=config)

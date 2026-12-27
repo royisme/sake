@@ -10,6 +10,11 @@ from rich.text import Text
 from textual import events
 from textual.widgets import Static
 
+from sake.app.tui.diff_format import (
+    DEFAULT_DIFF_PREVIEW_LINES,
+    FULL_DIFF_LINES,
+    format_diff_lines,
+)
 from sake.app.tui.statusbar_format import format_tokens
 from sake.app.tui.step_format import (
     format_activity_header,
@@ -392,7 +397,24 @@ class ActivityGroupView(_BaseView):
         for step in steps:
             text.append("\n")
             text.append_text(format_step_row(step, width, theme))
-            if full_output and step.full_output:
+            if step.progress_lines:
+                limit = len(step.progress_lines) if full_output else 6
+                for line in step.progress_lines[:limit]:
+                    text.append("\n          │ " + line, style=theme.style("muted"))
+            if step.diff is not None:
+                diff_limit = (
+                    FULL_DIFF_LINES if full_output else DEFAULT_DIFF_PREVIEW_LINES
+                )
+                for row in format_diff_lines(
+                    step.diff,
+                    width=width,
+                    max_lines=diff_limit,
+                    theme=theme,
+                    expanded_full=full_output,
+                ):
+                    text.append("\n")
+                    text.append_text(row)
+            elif full_output and step.full_output:
                 for line in step.full_output.splitlines()[:40]:
                     text.append("\n          │ " + line, style=theme.style("muted"))
             elif step.state in (StepState.RUNNING, StepState.FAILED):

@@ -275,6 +275,11 @@ class Scheduler:
         # is logged, not raised — one bad turn must not kill the job loop.
         try:
             await submission.wait()
+        except asyncio.CancelledError:
+            cur = asyncio.current_task()
+            if cur is not None and cur.cancelling() > 0:
+                raise
+            log.info("scheduler job %s fire cancelled", job.name)
         except Exception as exc:  # pragma: no cover - defensive
             log.warning("scheduler job %s fire failed: %s", job.name, exc)
 

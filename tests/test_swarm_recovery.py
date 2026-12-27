@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -1035,3 +1036,87 @@ async def test_kill_before_a_queued_wake_runs_prevents_the_turn(
         assert h.texts(member.session_id) == ["[#1] coordinator: @backend brief"]
     finally:
         await h.close()
+
+
+class _ArbiterStub:
+    def __init__(self, member: Any, host: Any) -> None:
+        self._coordinator_name = "coordinator"
+        self._stopping = False
+        self._host = host
+        self.roster = SimpleNamespace(require=lambda name: member)
+        self._locks: dict[str, asyncio.Lock] = {}
+        self.persists = 0
+        self.rechecks = 0
+        self._runner = SimpleNamespace(
+            recheck_backlog=lambda m: setattr(self, "rechecks", self.rechecks + 1),
+            turn_runner=lambda sid, text: None,
+        )
+
+    def _lock(self, name: str) -> asyncio.Lock:
+        return self._locks.setdefault(name, asyncio.Lock())
+
+    def _persist(self) -> None:
+        self.persists += 1
+
+    def _track(self, task: asyncio.Task[None]) -> None:
+        pass
+
+
+def _human_arbiter_parts() -> tuple[Any, Any]:
+    from sake.swarm.arbiter import PendingInput
+
+    member = SimpleNamespace(
+        state=MemberState.WAITING, stop_reason="old", session_id="coord-sid"
+    )
+    return member, PendingInput(kind="human", text="hello", on_turn=lambda _ctx: None)
+
+
+@pytest.mark.asyncio
+async def test_arbiter_restores_coordinator_when_only_submission_cancelled() -> None:
+    from sake.host import HostSubmission
+    from sake.swarm.arbiter import CoordinatorArbiter
+
+    member, item = _human_arbiter_parts()
+    child = asyncio.create_task(asyncio.sleep(3600))
+    child.cancel()
+
+    class _Host:
+        async def submit(self, *args: Any, **kwargs: Any) -> HostSubmission:
+            return HostSubmission(child)
+
+    svc = _ArbiterStub(member, _Host())
+    arbiter = CoordinatorArbiter(svc)
+    await arbiter._deliver(item)
+    assert member.state is MemberState.WAITING
+    assert member.stop_reason is None
+    assert svc.persists >= 2
+    assert svc.rechecks == 1
+    assert arbiter._inflight is False
+
+
+@pytest.mark.asyncio
+async def test_arbiter_reraises_and_restores_when_caller_cancelled() -> None:
+    from sake.host import HostSubmission
+    from sake.swarm.arbiter import CoordinatorArbiter
+
+    member, item = _human_arbiter_parts()
+    child = asyncio.create_task(asyncio.sleep(3600))
+    started = asyncio.Event()
+
+    class _Host:
+        async def submit(self, *args: Any, **kwargs: Any) -> HostSubmission:
+            started.set()
+            return HostSubmission(child)
+
+    svc = _ArbiterStub(member, _Host())
+    arbiter = CoordinatorArbiter(svc)
+    task = asyncio.create_task(arbiter._deliver(item))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert member.state is MemberState.WAITING
+    assert member.stop_reason is None
+    assert svc.rechecks == 0
+    await asyncio.gather(child, return_exceptions=True)

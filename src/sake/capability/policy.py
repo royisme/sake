@@ -146,7 +146,7 @@ def _execution_decision(
     protected: set[str],
 ) -> PolicyDecision:
     if request.permission == ToolPermission.RUN_SHELL:
-        return _shell_decision(_argument_value(request, "cmd") or "", read_only=False)
+        return _shell_request_decision(request, read_only=False)
     path = _argument_value(request, "path")
     if path and _is_protected(path, repo_root, protected):
         return PolicyDecision(
@@ -161,11 +161,24 @@ def _verification_decision(request: ToolPolicyRequest) -> PolicyDecision:
     if request.side_effect == ToolSideEffect.READ:
         return PolicyDecision(allowed=True, reason="verification read allowed")
     if request.permission == ToolPermission.RUN_SHELL:
-        return _shell_decision(_argument_value(request, "cmd") or "", read_only=True)
+        return _shell_request_decision(request, read_only=True)
     return PolicyDecision(
         allowed=False,
         reason="verification allows only read and bounded shell commands",
     )
+
+
+def _shell_request_decision(
+    request: ToolPolicyRequest, *, read_only: bool
+) -> PolicyDecision:
+    """Deny shell-class tools (``run_code``, ``job_*``) that carry no ``cmd``."""
+    cmd = _argument_value(request, "cmd")
+    if cmd is None:
+        return PolicyDecision(
+            allowed=False,
+            reason=f"{request.tool_name} has no shell command this phase can inspect",
+        )
+    return _shell_decision(cmd, read_only=read_only)
 
 
 def _shell_decision(cmd: str, *, read_only: bool) -> PolicyDecision:

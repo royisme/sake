@@ -12,10 +12,25 @@ class ReadInput(BaseModel):
     """Input for the `read` core tool."""
 
     path: str
-    start_line: int | None = Field(default=None, ge=1)
-    end_line: int | None = Field(default=None, ge=1)
-    max_bytes: int = Field(default=DEFAULT_MAX_OUTPUT_BYTES, gt=0)
-    mode: Literal["text", "directory", "image"] = "text"
+    start_line: int | None = Field(
+        default=None, ge=1, description="First line to return (1-based)."
+    )
+    end_line: int | None = Field(
+        default=None, ge=1, description="Last line to return (inclusive)."
+    )
+    max_bytes: int = Field(
+        default=DEFAULT_MAX_OUTPUT_BYTES,
+        gt=0,
+        description=(
+            "Output cap in bytes (default 20,000). A cut result says which "
+            "start_line to read next."
+        ),
+    )
+    mode: Literal["text", "directory", "image"] = Field(
+        default="text",
+        description="text: file contents; directory: a listing summary; "
+        "image: image metadata only.",
+    )
 
     @model_validator(mode="after")
     def _validate_range(self) -> "ReadInput":
@@ -83,9 +98,19 @@ class BashInput(BaseModel):
     """Input for the `bash` core tool."""
 
     cmd: str
-    cwd: str | None = None
-    timeout_seconds: float = Field(default=DEFAULT_BASH_TIMEOUT_SECONDS, gt=0)
-    max_output_bytes: int = Field(default=DEFAULT_MAX_OUTPUT_BYTES, gt=0)
+    cwd: str | None = Field(
+        default=None, description="Working directory for this call only."
+    )
+    timeout_seconds: float = Field(
+        default=DEFAULT_BASH_TIMEOUT_SECONDS,
+        gt=0,
+        description="Timeout in seconds (default 30).",
+    )
+    max_output_bytes: int = Field(
+        default=DEFAULT_MAX_OUTPUT_BYTES,
+        gt=0,
+        description="Output cap in bytes (default 20,000).",
+    )
 
     @model_validator(mode="before")
     @classmethod

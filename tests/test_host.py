@@ -29,6 +29,7 @@ from sake.host import (
     HostTurnContext,
     HostTurnResult,
 )
+from sake.host.types import Source
 from sake.session import FileTapeStore
 
 
@@ -763,6 +764,109 @@ async def test_turn_timeout_is_non_fatal(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_host_timeout_propagates_cancel_from_real_loop(tmp_path: Path) -> None:
+    from sake.agent.harness import AgentSession, TurnManager
+    from sake.agent.loop import LoopConfig, RetryConfig
+    from sake.agent.runtime.engine import RuntimeSession
+    from sake.agent.runtime.types import RuntimeConfig
+    from sake.host.turn import launch_turn
+    from sake.host.types import Source
+    from sake.provider.types import StreamEvent
+    from sake.provider.types.provider_config import ProviderConfig
+
+    class BlockingProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.config = ProviderConfig()
+
+        async def create_chat_completion(
+            self,
+            messages: list[object],
+            model: str | None = None,
+            **kwargs: object,
+        ) -> object:
+            raise AssertionError("streaming was requested")
+
+        async def stream_chat_completion(
+            self,
+            messages: list[object],
+            model: str | None = None,
+            **kwargs: object,
+        ):
+            self.calls += 1
+            if False:
+                yield StreamEvent(type="stream_start")
+            await asyncio.Event().wait()
+
+        def request_options(self, **kwargs: object) -> dict[str, object]:
+            return {}
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    store = FileTapeStore(tmp_path / "sessions")
+    provider = BlockingProvider()
+
+    def factory(workspace: Path, **kwargs: object) -> AgentSession:
+        sid = kwargs.get("session_id")
+        record = (
+            store.create(cwd=workspace, profile="fake", model="fake-model")
+            if sid is None
+            else store.load(str(sid))
+        )
+        runtime = RuntimeSession(
+            RuntimeConfig(workspace=workspace),
+            tape=record.tape,
+        )
+        return AgentSession(
+            workspace=workspace,
+            store=store,
+            record=record,
+            session=runtime,
+            provider=provider,  # type: ignore[arg-type]
+            model="fake-model",
+            loop_config=LoopConfig(
+                stream=True,
+                provider_retry=RetryConfig(
+                    max_attempts=1,
+                    base_delay_seconds=0,
+                    jitter_seconds=0,
+                ),
+            ),
+        )
+
+    host = AgentHost(
+        workspace=workspace,
+        store=store,
+        session_factory=factory,
+        config=HostConfig(turn_timeout_seconds=0.05),
+    )
+    session = host.open_session(None)
+    sid = session.record.meta.id
+    manager = TurnManager(session)
+
+    async def on_turn(ctx: HostTurnContext) -> HostTurnResult | None:
+        result = await session.submit_user("hi")
+        return HostTurnResult(loop_result=result)
+
+    submission = await launch_turn(
+        host,
+        session,
+        manager,
+        sid,
+        "hi",
+        on_turn,
+        None,
+        Source.USER,
+    )
+    await submission.wait()
+
+    assert provider.calls == 1
+    snap = host.snapshot(sid)
+    assert snap.status is HostRunStatus.PAUSED
+    assert snap.reason == "timeout"
+
+
+@pytest.mark.asyncio
 async def test_idle_session_evicted_and_rehydrated(tmp_path: Path) -> None:
     """An idle session past idle_evict_seconds is dropped; next submit rehydrates.
 
@@ -956,6 +1060,131 @@ async def test_stop_twice_stops_services_once(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_stop_cancelled_mid_stop_does_not_restop_on_retry(tmp_path: Path) -> None:
+    from sake.host.lifecycle import HostLifecycle
+
+    host = _host(tmp_path)
+    session = host.open_session("s1")
+    close_counts: dict[str, int] = {}
+
+    def _closer(name: str):
+        async def close() -> None:
+            close_counts[name] = close_counts.get(name, 0) + 1
+
+        return close
+
+    session.mcp_manager = SimpleNamespace(close_all=_closer("mcp"))
+    session.job_manager = SimpleNamespace(aclose=_closer("jobs"))
+    session.codemode = SimpleNamespace(aclose=_closer("codemode"))
+    session.context_mode = SimpleNamespace(aclose=_closer("context"))
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class _StuckService:
+        def __init__(self) -> None:
+            self.stops = 0
+
+        async def start(self, host: object) -> None:
+            pass
+
+        async def stop(self) -> None:
+            self.stops += 1
+            entered.set()
+            await release.wait()
+
+    stuck, normal = _StuckService(), _CountingService()
+    host.services.extend([stuck, normal])
+    await host.start()
+
+    task = asyncio.create_task(host.stop())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
+
+    await host.stop()
+    await host.stop()
+
+    assert stuck.stops == 1
+    assert normal.stops == 1
+    assert close_counts == {"mcp": 1, "jobs": 1, "codemode": 1, "context": 1}
+    assert host.lifecycle_state is HostLifecycle.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_stop_cancelled_mid_resource_close_retries_same_close(
+    tmp_path: Path,
+) -> None:
+    """Cancel during ``job_manager.aclose()`` must not mark it closed early:
+
+    the retry stop() awaits the same in-flight close, ``closed`` becomes
+    True only after it finishes, and completed resources close once.
+    """
+    from sake.host.lifecycle import HostLifecycle
+
+    host = _host(tmp_path)
+    session = host.open_session("s1")
+    calls: dict[str, int] = {}
+
+    def _fast(name: str):
+        async def close() -> None:
+            calls[name] = calls.get(name, 0) + 1
+
+        return close
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    job_closed = {"done": False}
+
+    async def _slow_jobs_close() -> None:
+        calls["jobs"] = calls.get("jobs", 0) + 1
+        entered.set()
+        await release.wait()
+        job_closed["done"] = True
+
+    session.mcp_manager = SimpleNamespace(close_all=_fast("mcp"))
+    session.job_manager = SimpleNamespace(aclose=_slow_jobs_close)
+    session.codemode = SimpleNamespace(aclose=_fast("codemode"))
+    session.context_mode = SimpleNamespace(aclose=_fast("context"))
+
+    await host.start()
+    task = asyncio.create_task(host.stop())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert job_closed["done"] is False
+    release.set()
+
+    await host.stop()
+    await host.stop()
+
+    assert job_closed["done"] is True
+    assert calls == {"mcp": 1, "jobs": 1, "codemode": 1, "context": 1}
+    assert host.lifecycle_state is HostLifecycle.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_stop_service_failure_does_not_block_remaining(tmp_path: Path) -> None:
+    from sake.host.lifecycle import HostLifecycle
+
+    class _FailingService(_CountingService):
+        async def stop(self) -> None:
+            self.stops += 1
+            raise RuntimeError("stop failed")
+
+    host = _host(tmp_path)
+    failing, normal = _FailingService(), _CountingService()
+    host.services.extend([failing, normal])
+    await host.start()
+    await host.stop()
+
+    assert failing.stops == 1
+    assert normal.stops == 1
+    assert host.lifecycle_state is HostLifecycle.STOPPED
+
+
+@pytest.mark.asyncio
 async def test_scheduler_double_start_keeps_one_task_per_job() -> None:
     from typing import Any
 
@@ -996,3 +1225,192 @@ async def test_scheduler_double_start_keeps_one_task_per_job() -> None:
     assert len(sched._tasks) == 2  # one task per job, not two per job
     await sched.stop()
     assert sched._tasks == []
+
+
+@pytest.mark.asyncio
+async def test_idle_eviction_skips_session_with_pending_queue(tmp_path: Path) -> None:
+    import datetime as _dt
+
+    now = [_dt.datetime(2026, 1, 1, tzinfo=_dt.UTC)]
+    store = FileTapeStore(tmp_path / "sessions")
+    host = AgentHost(
+        workspace=tmp_path,
+        store=store,
+        session_factory=_factory(store, []),
+        config=HostConfig(idle_evict_seconds=60.0),
+        clock=lambda: now[0],
+    )
+    session = host.open_session("s1")
+    sid = session.record.meta.id
+    session.follow_up("still queued")
+
+    now[0] = now[0].replace(minute=2)
+    other = host.open_session("other").record.meta.id
+
+    async def on_turn(ctx: HostTurnContext) -> HostTurnResult | None:
+        return HostTurnResult()
+
+    sub = await host.submit(other, "x", on_turn=on_turn)
+    await sub.wait()
+    assert sid in host._sessions
+
+    session.follow_up_queue.clear()
+    sub2 = await host.submit(other, "y", on_turn=on_turn)
+    await sub2.wait()
+    assert sid not in host._sessions
+
+
+@pytest.mark.asyncio
+async def test_synthetic_source_caps_interactive_session_at_sixty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("SAKE_MAX_STEPS", raising=False)
+    from sake.app.build import build_app_runtime
+    from sake.host.types import Source
+
+    store = FileTapeStore(tmp_path / "sessions")
+    runtime = build_app_runtime(tmp_path, store=store, interactive=True)
+    assert runtime.loop_config.max_steps is None
+    host = AgentHost(
+        workspace=tmp_path,
+        store=store,
+        session_factory=_factory(store, []),
+        config=HostConfig(),
+    )
+    sid = host.adopt(runtime)
+    captured: list[int | None] = []
+
+    async def on_turn(ctx: HostTurnContext) -> HostTurnResult | None:
+        captured.append(runtime.loop_config.max_steps)
+        return HostTurnResult()
+
+    sub = await host.submit(sid, "cron poke", on_turn=on_turn, source=Source.CRON)
+    await sub.wait()
+
+    assert captured == [60]
+    assert runtime.loop_config.max_steps is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", [Source.CRON, Source.HEARTBEAT])
+async def test_busy_synthetic_turn_waits_for_user_and_keeps_unattended_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: Source,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("SAKE_MAX_STEPS", raising=False)
+    from sake.agent.harness.run_flow import UNATTENDED_TURN
+    from sake.app.build import build_app_runtime
+
+    store = FileTapeStore(tmp_path / "sessions")
+    runtime = build_app_runtime(tmp_path, store=store, interactive=True)
+    host = AgentHost(
+        workspace=tmp_path,
+        store=store,
+        session_factory=_factory(store, []),
+        config=HostConfig(),
+    )
+    sid = host.adopt(runtime)
+    user_started = asyncio.Event()
+    release_user = asyncio.Event()
+    events: list[tuple[str, AdmissionDecision, bool, int | None]] = []
+
+    async def user_turn(ctx: HostTurnContext) -> HostTurnResult | None:
+        events.append(
+            (
+                "user_start",
+                ctx.decision,
+                UNATTENDED_TURN.get(),
+                runtime.loop_config.max_steps,
+            )
+        )
+        user_started.set()
+        await release_user.wait()
+        events.append(
+            (
+                "user_end",
+                ctx.decision,
+                UNATTENDED_TURN.get(),
+                runtime.loop_config.max_steps,
+            )
+        )
+        return HostTurnResult()
+
+    async def synthetic_turn(ctx: HostTurnContext) -> HostTurnResult | None:
+        events.append(
+            (
+                source.value,
+                ctx.decision,
+                UNATTENDED_TURN.get(),
+                runtime.loop_config.max_steps,
+            )
+        )
+        return HostTurnResult()
+
+    user_sub = await host.submit(sid, "hi", on_turn=user_turn, source=Source.USER)
+    await asyncio.wait_for(user_started.wait(), timeout=2.0)
+
+    synth_sub = await host.submit(
+        sid, "scheduled", on_turn=synthetic_turn, source=source
+    )
+    await asyncio.sleep(0.05)
+
+    assert not runtime.follow_up_queue
+    assert not runtime.steering_queue
+    assert [tag for tag, *_ in events] == ["user_start"]
+
+    release_user.set()
+    await asyncio.wait_for(user_sub.wait(), timeout=2.0)
+    await asyncio.wait_for(synth_sub.wait(), timeout=2.0)
+
+    assert events == [
+        ("user_start", AdmissionDecision.PROCESS, False, None),
+        ("user_end", AdmissionDecision.PROCESS, False, None),
+        (source.value, AdmissionDecision.PROCESS, True, 60),
+    ]
+    assert runtime.loop_config.max_steps is None
+    assert sid not in host._tasks
+    assert sid not in host._all_tasks
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_user_turn_also_cancels_waiting_cron_turn(
+    tmp_path: Path,
+) -> None:
+    store = FileTapeStore(tmp_path / "sessions")
+    host = AgentHost(
+        workspace=tmp_path,
+        store=store,
+        session_factory=_factory(store, []),
+        config=HostConfig(),
+    )
+    sid = "cancel-waiting-cron"
+    user_started = asyncio.Event()
+    cron_ran = False
+
+    async def user_turn(ctx: HostTurnContext) -> HostTurnResult | None:
+        user_started.set()
+        await asyncio.sleep(60)
+        return HostTurnResult()
+
+    async def cron_turn(ctx: HostTurnContext) -> HostTurnResult | None:
+        nonlocal cron_ran
+        cron_ran = True
+        return HostTurnResult()
+
+    user_sub = await host.submit(sid, "hi", on_turn=user_turn, source=Source.USER)
+    await asyncio.wait_for(user_started.wait(), timeout=2.0)
+    cron_sub = await host.submit(sid, "cron", on_turn=cron_turn, source=Source.CRON)
+    await asyncio.sleep(0.03)
+
+    await host.cancel(sid)
+    with pytest.raises(asyncio.CancelledError):
+        await user_sub.wait()
+    with pytest.raises(asyncio.CancelledError):
+        await cron_sub.wait()
+
+    assert not cron_ran
+    assert sid not in host._tasks
+    assert sid not in host._all_tasks

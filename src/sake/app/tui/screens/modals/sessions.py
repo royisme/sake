@@ -74,7 +74,7 @@ class SessionsPicker(ModalScreen[str | None]):
         with Vertical(id="sessions-box"):
             yield Static("Resume a session", id="sessions-title")
             options = list(self._build_options())
-            yield OptionList(*options, id="sessions-list")
+            yield OptionList(*options, id="sessions-list", markup=False)
 
     def _build_options(self):
         """Yield Options grouped by day, with disabled header separators."""

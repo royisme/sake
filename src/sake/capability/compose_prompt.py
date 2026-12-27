@@ -9,7 +9,8 @@ completion without verification evidence).
 
 Ported from MiMo's ``packages/opencode/src/session/prompt/compose.txt``,
 retitled for sake, with MiMo-specific tool names replaced (``question``
-→ ``ask`` / ``AskUser``, ``subagent`` already matches). Behavioural
+has no sake tool, so ``compose:ask`` asks in the reply; ``subagent`` already
+matches). Behavioural
 clauses kept verbatim — that's where the value lives.
 """
 

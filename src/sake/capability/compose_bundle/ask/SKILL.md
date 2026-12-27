@@ -1,14 +1,12 @@
 ---
 name: compose:ask
-description: Route every user-facing decision through the AskUser tool — never stop the loop with a question
+description: Ask the user for the decisions they own — one focused question with 2–4 options, then end the turn
 hidden: true
 ---
 
-# compose:ask — Route decisions through the tool
+# compose:ask — Hand decisions to the user
 
-The compose orchestrator is autonomous; it cannot afford to stop the loop with a natural-language question and wait. The user can't answer a question you didn't surface through the tool — the harness will hang.
-
-**Every decision the user owns goes through the `ask` tool.**
+sake has no question tool. When a decision belongs to the user, ask it in your reply and end the turn; the user's answer arrives as the next message.
 
 ## What counts as a user decision
 
@@ -29,11 +27,11 @@ What does NOT need an ask:
 skill name=compose:ask
 ```
 
-Then call the `ask` / `AskUser` tool with a focused question and 2–4 options. Don't bury the user in a paragraph; the question stem should fit on one line.
+Then ask one focused question with 2–4 options and end the turn. Don't bury the user in a paragraph; the question stem should fit on one line.
 
 ## Anti-patterns
 
-- ❌ "Let me know if you want X" in prose. The user's reply might never come — the loop already stopped. ASK via the tool.
+- ❌ A question buried at the end of a long report. Ask it on its own line, with the options.
 - ❌ Question with one option (or "Yes / Sure / Of course"). That's not a question; just do it.
 - ❌ Question with twelve options. Pick the 2–4 that matter and group the rest under "Other (open text)".
 - ❌ Asking what's already in the brief. Read the brief again.

@@ -5,11 +5,14 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from sake.agent.loop import RuntimeContext, ToolExecutionBatch
+from sake.agent.runtime.roots import AccessRoots
 from sake.agent.tools import ToolPermission, ToolSideEffect
 from sake.agent.tools.policy import PolicyDecision
+
+CompactMode = Literal["sake", "codex", "claude"]
 
 
 class CompactPolicy(BaseModel):
@@ -27,9 +30,10 @@ class CompactPolicy(BaseModel):
     retry_on_context_length: bool = True
     # Caps the progressive-compaction ladder on context overflow (Phase 0b A3):
     # each pass applies the next reduction rung (prune → summarize old turns →
-    # summarize down to the last turn) and re-runs the turn. Default covers the
-    # full ladder; set to 1 for the old single-pass behavior, 0 to disable.
-    max_context_length_retries: int = Field(default=3, ge=0, le=3)
+    # summarize down to the last turn → summarize within the turn) and re-runs
+    # the turn. Default covers the full ladder; set to 1 for the old single-pass
+    # behavior, 0 to disable.
+    max_context_length_retries: int = Field(default=4, ge=0, le=4)
     # Which compactor produces the summary.
     compactor: Literal["llm", "extract"] = "llm"
     # Model-aware trigger: when set, compact at ``window * fraction`` instead of
@@ -46,6 +50,7 @@ class CompactPolicy(BaseModel):
     # run, reset on compaction (the estimate drops). See
     # mimo-context-tasks-subagents.md §C.
     checkpoint_thresholds: list[float] = Field(default_factory=list)
+    mode: CompactMode = "sake"
 
 
 class RuntimeConfig(BaseModel):
@@ -84,6 +89,17 @@ class RuntimeConfig(BaseModel):
     enable_fs_observation_guard: bool = False
     # Identical-call counts at which the repeat guard appends a soft reminder.
     repeat_reminder_thresholds: tuple[int, ...] = (3, 5, 8)
+    roots: AccessRoots | None = None
+    can_add_read_dir: bool = False
+    confine_reads: bool = False
+    max_context_images: int = Field(default=20, ge=0)
+    image_eviction_step_percent: int = Field(default=25, ge=1, le=100)
+
+    @model_validator(mode="after")
+    def _default_roots(self) -> "RuntimeConfig":
+        if self.roots is None:
+            self.roots = AccessRoots(primary=self.workspace)
+        return self
 
 
 class ToolExecutionStatus(StrEnum):
@@ -142,6 +158,7 @@ class MemoryContextProvider(Protocol):
 
 
 __all__ = [
+    "CompactMode",
     "CompactPolicy",
     "MemoryContextProvider",
     "RecalledText",

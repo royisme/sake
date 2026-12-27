@@ -52,3 +52,6 @@ async def auto_deny(question: Question) -> str:
         if option.value == "deny":
             return option.value
     return question.options[0].value
+
+
+auto_deny._is_auto_deny = True  # type: ignore[attr-defined]

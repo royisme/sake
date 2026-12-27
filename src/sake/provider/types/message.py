@@ -88,6 +88,9 @@ class PromptTokensDetails(BaseModel):
     cached_tokens: int | None = None
     """Cached tokens present in the prompt."""
 
+    cache_write_tokens: int | None = None
+    """Prompt tokens written to the provider cache (e.g. Anthropic cache creation)."""
+
 
 class CompletionUsage(BaseModel):
     """Represents the token usage for a completion."""

@@ -195,6 +195,29 @@ async def test_request_exit_rejection_keeps_planning_with_note() -> None:
     assert state.current_plan == plan
 
 
+@pytest.mark.parametrize("approved", [True, False])
+@pytest.mark.parametrize("reenter", [True, False])
+async def test_request_exit_discards_a_review_of_an_earlier_plan_session(
+    approved: bool, reenter: bool
+) -> None:
+    fired: list[bool] = []
+    controller = PlanModeController(on_approved=lambda: fired.append(True))
+
+    async def reviewer(_plan: PlanDocument) -> tuple[bool, str | None]:
+        controller.leave()
+        if reenter:
+            controller.enter()
+        return approved, None
+
+    controller.enter()
+    plan = PlanDocument(title="t", summary="s", steps=["a"])
+    state = await controller.request_exit(plan, reviewer=reviewer)
+
+    expected = PlanModeStatus.PLANNING if reenter else PlanModeStatus.INACTIVE
+    assert state.status is expected
+    assert fired == []
+
+
 async def test_request_exit_approval_records_event() -> None:
     tape = InMemoryTape()
 

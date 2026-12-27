@@ -118,7 +118,6 @@ def _tools(
         member_name=member_name or role,
         role=role,
         models_report=models_report,
-        worker_ready=None,
         title_setter=title_setter,
     )
     return {tool.name: tool for tool in make_swarm_tools(context)}

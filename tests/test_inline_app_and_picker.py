@@ -1573,6 +1573,37 @@ class TestInlineRegressions:
         assert "Non-streamed answer" in text
         assert "Stopped: step budget reached." in text
 
+    async def test_turn_result_surfaces_truncated_empty_reply_error(self) -> None:
+        buf = io.StringIO()
+        renderer = InlineRenderer(
+            Console(
+                file=buf, force_terminal=True, width=70, height=24, color_system=None
+            )
+        )
+        error = (
+            "Response truncated at max_tokens (finish_reason=length) with empty "
+            "output; increase max_tokens or reduce reasoning effort."
+        )
+
+        class ScriptedRuntime(FakeRuntime):
+            async def submit_user(self, text: str) -> Any:
+                return LoopResult(
+                    status=LoopStatus.PROVIDER_ERROR,
+                    steps=[],
+                    assistant_text="",
+                    stop_reason="output_truncated_empty",
+                    error=error,
+                    error_type="OutputTruncatedEmpty",
+                )
+
+        fake = make_app(runtime=ScriptedRuntime(), renderer=renderer)
+        await fake.start()
+        await fake.handle_submission("hello")
+
+        text = buf.getvalue()
+        assert error in " ".join(text.split())
+        assert "> you · auto" not in text
+
     async def test_multistep_stream_with_tool_call_never_duplicates_turn_text(
         self,
     ) -> None:
@@ -1670,20 +1701,28 @@ class TestInlineRegressions:
         assert renderer.messages("finish_turn")[0].kwargs == {"interrupted": True}
 
     async def test_external_cancellation_propagates_out_of_turn(self) -> None:
-        class ExternalCancelHost(FakeHost):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class BlockingHost(FakeHost):
             async def submit(
                 self, session_id: str, text: str, *, on_turn: Any = None
             ) -> Any:
-                class CancelledSub:
+                class BlockingSub:
                     async def wait(self) -> Any:
-                        raise asyncio.CancelledError
+                        entered.set()
+                        await release.wait()
+                        return None
 
-                return CancelledSub()
+                return BlockingSub()
 
-        fake = make_app(host=ExternalCancelHost())
+        fake = make_app(host=BlockingHost())
         await fake.start()
+        turn_task = asyncio.create_task(fake.handle_submission("work"))
+        await entered.wait()
+        turn_task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await fake.handle_submission("work")
+            await turn_task
 
     async def test_session_commands_keep_host_mapping_and_clear_tool_records(
         self, tmp_path: Path, monkeypatch

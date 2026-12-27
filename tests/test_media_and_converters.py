@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import struct
 from pathlib import Path
@@ -22,9 +23,12 @@ from sake.provider.clients.converter.transform import (
     transform_messages,
 )
 from sake.provider.media import (
+    MAX_IMAGE_BASE64_BYTES,
+    MAX_IMAGE_EDGE,
     ImageAttachmentError,
     attach_image_file,
     default_attachment_dir,
+    downscale_image_bytes,
     probe_image_dimensions,
     sniff_image_media_type,
     store_image_bytes,
@@ -154,6 +158,127 @@ def test_store_image_bytes_deduplicates_and_captures_metadata(tmp_path: Path) ->
     assert len(list(storage.iterdir())) == 1
 
 
+@pytest.mark.parametrize(
+    ("mode", "fmt", "mime"),
+    [
+        ("RGB", "PNG", "image/png"),
+        ("P", "PNG", "image/png"),
+        ("RGB", "JPEG", "image/jpeg"),
+        ("RGB", "WEBP", "image/webp"),
+    ],
+)
+def test_store_image_bytes_downscales_oversized_images(
+    tmp_path: Path, mode: str, fmt: str, mime: str
+) -> None:
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new(mode, (3000, 1500), "white").save(buf, format=fmt)
+    stored = store_image_bytes(buf.getvalue(), storage_dir=tmp_path)
+
+    assert stored.media_type == mime
+    assert (stored.width, stored.height) == (MAX_IMAGE_EDGE, MAX_IMAGE_EDGE // 2)
+    assert stored.size_bytes == Path(stored.path).stat().st_size
+    with Image.open(stored.path) as img:
+        assert img.size == (MAX_IMAGE_EDGE, MAX_IMAGE_EDGE // 2)
+
+
+def _noisy_png(width: int, height: int) -> bytes:
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.effect_noise((width, height), 80).convert("RGB").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_store_image_bytes_reencodes_noisy_png_over_base64_cap_as_jpeg(
+    tmp_path: Path,
+) -> None:
+    # 1536px long edge needs no resizing, but the noisy PNG payload is over
+    # the base64 cap, so it is re-encoded as JPEG at full size.
+    from PIL import Image
+
+    data = _noisy_png(1536, 1024)
+    assert len(base64.b64encode(data)) > MAX_IMAGE_BASE64_BYTES
+
+    stored = store_image_bytes(data, storage_dir=tmp_path)
+
+    assert stored.media_type == "image/jpeg"
+    assert Path(stored.path).suffix == ".jpg"
+    assert len(base64.b64encode(Path(stored.path).read_bytes())) <= (
+        MAX_IMAGE_BASE64_BYTES
+    )
+    assert stored.width is not None and stored.height is not None
+    assert stored.width <= MAX_IMAGE_EDGE
+    assert stored.width * 2 == stored.height * 3
+    with Image.open(stored.path) as img:
+        assert img.format == "JPEG"
+        assert img.size == (stored.width, stored.height)
+
+
+def test_store_image_bytes_reencodes_after_downscale_when_still_over_cap(
+    tmp_path: Path,
+) -> None:
+    # Blocky random pixels stay incompressible after the 1536px downscale,
+    # so the payload is re-encoded as JPEG on top of the resize.
+    import random
+
+    from PIL import Image
+
+    rng = random.Random(0)
+    small = Image.frombytes("RGB", (750, 500), rng.randbytes(750 * 500 * 3))
+    buf = io.BytesIO()
+    small.resize((3000, 2000), Image.Resampling.NEAREST).save(buf, format="PNG")
+
+    stored = store_image_bytes(buf.getvalue(), storage_dir=tmp_path)
+
+    assert stored.media_type == "image/jpeg"
+    assert stored.width is not None and stored.height is not None
+    assert stored.width <= MAX_IMAGE_EDGE
+    assert stored.width * 2 == stored.height * 3
+    assert len(base64.b64encode(Path(stored.path).read_bytes())) <= (
+        MAX_IMAGE_BASE64_BYTES
+    )
+
+
+def test_store_image_bytes_flattens_transparency_onto_white_when_reencoding(
+    tmp_path: Path,
+) -> None:
+    import random
+
+    from PIL import Image
+
+    # Random RGB under a fully transparent alpha channel: over the cap as
+    # PNG, and white once flattened for JPEG.
+    rng = random.Random(1)
+    rgb = Image.frombytes("RGB", (1400, 1200), rng.randbytes(1400 * 1200 * 3))
+    alpha = Image.new("L", rgb.size, 0)
+    buf = io.BytesIO()
+    Image.merge("RGBA", (*rgb.split(), alpha)).save(buf, format="PNG")
+    assert len(base64.b64encode(buf.getvalue())) > MAX_IMAGE_BASE64_BYTES
+
+    stored = store_image_bytes(buf.getvalue(), storage_dir=tmp_path)
+
+    assert stored.media_type == "image/jpeg"
+    with Image.open(stored.path) as img:
+        assert img.mode == "RGB"
+        assert all(channel > 240 for channel in img.convert("RGB").getpixel((0, 0)))
+
+
+def test_store_image_bytes_leaves_gif_over_base64_cap_untouched(
+    tmp_path: Path,
+) -> None:
+    gif = _make_gif(1536, 1024) + b"\x00" * (MAX_IMAGE_BASE64_BYTES)
+    assert len(base64.b64encode(gif)) > MAX_IMAGE_BASE64_BYTES
+
+    stored = store_image_bytes(gif, name="anim.gif", storage_dir=tmp_path)
+
+    assert stored.media_type == "image/gif"
+    assert stored.size_bytes == len(gif)
+    assert Path(stored.path).read_bytes() == gif
+    assert downscale_image_bytes(gif, "image/gif") == gif
+
+
 def test_attach_image_file_persists_copy_and_deduplicates(tmp_path: Path) -> None:
     webp = _make_webp_vp8x(320, 240)
     src_a = tmp_path / "a.webp"
@@ -242,17 +367,17 @@ def test_vision_support_three_states() -> None:
     for model_id in ("gpt-4o", "claude-opus-4-8", "gemini-2.5-pro"):
         assert vision_support(model_id) is True
 
-    litellm_path = (
+    models_dev_path = (
         Path(__file__).resolve().parents[1]
         / "src"
         / "sake"
         / "provider"
         / "model_data"
-        / "litellm.json"
+        / "models_dev.json"
     )
-    litellm_data = json.loads(litellm_path.read_text(encoding="utf-8"))
-    non_vision_model = "o3-mini"
-    assert litellm_data[non_vision_model]["supports_vision"] is False
+    models_dev_data = json.loads(models_dev_path.read_text(encoding="utf-8"))
+    non_vision_model = "glm-5.1"
+    assert models_dev_data[non_vision_model]["vision"] is False
     assert vision_support(non_vision_model) is False
 
     assert vision_support("my-custom-proxy-model") is None
@@ -520,7 +645,7 @@ def test_sanitize_messages_for_model_handles_vision_and_non_vision(
         Message(role=Role.USER, content=None, images=[att]),
     ]
 
-    degraded = sanitize_messages_for_model(original, "o3-mini")
+    degraded = sanitize_messages_for_model(original, "glm-5.1")
     assert all(isinstance(m, Message) and m.images is None for m in degraded)
     assert "check" in (degraded[0].content or "")
     assert "does not support vision" in (degraded[0].content or "")

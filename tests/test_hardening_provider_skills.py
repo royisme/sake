@@ -307,6 +307,11 @@ async def _google_events(*parts: gtypes.Part) -> list[StreamEvent]:
         )
         for part in parts
     ]
+    chunks.append(
+        gtypes.GenerateContentResponse(
+            candidates=[gtypes.Candidate(finish_reason=gtypes.FinishReason.STOP)]
+        )
+    )
     return [e async for e in GoogleConverter().convert_stream(_stream(*chunks))]
 
 
@@ -384,13 +389,14 @@ def test_registry_cache_reloads_complete_model_from_changed_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(resources, "files", lambda package: tmp_path)
-    source = tmp_path / "litellm.json"
+    source = tmp_path / "models_dev.json"
     entry = {
-        "max_input_tokens": 750,
-        "max_output_tokens": 90,
-        "litellm_provider": "gemini",
+        "context": 750,
+        "output": 90,
+        "provider_kind": "google",
         "supports_reasoning": True,
         "output_cost_per_token": 0.25,
+        "vision": True,
     }
     source.write_text(json.dumps({"qa": entry}))
     registry.clear_model_registry_cache()
@@ -398,19 +404,21 @@ def test_registry_cache_reloads_complete_model_from_changed_snapshot(
         before = registry.ModelInfo(
             context_window=750,
             max_tokens=90,
-            provider_kind="gemini",
+            provider_kind="google",
             supports_reasoning=True,
+            supports_vision=True,
             output_cost_per_token=0.25,
         )
         assert registry.lookup("qa") == before
-        source.write_text(json.dumps({"qa": {**entry, "max_input_tokens": 900}}))
+        source.write_text(json.dumps({"qa": {**entry, "context": 900}}))
         assert registry.lookup("qa") == before
         registry.clear_model_registry_cache()
         assert registry.lookup("qa") == registry.ModelInfo(
             context_window=900,
             max_tokens=90,
-            provider_kind="gemini",
+            provider_kind="google",
             supports_reasoning=True,
+            supports_vision=True,
             output_cost_per_token=0.25,
         )
     finally:
@@ -474,16 +482,23 @@ def test_compose_marker_tracks_source_content_not_version_or_local_edits(
 
 
 def test_changelog_invokes_agy_with_current_default(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     script = Path(__file__).resolve().parents[1] / "scripts" / "update-changelog"
-    monkeypatch.setattr(sys, "argv", [str(script)])
+    monkeypatch.setattr(sys, "argv", [str(script), "--retries", "0"])
     monkeypatch.setattr(shutil, "which", lambda name: name)
+    (tmp_path / ".git").mkdir()
     models: list[str] = []
 
     def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if args == ["git", "rev-parse", "--show-toplevel"]:
             stdout = str(tmp_path)
+        elif args == ["git", "rev-parse", "--abbrev-ref", "HEAD"]:
+            stdout = "feat/test"
+        elif args == ["git", "rev-parse", "--git-dir"]:
+            stdout = str(tmp_path / ".git")
         elif args[:2] == ["git", "diff"]:
             stdout = "+changed"
         else:
@@ -493,9 +508,11 @@ def test_changelog_invokes_agy_with_current_default(
         return subprocess.CompletedProcess(args, 0, stdout=stdout)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    with pytest.raises(SystemExit, match="no markdown bullets"):
+    with pytest.raises(SystemExit) as exc_info:
         runpy.run_path(str(script), run_name="__main__")
-    assert models == ["Gemini 4 Hydrogen (Low)"]
+    assert exc_info.value.code == 1
+    assert "no markdown bullets" in capsys.readouterr().err
+    assert models == ["Gemini Hydrogen (Low)"]
 
 
 def test_one_off_rename_script_is_absent() -> None:

@@ -30,16 +30,15 @@ from sake.provider.model_registry import lookup, provider_label
 # test re-asserts it from the consumer's perspective so a future refactor
 # of either consumer or the merge logic surfaces the breakage immediately.
 _CURATED = {
-    "gpt-4o": (128_000, 16_000, None),
-    "gpt-4o-mini": (128_000, 16_000, None),
-    "gpt-5": (400_000, 32_000, None),
-    "claude-opus-4-8": (200_000, 16_000, None),
-    "claude-sonnet-4-8": (200_000, 16_000, None),
-    "gemini-2.5-flash": (1_000_000, 16_000, None),
-    "gemini-2.5-pro": (2_000_000, 16_000, None),
-    "glm-4.6": (128_000, None, None),
-    "glm-5": (128_000, None, None),
-    "glm-5.1": (128_000, None, None),
+    "gpt-4o": (128_000, 16_384, None),
+    "gpt-4o-mini": (128_000, 16_384, None),
+    "gpt-5.5": (1_050_000, 128_000, None),
+    "claude-opus-4-8": (1_000_000, 128_000, None),
+    "gemini-2.5-flash": (1_048_576, 65_536, None),
+    "gemini-2.5-pro": (1_048_576, 65_536, None),
+    "glm-4.6": (202_752, 131_072, None),
+    "glm-5": (202_752, 131_072, None),
+    "glm-5.1": (202_752, 131_072, None),
 }
 
 
@@ -72,8 +71,8 @@ class TestRouterContextView:
 
         ids = known_model_ids()
         # Sanity that the snapshot half of the union is present too.
-        assert "deepseek-chat" in ids
-        assert "xai/grok-2" in ids
+        assert "deepseek-v4-pro" in ids
+        assert "grok-4.7" in ids
 
 
 class TestStatusbarLabelChain:
@@ -91,16 +90,16 @@ class TestStatusbarLabelChain:
         assert info.provider_label == "zai"
 
     def test_xai_model_falls_back_to_provider_kind_label(self) -> None:
-        # xai/grok-2 has no override; the snapshot's provider_kind="xai"
+        # grok-4.7 has no override; the data's provider_kind="xai"
         # now resolves through _PROVIDER_LABELS → "xai", giving the
         # statusbar a label it didn't have before R4.
-        info = lookup("xai/grok-2")
+        info = lookup("grok-4.7")
         assert info.provider_label is None  # no manual override
         assert info.provider_kind == "xai"
         assert provider_label(info.provider_kind) == "xai"
 
-    def test_deepseek_chat_falls_back_to_provider_kind(self) -> None:
-        info = lookup("deepseek-chat")
+    def test_deepseek_model_falls_back_to_provider_kind(self) -> None:
+        info = lookup("deepseek-v4-pro")
         assert info.provider_label is None
         assert info.provider_kind == "deepseek"
         assert provider_label(info.provider_kind) == "deepseek"
@@ -118,7 +117,7 @@ class TestStatusbarBuildIntegration:
     fallback through, not just the lookup. Uses a minimal stand-in for
     AgentSession to avoid spinning up the full app stack."""
 
-    def test_xai_snapshot_provider_kind_lights_up_statusbar_label(self) -> None:
+    def test_xai_provider_kind_lights_up_statusbar_label(self) -> None:
         from pathlib import Path
         from types import SimpleNamespace
 
@@ -130,17 +129,17 @@ class TestStatusbarBuildIntegration:
         record = SimpleNamespace(meta=meta, tape=tape)
         runtime = SimpleNamespace(
             record=record,
-            model="xai/grok-2",
+            model="grok-4.7",
             profile="default",
             provider=None,  # no provider client → forces label via registry only
             estimate_context_tokens=lambda: 0,
         )
 
         data = build_status_data(runtime)  # type: ignore[arg-type]
-        # The statusbar would render "(xai) xai/grok-2" — the label
-        # comes from the snapshot's provider_kind, no manual wiring.
+        # The statusbar would render "(xai) grok-4.7" — the label
+        # comes from the data's provider_kind, no manual wiring.
         assert data.provider_label == "xai"
-        assert data.model == "xai/grok-2"
+        assert data.model == "grok-4.7"
 
     def test_glm_override_label_still_wins(self) -> None:
         from pathlib import Path

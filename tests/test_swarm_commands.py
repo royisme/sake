@@ -9,13 +9,22 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
 from sake.agent.harness import auto_deny
 from sake.agent.loop import LoopConfig
 from sake.agent.loop.types import RetryConfig
-from sake.agent.tools import ToolDefinition
+from sake.agent.runtime.types import ToolPolicyRequest
+from sake.agent.tools import ToolDefinition, ToolPermission, ToolSideEffect
 from sake.app.build import build_app_runtime
 from sake.app.commands import SlashCommandRouter
+from sake.app.commands.effects import (
+    ForkSessionEffect,
+    NewSessionEffect,
+    apply_headless_effect,
+)
+from sake.app.commands.types import CommandResult
+from sake.app.permission_mode import PermissionMode, shared_permission_mode
 from sake.app.swarm_builder import binding_for
 from sake.host import AgentHost, HostConfig
 from sake.profile import AgentProfile
@@ -34,6 +43,10 @@ from sake.swarm.tools import SWARM_TOOL_NAMES
 
 SWARM_TOOL_SET = frozenset(SWARM_TOOL_NAMES)
 BLOCKED = ("/new", "/clear", "/fork", "/profile qa", "/rewind 1")
+
+
+class _NoArgs(BaseModel):
+    pass
 
 
 class _Provider:
@@ -169,6 +182,97 @@ async def test_swarm_mounts_tools_without_a_profile_allowlist(
         assert harness.swarm_tools() == set(SWARM_TOOL_SET)
         assert "bash" in harness.tool_names()
         assert "Swarm mode" in harness.coordinator.session.config.system_prompt
+    finally:
+        await harness.close()
+
+
+async def test_worker_follows_every_runtime_that_shares_the_owner_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    harness = await _start(tmp_path, tools=None)
+    chat = harness.coordinator
+    try:
+        apply_headless_effect(
+            chat, harness.host, CommandResult("", effect=NewSessionEffect())
+        )
+        new_id = chat.record.meta.id
+        assert harness.host.get_session(new_id) is not chat
+        await SlashCommandRouter(
+            chat, auto_deny, host=harness.host, active_session_id=new_id
+        ).run("/swarm ship it")
+        service = _binding(chat).service
+        member = await service.add("w1", "work")
+        worker = harness.host.get_session(member.session_id)
+        assert worker is not None
+
+        request = ToolPolicyRequest(
+            tool_call_id="c1",
+            tool_name="write",
+            side_effect=ToolSideEffect.WRITE,
+            permission=ToolPermission.WRITE_WORKSPACE,
+            arguments=_NoArgs(),
+            workspace=harness.workspace,
+        )
+
+        async def worker_reason() -> str:
+            return (await worker.session.executor.policy(request)).reason
+
+        chat.set_permission_mode(PermissionMode.PLAN)
+        assert "plan mode" in await worker_reason()
+
+        # Either runtime can switch, even to the mode it already shows.
+        cached = harness.host.get_session(new_id)
+        assert cached is not None
+        chat.set_permission_mode(PermissionMode.ASK)
+        assert "plan mode" not in await worker_reason()
+        cached.set_permission_mode(PermissionMode.PLAN)
+        chat.set_permission_mode(PermissionMode.ASK)
+        assert "plan mode" not in await worker_reason()
+        chat.set_permission_mode(PermissionMode.ACCEPT_EDITS)
+        assert (await worker.session.executor.policy(request)).allowed
+
+        # With the cached copy evicted, the chat's own runtime still counts, and
+        # opening the session again joins the chat's tape.
+        harness.host._sessions.pop(new_id)
+        chat.set_permission_mode(PermissionMode.PLAN)
+        assert "plan mode" in await worker_reason()
+        reopened = harness.host.open_session(new_id)
+        assert reopened is not chat
+        assert reopened.record.tape is chat.record.tape
+        assert reopened.permission_mode is PermissionMode.PLAN
+        chat.set_permission_mode(PermissionMode.ASK)
+        assert "plan mode" not in await worker_reason()
+
+        # Plan survives the eviction of the runtime that chose it.
+        chat.set_permission_mode(PermissionMode.PLAN)
+        harness.host._sessions.pop(harness.session_id)
+        assert "plan mode" in await worker_reason()
+
+        # A grant that was not restored on reopen is not passed on to workers.
+        reopened.set_permission_mode(PermissionMode.ACCEPT_EDITS)
+        reopened.reset_permission_mode()
+        assert reopened.permission_mode is PermissionMode.AUTO
+        assert shared_permission_mode([reopened]) is PermissionMode.ASK
+        assert shared_permission_mode([]) is PermissionMode.ASK
+    finally:
+        await harness.close()
+
+
+async def test_headless_fork_shares_one_tape_with_the_cached_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    harness = await _start(tmp_path)
+    chat = harness.coordinator
+    try:
+        chat.session.tape.append_user("hello")
+        apply_headless_effect(
+            chat, harness.host, CommandResult("", effect=ForkSessionEffect())
+        )
+        cached = harness.host.get_session(chat.record.meta.id)
+        assert cached is not None and cached is not chat
+        assert cached.record.tape is chat.record.tape
     finally:
         await harness.close()
 
@@ -462,7 +566,7 @@ async def test_session_commands_refuse_while_a_swarm_is_active(
 
 
 def _server(harness: _Harness) -> SessionManager:
-    async def dispatch(runtime: Any, text: str) -> Any:
+    async def dispatch(runtime: Any, text: str, _host: Any) -> Any:
         return await SlashCommandRouter(
             runtime,
             auto_deny,

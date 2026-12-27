@@ -12,6 +12,7 @@ command/agent-result rendering to Envelope objects; the host owns the loaded
 sessions and one TurnManager per session. See ``docs/design/agent-host.md``.
 """
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,7 @@ from sake.agent.harness import (
     auto_deny,
 )
 from sake.agent.loop import LoopResult
+from sake.agent.runtime.events import RuntimeEvent
 from sake.agent.runtime.stream import StreamSink
 from sake.host import AgentHost, HostConfig, HostTurnContext, HostTurnResult
 from sake.host.scheduler import (
@@ -49,7 +51,7 @@ from sake.swarm.tools import SLASH_READONLY_SUBCOMMANDS
 SessionFactory = Callable[..., AgentSession]
 # (runtime, text) -> command result; CommandResult lives in sake.app.commands and
 # is duck-typed (.message/.prompt/.should_quit), so the server never imports it.
-CommandDispatcher = Callable[[AgentSession, str], Awaitable[Any]]
+CommandDispatcher = Callable[[AgentSession, str, AgentHost], Awaitable[Any]]
 
 __all__ = [
     "AgentProfile",
@@ -187,6 +189,7 @@ class SessionManager:
         envelope: Envelope,
         *,
         stream_sink: StreamSink | None = None,
+        on_runtime_event: Callable[[RuntimeEvent], Awaitable[None]] | None = None,
     ) -> SessionTurnResult:
         """Run one inbound envelope through command or agent-turn handling."""
         session_id = self.resolve_session(envelope)
@@ -232,7 +235,16 @@ class SessionManager:
                 return HostTurnResult(
                     command_result=SessionTurnResult(admission, []),
                 )
-            turn_result = await self._process(runtime, routed, admission)
+            unsubscribe = (
+                runtime.session.bus.subscribe(on_runtime_event, event_type=RuntimeEvent)
+                if on_runtime_event is not None
+                else None
+            )
+            try:
+                turn_result = await self._process(runtime, routed, admission)
+            finally:
+                if unsubscribe is not None:
+                    unsubscribe()
             return HostTurnResult(
                 loop_result=turn_result.loop_result,
                 command_result=turn_result,
@@ -245,7 +257,16 @@ class SessionManager:
             stream_sink=stream_sink,
             source=routed.source,
         )
-        hosted = await submission.wait()
+        try:
+            hosted = await submission.wait()
+        except asyncio.CancelledError:
+            cur = asyncio.current_task()
+            if cur is not None and cur.cancelling() > 0:
+                raise
+            return SessionTurnResult(
+                TurnAdmission(session_id, AdmissionDecision.PROCESS),
+                render_text(routed, "Turn cancelled.", kind="info"),
+            )
         # The PROCESS turn's SessionTurnResult was carried in command_result; a
         # busy turn returns None (acknowledged, no processing turn to await).
         if hosted is None:
@@ -279,7 +300,7 @@ class SessionManager:
             raise ValueError(
                 "command_dispatcher is required; inject one from the composition root"
             )
-        return await self._command_dispatcher(runtime, text)
+        return await self._command_dispatcher(runtime, text, self.host)
 
     async def _process(
         self,

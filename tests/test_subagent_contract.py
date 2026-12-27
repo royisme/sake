@@ -9,6 +9,7 @@ import pytest
 from sake.agent.harness import Goal
 from sake.agent.loop import LoopConfig
 from sake.agent.runtime.events import BeforeToolCall
+from sake.agent.runtime.roots import PathAction
 from sake.agent.tools.policy import PolicyDecision
 from sake.app.build import build_app_runtime
 from sake.profile import AgentProfile
@@ -247,3 +248,46 @@ async def test_child_empty_allowlist_stays_empty(tmp_path, monkeypatch):
     result = await _spawn(runtime, "empty")
     assert result.results[0].status == "ok"
     assert not provider.calls[0]["kwargs"].get("tools")
+
+
+async def test_subagent_cannot_read_parent_add_dir_grant(tmp_path, monkeypatch):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("TOP_SECRET_VALUE\n", encoding="utf-8")
+    provider = FakeProvider(
+        [
+            _tool_response(_tool_call("r1", "read", json.dumps({"path": str(secret)}))),
+            _response("child done"),
+        ]
+    )
+    runtime = _runtime(
+        workspace,
+        monkeypatch,
+        provider,
+        trusted=True,
+        interactive=True,
+        add_dirs=[outside],
+    )
+    assert (
+        runtime.session.config.roots.check(str(secret), action=PathAction.READ)
+        == secret.resolve()
+    )
+
+    result = await _spawn(runtime)
+
+    assert result.results[0].status == "ok"
+    assert result.results[0].content == "child done"
+    tool_messages = [
+        message
+        for message in provider.calls[1]["messages"]
+        if message.role == Role.TOOL
+    ]
+    assert any(
+        "path_escapes_workspace" in (message.content or "") for message in tool_messages
+    )
+    assert all(
+        "TOP_SECRET_VALUE" not in (message.content or "") for message in tool_messages
+    )

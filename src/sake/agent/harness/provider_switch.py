@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from sake.agent.harness.run_state import RunState
 from sake.agent.loop import TurnSnapshot
@@ -31,7 +31,7 @@ class ProviderSwitchHost(Protocol):
     model: str | None
     record: SessionRecord
     run_state: RunState
-    _pending_provider_switch: Any | None
+    _pending_provider_switch: PendingProviderSwitch | None
 
     @property
     def session(self) -> Any: ...
@@ -103,10 +103,14 @@ async def prepare_next_turn(
         status="applied",
         turn=turn,
     )
+    managed: ProviderClient = pending.provider
+    with_no_sdk_retries = getattr(managed, "with_no_sdk_retries", None)
+    if callable(with_no_sdk_retries):
+        managed = cast(ProviderClient, with_no_sdk_retries())
     return TurnSnapshot(
         model=owner.model,
         stream=snapshot.stream,
-        create_completion=pending.provider.create_chat_completion,
-        stream_completion=pending.provider.stream_chat_completion,
+        create_completion=managed.create_chat_completion,
+        stream_completion=managed.stream_chat_completion,
         request_kwargs=owner._provider_request_kwargs(),
     )

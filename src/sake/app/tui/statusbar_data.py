@@ -52,6 +52,7 @@ class StatusBarData:
     run_state: str | None = None
     run_reason: str | None = None
     mode_badge: str | None = None
+    permission_mode: str | None = None
     turn_state: str = "idle"
     state_elapsed_s: float | None = None
     error_count: int = 0
@@ -98,6 +99,15 @@ def _runtime_mode_badge(runtime: Any, explicit: str | None) -> str | None:
     return "COMPOSE" if active else None
 
 
+def _runtime_permission_mode(runtime: Any) -> str | None:
+    fn = getattr(runtime, "get_effective_permission_mode", None)
+    if callable(fn):
+        val = fn()
+        return str(val) if val else None
+    raw = getattr(runtime, "effective_permission_mode", None)
+    return raw if isinstance(raw, str) and raw else None
+
+
 def build_status_data(
     runtime: AgentSession,
     *,
@@ -122,8 +132,8 @@ def build_status_data(
             round(min(ctx_used / ctx_window * 100, 999.9), 1) if ctx_window else None
         )
     else:
-        ctx_used = 0
-        ctx_pct = 0.0 if ctx_window is not None and ctx_window > 0 else None
+        ctx_used = None
+        ctx_pct = None
 
     usage = summarize_usage(tape, model=model)
 
@@ -167,6 +177,7 @@ def build_status_data(
         run_state=run_state,
         run_reason=run_reason,
         mode_badge=_runtime_mode_badge(runtime, mode_badge),
+        permission_mode=_runtime_permission_mode(runtime),
         turn_state=turn_state,
         state_elapsed_s=state_elapsed_s,
         error_count=error_count,

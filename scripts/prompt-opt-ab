@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+"""A/B evaluation harness for the sake prompt optimizer."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import re
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from sake import auth, config
+from sake.eval.checks import evaluate_checks, resolve_within
+from sake.eval.metrics import build_eval_report, diff_reports
+from sake.eval.models import CaseSummary, CaseTrialResult, EvalCase, EvalReport
+from sake.eval.runner import EvalRunner
+from sake.eval.suite import load_eval_suite
+from sake.provider import model_registry
+from sake.provider.client import ProviderClient
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EVAL_DIR = REPO_ROOT / "docs" / "evals" / "prompt-opt"
+RESULTS_DIR = EVAL_DIR / "results"
+ARM_FILES = {"a": "base.json", "f": "f.json", "c": "c.json", "g": "g.json"}
+PATH_EXT_RE = re.compile(
+    r"^(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\."
+    r"(?:py|md|json|jsonl|csv|yaml|yml|toml|txt|sh|sql)$"
+)
+BACKTICK_RE = re.compile(r"`([^`]+)`")
+TRIM_PUNCT = "\"'()[]{}<>,;:!?`"
+
+
+def _write_files(root: Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        target = resolve_within(root, rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+
+def _preserved_tokens(text: str) -> list[str]:
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for span in BACKTICK_RE.findall(text):
+        cleaned = span.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            tokens.append(cleaned)
+    for raw in text.split():
+        tok = raw.strip(TRIM_PUNCT)
+        if not tok or tok in seen:
+            continue
+        if ("/" in tok and not tok.startswith("http")) or PATH_EXT_RE.match(tok):
+            seen.add(tok)
+            tokens.append(tok)
+    return tokens
+
+
+def _parse_first_json(text: str) -> dict[str, Any] | None:
+    start = text.find("{")
+    if start == -1:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text, start)
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _append_tag(tags: list[str], tag: str) -> list[str]:
+    return tags if tag in tags else [*tags, tag]
+
+
+async def _validate_case(
+    case: EvalCase, ref_files: dict[str, str] | None
+) -> tuple[str, bool, str]:
+    if ref_files is None:
+        return case.id, False, "missing reference entry"
+    with tempfile.TemporaryDirectory(prefix="prompt-opt-val-") as tmp:
+        fix_dir, ref_dir = Path(tmp) / "fixture", Path(tmp) / "reference"
+        fix_dir.mkdir()
+        _write_files(fix_dir, case.fixture_files)
+        fix_res = await evaluate_checks(fix_dir, case.checks)
+        if not fix_res or all(fix_res.values()):
+            return case.id, False, f"fixture unexpectedly passed: {fix_res}"
+
+        ref_dir.mkdir()
+        _write_files(ref_dir, case.fixture_files)
+        _write_files(ref_dir, ref_files)
+        ref_res = await evaluate_checks(ref_dir, case.checks)
+        failed = [name for name, ok in ref_res.items() if not ok]
+        if failed:
+            return case.id, False, f"reference failed checks: {failed}"
+    return case.id, True, "ok"
+
+
+async def cmd_validate(args: argparse.Namespace) -> int:
+    suite = await load_eval_suite(Path(args.base))
+    reference: dict[str, dict[str, str]] = json.loads(
+        Path(args.reference).read_text(encoding="utf-8")
+    )
+    ok_all = True
+    for case in suite.cases:
+        cid, passed, detail = await _validate_case(case, reference.get(case.id))
+        print(f"[{'PASS' if passed else 'FAIL'}] {cid}: {detail}")
+        ok_all = ok_all and passed
+    verdict = "ALL PASSED" if ok_all else "FAILED"
+    print(f"Validated {len(suite.cases)} cases: {verdict}")
+    return 0 if ok_all else 1
+
+
+async def _rewrite_one(
+    sem: asyncio.Semaphore, case: EvalCase, system_prompt: str
+) -> tuple[EvalCase, dict[str, Any]]:
+    payload = f"<prompt>\n{case.prompt}\n</prompt>"
+    cmd = ["claude", "-p", "--model", "haiku", "--system-prompt", system_prompt]
+    async with sem:
+        with tempfile.TemporaryDirectory(prefix="prompt-opt-claude-") as empty_cwd:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                payload,
+                cwd=empty_cwd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, stderr_b = await proc.communicate()
+
+    stdout = stdout_b.decode("utf-8", "replace")
+    stderr = stderr_b.decode("utf-8", "replace")
+    parsed = _parse_first_json(stdout) if proc.returncode == 0 else None
+    required = _preserved_tokens(case.prompt)
+    missing: list[str] = []
+    outcome = "failed"
+    updated = case.model_copy(deep=True)
+
+    if parsed is not None:
+        status, rewritten = parsed.get("status"), parsed.get("prompt")
+        if status == "no_change":
+            outcome = "no_change"
+            updated.tags = _append_tag(updated.tags, "rewrite:no_change")
+        elif status == "rewrite" and isinstance(rewritten, str) and rewritten.strip():
+            missing = [tok for tok in required if tok not in rewritten]
+            if not missing:
+                outcome = "rewrite"
+                updated.prompt = rewritten.strip()
+            else:
+                updated.tags = _append_tag(updated.tags, "rewrite:failed")
+        else:
+            updated.tags = _append_tag(updated.tags, "rewrite:failed")
+    else:
+        updated.tags = _append_tag(updated.tags, "rewrite:failed")
+
+    record = {
+        "case_id": case.id,
+        "original_prompt": case.prompt,
+        "returncode": proc.returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "parsed": parsed,
+        "required_tokens": required,
+        "missing_tokens": missing,
+        "outcome": outcome,
+    }
+    return updated, record
+
+
+async def cmd_freeze(args: argparse.Namespace) -> int:
+    eval_dir = Path(args.dir)
+    base_suite = await load_eval_suite(eval_dir / "base.json")
+
+    if args.arm == "f":
+        principles = (eval_dir / "principles.md").read_text(encoding="utf-8")
+        f_cases: list[EvalCase] = []
+        for case in base_suite.cases:
+            copied = case.model_copy(deep=True)
+            copied.fixture_files["AGENTS.md"] = principles
+            f_cases.append(copied)
+        f_suite = base_suite.model_copy(
+            update={"name": f"{base_suite.name}-f", "cases": f_cases}
+        )
+        out_path = eval_dir / "f.json"
+        out_path.write_text(f_suite.model_dump_json(indent=2) + "\n", encoding="utf-8")
+        print(f"Wrote {out_path} ({len(f_cases)} cases)")
+        return 0
+
+    template_name = "template-g.md" if args.arm == "g" else "template.md"
+    template = (eval_dir / template_name).read_text(encoding="utf-8")
+    sys_prompt = template.replace("{corpus}", "(empty)")
+    sem = asyncio.Semaphore(max(1, args.concurrency))
+    results = await asyncio.gather(
+        *(_rewrite_one(sem, case, sys_prompt) for case in base_suite.cases)
+    )
+    c_cases = [case for case, _ in results]
+    raw_records = [rec for _, rec in results]
+    c_suite = base_suite.model_copy(
+        update={"name": f"{base_suite.name}-{args.arm}", "cases": c_cases}
+    )
+    c_path = eval_dir / f"{args.arm}.json"
+    rw_path = eval_dir / f"{args.arm}.rewrites.json"
+    c_path.write_text(c_suite.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    rw_path.write_text(json.dumps(raw_records, indent=2) + "\n", encoding="utf-8")
+    counts = Counter(rec["outcome"] for rec in raw_records)
+    print(f"Wrote {c_path} and {rw_path}: {dict(sorted(counts.items()))}")
+    return 0
+
+
+def _resolve_provider(model_spec: str) -> tuple[ProviderClient, str, str]:
+    profiles = config.load_auth().profiles
+    prefs = config.load_prefs()
+    if "@" in model_spec:
+        head, _, tail = model_spec.partition("@")
+        if head in profiles and tail:
+            profile_name, raw_model = head, tail
+        elif prefs.profile:
+            profile_name, raw_model = prefs.profile, model_spec
+        else:
+            raise ValueError(f"Unknown profile in model spec: {model_spec!r}")
+    elif prefs.profile:
+        profile_name, raw_model = prefs.profile, model_spec
+    else:
+        raise ValueError(
+            f"No default profile configured; pass <profile>@<model> for {model_spec!r}"
+        )
+    resolved = model_registry.resolve_alias(raw_model)
+    return auth.client_for_profile(profile_name, resolved), profile_name, resolved
+
+
+async def _init_scratch_repo(repo_dir: Path) -> None:
+    cmds = (
+        ("git", "init", "-b", "main"),
+        ("git", "config", "user.email", "eval@sake.local"),
+        ("git", "config", "user.name", "sake-eval"),
+        ("git", "commit", "--allow-empty", "-m", "init"),
+    )
+    for cmd in cmds:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=repo_dir,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, err = await proc.communicate()
+        if proc.returncode != 0:
+            msg = err.decode("utf-8", "replace")
+            raise RuntimeError(f"git failed ({' '.join(cmd)}): {msg}")
+
+
+async def cmd_run(args: argparse.Namespace) -> int:
+    eval_dir = Path(args.dir)
+    suite = await load_eval_suite(eval_dir / ARM_FILES[args.arm])
+
+    selected = suite.cases
+    if args.cases:
+        wanted = [cid.strip() for cid in args.cases.split(",") if cid.strip()]
+        by_id = {c.id: c for c in suite.cases}
+        missing = [cid for cid in wanted if cid not in by_id]
+        if missing:
+            raise SystemExit(f"Unknown case ids: {', '.join(missing)}")
+        selected = [by_id[cid] for cid in wanted]
+
+    provider, profile_name, resolved_model = _resolve_provider(args.model)
+    k = args.k
+    sem = asyncio.Semaphore(max(1, args.concurrency))
+
+    with tempfile.TemporaryDirectory(prefix="sake-prompt-opt-repo-") as scratch_tmp:
+        scratch_root = Path(scratch_tmp)
+        await _init_scratch_repo(scratch_root)
+        runner = EvalRunner(
+            project_root=scratch_root,
+            provider=provider,
+            model=resolved_model,
+            profile=profile_name,
+        )
+
+        async def _run_one(case: EvalCase) -> list[CaseTrialResult]:
+            async with sem:
+                return await runner.run_case(case, trials=k)
+
+        nested = await asyncio.gather(*(_run_one(case) for case in selected))
+
+    trials = [trial for group in nested for trial in group]
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", args.model).strip("_") or "model"
+    run_id = f"{args.arm}-{safe_model}-k{k}-{stamp}"
+    report = build_eval_report(
+        run_id=run_id,
+        suite=suite,
+        trials=trials,
+        model=resolved_model,
+        profile=profile_name,
+        k_values=tuple(sorted({1, k})),
+    )
+
+    out_dir = Path(args.results_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{run_id}.json"
+    out_path.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8")
+
+    passed = sum(1 for t in trials if t.passed)
+    print(f"Saved report: {out_path}")
+    print(
+        f"Arm={args.arm} model={profile_name}@{resolved_model} "
+        f"cases={len(selected)} k={k} passed={passed}/{len(trials)} "
+        f"pass_rate={report.overall_pass_rate:.1%} "
+        f"avg_steps={report.avg_steps:.2f} cost=${report.total_cost_usd:.4f}"
+    )
+    return 0
+
+
+def _tag_value(tags: list[str], prefix: str) -> str:
+    return next((t[len(prefix) :] for t in tags if t.startswith(prefix)), "unknown")
+
+
+def _fmt_ratio(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return "inf" if value == float("inf") else f"{value:.2f}x"
+
+
+def _ratio(candidate: float, baseline: float) -> float:
+    if baseline == 0.0:
+        return 1.0 if candidate == 0.0 else float("inf")
+    return candidate / baseline
+
+
+def _fmt_pct_delta(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:+.1%}"
+
+
+def _token_totals(report: EvalReport) -> int:
+    return sum(t.prompt_tokens + t.completion_tokens for t in report.trials)
+
+
+def _failure_mix(report: EvalReport) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for trial in report.trials:
+        for tag in trial.failure_tags:
+            counts[tag.kind.value] += 1
+    return counts
+
+
+def _md_table(
+    title: str, headers: list[str], rows: list[list[object]], *, left_cols: int = 1
+) -> list[str]:
+    align = ["---" if i < left_cols else "---:" for i in range(len(headers))]
+    out = [f"## {title}", "", "| " + " | ".join(headers) + " |"]
+    out.append("|" + "|".join(align) + "|")
+    out.extend("| " + " | ".join(str(cell) for cell in r) + " |" for r in rows)
+    out.append("")
+    return out
+
+
+def _group_rows(
+    groups: dict[str, list[tuple[CaseSummary, CaseSummary]]],
+) -> list[list[object]]:
+    rows: list[list[object]] = []
+    for name in sorted(groups):
+        pairs = groups[name]
+        br = sum(b.pass_rate for b, _ in pairs) / len(pairs)
+        cr = sum(c.pass_rate for _, c in pairs) / len(pairs)
+        rows.append([name, len(pairs), f"{br:.1%}", f"{cr:.1%}", f"{cr - br:+.1%}"])
+    return rows
+
+
+async def cmd_compare(args: argparse.Namespace) -> int:
+    b = EvalReport.model_validate_json(Path(args.baseline).read_text(encoding="utf-8"))
+    c = EvalReport.model_validate_json(Path(args.candidate).read_text(encoding="utf-8"))
+    diff = diff_reports(b, c)
+    meta: dict[str, tuple[str, str]] = {}
+    if Path(args.suite).exists():
+        suite = await load_eval_suite(Path(args.suite))
+        meta = {
+            x.id: (_tag_value(x.tags, "kind:"), _tag_value(x.tags, "size:"))
+            for x in suite.cases
+        }
+
+    b_tok, c_tok = _token_totals(b), _token_totals(c)
+    bp, cp = f"{b.overall_pass_rate:.1%}", f"{c.overall_pass_rate:.1%}"
+    overall: list[list[object]] = [
+        [
+            "Pass rate",
+            bp,
+            cp,
+            f"{c.overall_pass_rate - b.overall_pass_rate:+.1%}",
+        ]
+    ]
+    for k in sorted(set(b.overall_pass_at_k) | set(c.overall_pass_at_k), key=int):
+        bv, cv = b.overall_pass_at_k.get(k, 0.0), c.overall_pass_at_k.get(k, 0.0)
+        overall.append([f"pass@{k}", f"{bv:.1%}", f"{cv:.1%}", f"{cv - bv:+.1%}"])
+    bs_s, cs_s = f"{b.avg_steps:.2f}", f"{c.avg_steps:.2f}"
+    bc_s, cc_s = f"${b.total_cost_usd:.4f}", f"${c.total_cost_usd:.4f}"
+    be_s, ce_s = f"{b.tool_error_rate:.1%}", f"{c.tool_error_rate:.1%}"
+    overall += [
+        ["Avg steps", bs_s, cs_s, _fmt_ratio(_ratio(c.avg_steps, b.avg_steps))],
+        ["Total tokens", b_tok, c_tok, _fmt_ratio(_ratio(c_tok, b_tok))],
+        [
+            "Total cost (USD)",
+            bc_s,
+            cc_s,
+            _fmt_ratio(_ratio(c.total_cost_usd, b.total_cost_usd)),
+        ],
+        [
+            "Tool error rate",
+            be_s,
+            ce_s,
+            f"{c.tool_error_rate - b.tool_error_rate:+.1%}",
+        ],
+    ]
+
+    b_map = {s.case_id: s for s in b.case_summaries}
+    c_map = {s.case_id: s for s in c.case_summaries}
+    paired = [cid for cid in sorted(b_map) if cid in c_map]
+
+    lines = [f"# Prompt-Opt A/B Comparison: `{b.run_id}` vs `{c.run_id}`", ""]
+    oh = ["Metric", "Baseline", "Candidate", "Diff / Ratio"]
+    lines.extend(_md_table("Overall (All Cases)", oh, overall))
+    if paired:
+        matched_base = [b_map[cid] for cid in paired]
+        matched_cand = [c_map[cid] for cid in paired]
+        same_trials = all(b_map[cid].trials == c_map[cid].trials for cid in paired)
+
+        def _agg(
+            items: list[CaseSummary],
+            values: list[float],
+            *,
+            trial_weighted: bool = True,
+        ) -> float:
+            if trial_weighted and same_trials:
+                trials = sum(s.trials for s in items)
+                if not trials:
+                    return 0.0
+                return (
+                    sum(
+                        value * s.trials for value, s in zip(values, items, strict=True)
+                    )
+                    / trials
+                )
+            return sum(values) / len(values)
+
+        def _tool_error_rate(items: list[CaseSummary]) -> float:
+            calls = sum(s.tool_calls for s in items)
+            return sum(s.tool_errors for s in items) / calls if calls else 0.0
+
+        base_pass_rate = _agg(
+            matched_base,
+            [s.pass_rate for s in matched_base],
+            trial_weighted=False,
+        )
+        cand_pass_rate = _agg(
+            matched_cand,
+            [s.pass_rate for s in matched_cand],
+            trial_weighted=False,
+        )
+        matched_rows: list[list[object]] = [
+            [
+                "Pass rate",
+                f"{base_pass_rate:.1%}",
+                f"{cand_pass_rate:.1%}",
+                _fmt_pct_delta(diff.pass_rate_delta),
+            ],
+            [
+                "Avg steps",
+                f"{_agg(matched_base, [s.avg_steps for s in matched_base]):.2f}",
+                f"{_agg(matched_cand, [s.avg_steps for s in matched_cand]):.2f}",
+                _fmt_ratio(diff.avg_steps_ratio),
+            ],
+            [
+                "Avg cost (USD)",
+                f"${_agg(matched_base, [s.avg_cost_usd for s in matched_base]):.4f}",
+                f"${_agg(matched_cand, [s.avg_cost_usd for s in matched_cand]):.4f}",
+                _fmt_ratio(diff.cost_ratio),
+            ],
+            [
+                "Tool error rate",
+                f"{_tool_error_rate(matched_base):.1%}",
+                f"{_tool_error_rate(matched_cand):.1%}",
+                _fmt_pct_delta(diff.tool_error_rate_delta),
+            ],
+        ]
+        lines.extend(
+            _md_table(f"Matched Comparison (n={len(paired)})", oh, matched_rows)
+        )
+    else:
+        lines.extend(
+            [
+                "## Matched Comparison",
+                "",
+                "No matched cases; comparison unavailable.",
+                "",
+            ]
+        )
+    for label, items in (
+        ("Improved cases", diff.improved_cases),
+        ("Golden regressions", diff.golden_regressions),
+        ("Holdout regressions", diff.holdout_regressions),
+    ):
+        lines.append(f"- {label} ({len(items)}): {', '.join(items) or 'none'}")
+    lines.append("")
+
+    b_fail, c_fail = _failure_mix(b), _failure_mix(c)
+    if b_fail or c_fail:
+        fail_rows = [
+            [k, b_fail[k], c_fail[k], f"{c_fail[k] - b_fail[k]:+d}"]
+            for k in sorted(set(b_fail) | set(c_fail))
+        ]
+        fh = ["FailureKind", "Baseline", "Candidate", "Delta"]
+        lines.extend(_md_table("FailureKind Mix", fh, fail_rows))
+
+    by_kind: dict[str, list[tuple[CaseSummary, CaseSummary]]] = defaultdict(list)
+    by_size: dict[str, list[tuple[CaseSummary, CaseSummary]]] = defaultdict(list)
+    for cid in paired:
+        kind, size = meta.get(cid, ("unknown", "unknown"))
+        by_kind[kind].append((b_map[cid], c_map[cid]))
+        by_size[size].append((b_map[cid], c_map[cid]))
+
+    if paired:
+        gh = ["Cases", "Baseline", "Candidate", "Delta"]
+        lines.extend(_md_table("By kind", ["Kind", *gh], _group_rows(by_kind)))
+        lines.extend(_md_table("By size", ["Size", *gh], _group_rows(by_size)))
+        case_rows: list[list[object]] = []
+        for cid in paired:
+            bs, cs = b_map[cid], c_map[cid]
+            kind, size = meta.get(cid, ("unknown", "unknown"))
+            b_cell = f"{bs.passed_trials}/{bs.trials} ({bs.pass_rate:.0%})"
+            c_cell = f"{cs.passed_trials}/{cs.trials} ({cs.pass_rate:.0%})"
+            d_cell = f"{cs.pass_rate - bs.pass_rate:+.0%}"
+            s_cell = f"{bs.avg_steps:.1f}->{cs.avg_steps:.1f}"
+            case_rows.append([cid, kind, size, b_cell, c_cell, d_cell, s_cell])
+        hdrs = ["Case", "Kind", "Size", "Baseline", "Candidate", "Delta", "Steps"]
+        lines.extend(_md_table("Per-Case Paired Results", hdrs, case_rows, left_cols=3))
+
+    print("\n".join(lines).rstrip())
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="prompt-opt-ab")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_val = sub.add_parser("validate", help="Check fixtures fail and references pass.")
+    p_val.add_argument("--base", default=str(EVAL_DIR / "base.json"))
+    p_val.add_argument("--reference", default=str(EVAL_DIR / "reference.json"))
+
+    p_frz = sub.add_parser("freeze", help="Generate frozen arm suite JSONs.")
+    p_frz.add_argument("--arm", choices=("c", "f", "g"), required=True)
+    p_frz.add_argument("--dir", default=str(EVAL_DIR))
+    p_frz.add_argument("--concurrency", type=int, default=4)
+
+    p_run = sub.add_parser("run", help="Run an arm in a scratch git repo.")
+    p_run.add_argument("--arm", choices=("a", "f", "c", "g"), required=True)
+    p_run.add_argument("--model", required=True)
+    p_run.add_argument("--k", type=int, required=True)
+    p_run.add_argument("--concurrency", type=int, default=4)
+    p_run.add_argument("--cases", default=None)
+    p_run.add_argument("--dir", default=str(EVAL_DIR))
+    p_run.add_argument("--results-dir", default=str(RESULTS_DIR))
+
+    p_cmp = sub.add_parser("compare", help="Compare two EvalReport JSONs as markdown.")
+    p_cmp.add_argument("baseline")
+    p_cmp.add_argument("candidate")
+    p_cmp.add_argument("--suite", default=str(EVAL_DIR / "base.json"))
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    handlers = {
+        "validate": cmd_validate,
+        "freeze": cmd_freeze,
+        "run": cmd_run,
+        "compare": cmd_compare,
+    }
+    return asyncio.run(handlers[args.command](args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

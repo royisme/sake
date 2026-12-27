@@ -1,10 +1,5 @@
-"""Task-tree sidebar panel."""
+"""Run-summary text for the sidebar."""
 
-from textual.app import ComposeResult
-from textual.containers import Vertical
-from textual.widgets import Static
-
-from sake.app.tui.blocks import TaskTree
 from sake.host import HostRunSnapshot, HostRunStatus
 from sake.host.state import HostReason
 
@@ -38,11 +33,3 @@ def render_run_summary(snapshot: HostRunSnapshot) -> str:
     if snapshot.reason:
         parts.append(snapshot.reason)
     return " · ".join(parts)
-
-
-class SidebarView(Vertical):
-    """Right sidebar containing the current task tree panel."""
-
-    def compose(self) -> ComposeResult:
-        yield Static("", id="run-summary")
-        yield TaskTree("", id="task-tree")

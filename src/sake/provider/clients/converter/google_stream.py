@@ -10,6 +10,8 @@ from typing import Any
 from google.genai import types as gtypes
 
 from sake.provider.clients.converter.stream_partial import StreamPartial
+from sake.provider.exceptions import APIConnectionError, ErrorClass
+from sake.provider.streaming import is_real_reason
 from sake.provider.types.completion_response import CompletionResponse
 from sake.provider.types.stream import StreamEvent
 
@@ -25,6 +27,7 @@ class GoogleStreamAccumulator:
         partial_state = StreamPartial()
         tool_call_acc = partial_state.tool_call_acc
         finish_reason: Any = None
+        served_model: str | None = None
         usage_metadata: Any = None
         text_open = False
         text_content_index: int | None = None
@@ -35,12 +38,22 @@ class GoogleStreamAccumulator:
         yield StreamEvent(type="stream_start", partial=partial_state.snapshot())
 
         async for chunk in vendor_stream:
-            usage_metadata = getattr(chunk, "usage_metadata", usage_metadata)
+            if served_model is None:
+                served_model = getattr(chunk, "model_version", None) or None
+            chunk_usage = getattr(chunk, "usage_metadata", None)
+            if chunk_usage is not None:
+                usage_metadata = chunk_usage
+            if finish_reason is not None:
+                continue
+            feedback = getattr(chunk, "prompt_feedback", None)
+            if is_real_reason(getattr(feedback, "block_reason", None)):
+                finish_reason = gtypes.FinishReason.SAFETY
+                continue
             candidates = getattr(chunk, "candidates", None) or []
             if not candidates:
                 continue
             candidate = candidates[0]
-            if getattr(candidate, "finish_reason", None) is not None:
+            if is_real_reason(getattr(candidate, "finish_reason", None)):
                 finish_reason = candidate.finish_reason
 
             parts = getattr(getattr(candidate, "content", None), "parts", None) or []
@@ -119,6 +132,12 @@ class GoogleStreamAccumulator:
                     ):
                         yield event
 
+        if finish_reason is None:
+            raise APIConnectionError(
+                "Google stream ended without finish_reason",
+                error_class=ErrorClass.TRANSIENT,
+            )
+
         final_partial = partial_state.snapshot()
         if text_open:
             yield StreamEvent(
@@ -140,10 +159,11 @@ class GoogleStreamAccumulator:
                         content=SimpleNamespace(
                             parts=self._stream_response_parts(partial_state)
                         ),
-                        finish_reason=finish_reason or gtypes.FinishReason.STOP,
+                        finish_reason=finish_reason,
                     )
                 ],
-                usage_metadata=usage_metadata or SimpleNamespace(),
+                usage_metadata=usage_metadata,
+                model_version=served_model,
             )
         )
         yield StreamEvent(

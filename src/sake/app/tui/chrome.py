@@ -1,300 +1,73 @@
 """TUI chrome helpers: CSS, welcome banner, status widgets, and exit copy."""
 
+import contextlib
 from typing import Any
 
-from textual.containers import Vertical, VerticalScroll
+from textual.containers import VerticalScroll
+from textual.css.query import NoMatches
 from textual.widgets import Static
 
-from sake.app.tui.blocks import TaskTree, WelcomeBox
-from sake.app.tui.motion.welcome import (
-    SakeMode,
-    settled_welcome,
-    welcome_sequence,
-)
-from sake.app.tui.theme import theme_for_app
+from sake.app.tui import welcome_view
+from sake.app.tui.blocks import WelcomeBox
+from sake.app.tui.key_hints import SHORTCUTS_HELP
+from sake.app.tui.motion.welcome import SakeMode
+from sake.app.tui.styles import APP_CSS
+from sake.app.tui.views.dock import DockView
 from sake.app.tui.views.sidebar.task import render_run_summary, run_summary_wanted
+from sake.app.tui.views.sidebar.workspace import WorkspaceSidebar
 from sake.app.welcome import goodbye_banner
 
 NARROW_WIDTH = 80
 
-APP_CSS = """
-#session-bar {
-    height: 1;
-    background: $panel;
-    padding: 0 2;
-}
 
-#transcript {
-    height: 1fr;
-    padding: 1 3 0 2;
-    background: $background;
-}
+def _refocus_input_after_modal(root: Any) -> None:
+    with contextlib.suppress(NoMatches, Exception):
+        root.query_one("#dock", DockView).focus_input()
 
-#body {
-    height: 1fr;
-}
 
-#main-col {
-    width: 1fr;
-    height: 1fr;
-}
+def show_shortcuts_help(app: Any) -> None:
+    """Open the shortcuts modal screen, or append help text on stub apps."""
+    root = getattr(app, "app", app)
+    push_screen = getattr(root, "push_screen", None)
+    screen_stack = getattr(root, "screen_stack", None)
+    if callable(push_screen) and isinstance(screen_stack, list):
+        from sake.app.tui.screens.modals.shortcuts import ShortcutsModal
 
-#sidebar {
-    width: auto;
-    min-width: 24;
-    height: 1fr;
-    display: none;
-    border-left: solid $primary;
-}
+        if len(screen_stack) > 1 or any(
+            isinstance(screen, ShortcutsModal) for screen in screen_stack
+        ):
+            return
+        push_screen(
+            ShortcutsModal(),
+            lambda _result=None: _refocus_input_after_modal(root),
+        )
+        return
+    coro = app._append_message("system", SHORTCUTS_HELP)
+    run_worker = getattr(app, "run_worker", None)
+    if callable(run_worker):
+        run_worker(coro, exclusive=False)
+    else:
+        coro.close()
 
-MessageView {
-    margin-bottom: 1;
-}
 
-MessageView.user {
-    background: $boost;
-    color: $foreground;
-    padding: 0 2;
-    margin: 0 0 1 2;
-    border: none;
-}
+__all__ = [
+    "APP_CSS",
+    "CTRL_C_INTERRUPT_WINDOW",
+    "NARROW_WIDTH",
+    "anchor_transcript",
+    "clear_welcome",
+    "goodbye_exit",
+    "goodbye_message",
+    "has_conversation_history",
+    "play_welcome",
+    "refresh_goal_bar",
+    "refresh_task_tree",
+    "refresh_welcome_banner",
+    "settle_welcome",
+    "show_shortcuts_help",
+    "show_welcome_banner",
+]
 
-MessageView.system {
-    color: $text-muted;
-    border-left: tall $border;
-    padding: 0 1;
-    margin: 0 0 1 2;
-}
-
-AssistantMessageView {
-    max-width: 100;
-    margin: 1 0 1 2;
-    padding: 0;
-}
-
-.role-tag {
-    text-style: bold;
-    margin-top: 1;
-    padding: 0 1;
-}
-.role-tag.role-user {
-    color: $foreground;
-}
-.role-tag.role-assistant {
-    color: $secondary;
-}
-.role-tag.role-system {
-    color: $text-muted;
-}
-#transcript > .role-tag:first-child {
-    margin-top: 0;
-}
-
-TurnDivider, TurnHeader {
-    height: auto;
-    padding: 0 1;
-}
-
-ThinkingBlock {
-    height: auto;
-    padding: 0 1;
-    margin-left: 2;
-}
-
-ThinkingBlock:focus {
-    background: $surface;
-}
-
-ActivityGroupView {
-    height: auto;
-    padding: 0 1;
-    margin: 0 0 0 2;
-}
-
-ActivityGroupView:focus {
-    background: $surface;
-}
-
-#context-warn {
-    display: none;
-    height: auto;
-    padding: 0 1;
-    margin: 0 2 0 2;
-    background: $warning 15%;
-}
-
-#dock {
-    height: auto;
-    max-height: 100%;
-}
-
-#turn-status {
-    height: 1;
-    padding: 0 2;
-}
-
-#welcome {
-    border: none;
-    background: transparent;
-    width: 100%;
-    height: 1fr;
-    content-align: center middle;
-    text-align: left;
-    padding: 1;
-}
-
-#attachment-bar {
-    height: auto;
-    margin: 0 1;
-    padding: 0 1;
-    display: none;
-    align: left middle;
-}
-
-.attachment-chip {
-    width: auto;
-    height: 1;
-    padding: 0 1;
-    margin-right: 1;
-    background: $panel;
-    color: $text;
-}
-
-.attachment-chip:hover {
-    background: $accent;
-    color: $text;
-}
-
-.attachment-hint {
-    width: auto;
-    height: 1;
-    color: $text-muted;
-}
-
-#input-bar {
-    height: auto;
-    border: round $border;
-    background: $surface;
-    margin: 0 2;
-    padding: 0 1;
-    align: left middle;
-}
-
-#input-bar:focus-within {
-    border: round $primary;
-}
-
-#input-bar.-busy {
-    border: round $border;
-}
-
-#input-bar.-busy:focus-within {
-    border: round $secondary;
-}
-
-#prompt-caret {
-    width: 2;
-    color: $text-muted;
-    text-style: bold;
-    content-align: center middle;
-}
-
-#input-bar:focus-within #prompt-caret {
-    color: $primary;
-}
-
-#input-bar.-busy #prompt-caret {
-    color: $text-muted;
-}
-
-#input-bar.-busy:focus-within #prompt-caret {
-    color: $secondary;
-}
-
-#prompt-input {
-    border: none;
-    background: transparent;
-    height: 1;
-    padding: 0;
-    width: 1fr;
-}
-
-#prompt-input:focus {
-    border: none;
-    background: transparent;
-}
-
-#goal-bar {
-    height: auto;
-    color: $text-muted;
-    padding: 0 1;
-    display: none;
-}
-
-#task-tree {
-    height: auto;
-    color: $text-muted;
-    padding: 1;
-}
-
-#run-summary {
-    height: auto;
-    color: $text-muted;
-    padding: 1;
-    display: none;
-}
-
-#key-hints {
-    height: 1;
-    padding: 0 2;
-    color: $text-muted;
-}
-
-#status-line {
-    height: 1;
-    background: $panel;
-    color: $text-muted;
-    padding: 0 2;
-}
-
-Screen.-narrow #session-bar {
-    padding: 0 1;
-}
-
-Screen.-narrow #transcript {
-    padding: 0 1;
-}
-
-Screen.-narrow #welcome {
-    padding: 0;
-}
-
-Screen.-narrow #attachment-bar {
-    margin: 0;
-    padding: 0 1;
-}
-
-Screen.-narrow #input-bar {
-    margin: 0 1;
-    padding: 0 1;
-}
-
-Screen.-narrow #key-hints {
-    padding: 0 1;
-}
-
-Screen.-narrow #status-line {
-    padding: 0 1;
-}
-
-Screen.-narrow #context-warn {
-    margin: 0 1;
-}
-
-Screen.-narrow #sidebar {
-    display: none;
-}
-"""
 
 CTRL_C_INTERRUPT_WINDOW = 2.0
 
@@ -305,10 +78,6 @@ def has_conversation_history(runtime: Any) -> bool:
         entry.kind_value in ("user", "assistant")
         for entry in runtime.record.tape.lineage()
     )
-
-
-def _welcome_accent(app: Any) -> str:
-    return theme_for_app(app).get("agent_identity") or "cyan"
 
 
 def _is_narrow(app: Any, width: int | None = None) -> bool:
@@ -339,18 +108,10 @@ def play_welcome(
     width: int | None = None,
     height: int | None = None,
 ) -> None:
-    """Play the finite ``open`` (first-trust) or ``pour`` (returning) animation."""
-    root = getattr(app, "app", app)
-    root._welcome_mode = mode
-    resolved_w, resolved_h = _viewport_dims(app, width, height)
-    seq = welcome_sequence(
-        mode, accent=_welcome_accent(app), width=resolved_w, height=resolved_h
+    """Play the finite ``open`` (first-trust) or ``pour`` (returning) banner."""
+    welcome_view.play_welcome(
+        app, mode=mode, width=width, height=height, dims_fn=_viewport_dims
     )
-    box = app.query_one("#welcome", WelcomeBox)
-    if len(seq.frames) <= 1:
-        box.stop(seq.final_frame or (seq.frames[0] if seq.frames else ""))
-        return
-    box.start(seq)
 
 
 def show_welcome_banner(
@@ -360,18 +121,10 @@ def show_welcome_banner(
     width: int | None = None,
     height: int | None = None,
 ) -> None:
-    """Render the settled sake pixel emblem (or minimal wordmark on tiny screens)."""
-    root = getattr(app, "app", app)
-    resolved_mode: SakeMode = mode or getattr(root, "_welcome_mode", "pour")
-    root._welcome_mode = resolved_mode
-    resolved_w, resolved_h = _viewport_dims(app, width, height)
-    styled = settled_welcome(
-        resolved_mode,
-        accent=_welcome_accent(app),
-        width=resolved_w,
-        height=resolved_h,
+    """Render the settled sake welcome banner for the current viewport size."""
+    welcome_view.show_welcome_banner(
+        app, mode=mode, width=width, height=height, dims_fn=_viewport_dims
     )
-    app.query_one("#welcome", WelcomeBox).update(styled)
 
 
 def refresh_welcome_banner(
@@ -428,25 +181,38 @@ def refresh_goal_bar(app: Any) -> None:
 
 
 def refresh_task_tree(app: Any, *, width: int | None = None) -> None:
-    """Show the active run summary and task tree in the shared sidebar."""
-    sidebar = app.query_one("#sidebar", Vertical)
-    summary = app.query_one("#run-summary", Static)
-    tree = app.query_one("#task-tree", TaskTree)
+    """Update sidebar data without changing its visibility, page, or focus."""
+    try:
+        sidebar = app.query_one("#sidebar", WorkspaceSidebar)
+    except Exception:
+        return
+    root = getattr(app, "app", app)
+    sidebar.bind_session(getattr(root, "active_session_id", None))
+    resolved_width = width or getattr(getattr(root, "size", None), "width", 0) or 0
+    if resolved_width:
+        sidebar.apply_viewport_width(resolved_width)
     show_run = False
-    if app.host is not None and app.app.active_session_id is not None:
-        snapshot = app.host.snapshot(app.app.active_session_id)
+    run_summary = ""
+    host = getattr(app, "host", None)
+    active_session_id = getattr(root, "active_session_id", None)
+    if host is not None and active_session_id is not None:
+        snapshot = host.snapshot(active_session_id)
         show_run = run_summary_wanted(snapshot)
-        summary.update(render_run_summary(snapshot) if show_run else "")
-        summary.display = show_run
+        run_summary = render_run_summary(snapshot) if show_run else ""
     runtime = app.runtime
-    show_tasks = False
+    tasks: list[Any] = []
+    header = ""
+    children: list[str] = []
     if runtime is not None and not runtime.tasks.is_empty():
-        show_tasks = True
+        tasks = list(runtime.tasks.tasks)
         header, children = runtime.tasks.tree_lines()
-        tree.update_children(header, children)
-    else:
-        tree.update_children("", [])
-    sidebar.display = (show_run or show_tasks) and not _is_narrow(app, width)
+    sidebar.refresh_content(
+        tasks=tasks,
+        tree_header=header,
+        tree_children=children,
+        run_summary=run_summary,
+        show_run_summary=show_run,
+    )
 
 
 async def goodbye_exit(app: Any) -> None:

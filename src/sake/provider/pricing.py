@@ -28,7 +28,7 @@ class ModelRegistry(Protocol):
 
 
 class CostBreakdown(BaseModel):
-    """Per-call cost; cache writes are billed at the uncached input rate."""
+    """Per-call cost, split by token class."""
 
     model: str
     prompt_tokens: int
@@ -97,6 +97,11 @@ def _nested_int(fields: dict[str, Any], *keys: str) -> int:
     return 0
 
 
+def cache_write_rate(info: ModelInfo, input_rate: float) -> float:
+    """Anthropic bills a 5-minute cache write at 1.25x input; others at 1.0x."""
+    return input_rate * (1.25 if info.provider_kind == "anthropic" else 1.0)
+
+
 def compute_usage_cost(
     model: str | None,
     usage: Usage | dict[str, Any] | None,
@@ -122,7 +127,7 @@ def compute_usage_cost(
     cached_rate = _amount(info.cache_read_input_token_cost) or input_rate
     input_cost = uncached * input_rate
     cached_cost = cached * cached_rate
-    cache_write_cost = cache_write * input_rate
+    cache_write_cost = cache_write * cache_write_rate(info, input_rate)
     output_cost = completion * _amount(info.output_cost_per_token)
     return CostBreakdown(
         model=model or "",

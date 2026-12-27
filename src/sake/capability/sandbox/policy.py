@@ -65,9 +65,20 @@ class SandboxPolicy(BaseModel):
     writable_roots: tuple[Path, ...] = ()
     deny_read_paths: tuple[Path, ...] = ()
     allow_network: bool = False
+    allow_subprocess: bool = True
+    allowed_exec_paths: tuple[Path, ...] = ()
+    allow_read_paths: tuple[Path, ...] = ()
+    allow_read_files: tuple[Path, ...] = ()
     fail_closed: bool = True
 
-    @field_validator("workspace_root", "writable_roots", "deny_read_paths")
+    @field_validator(
+        "workspace_root",
+        "writable_roots",
+        "deny_read_paths",
+        "allowed_exec_paths",
+        "allow_read_paths",
+        "allow_read_files",
+    )
     @classmethod
     def _absolute(cls, value: Path | tuple[Path, ...]) -> Path | tuple[Path, ...]:
         paths = value if isinstance(value, tuple) else (value,)
@@ -90,6 +101,23 @@ class SandboxPolicy(BaseModel):
     @property
     def unreadable_roots(self) -> tuple[Path, ...]:
         return _canonical_roots(self.deny_read_paths)
+
+    @property
+    def readable_roots(self) -> tuple[Path, ...]:
+        return _canonical_roots(self.allow_read_paths)
+
+    @property
+    def readable_files(self) -> tuple[Path, ...]:
+        return _canonical_roots(self.allow_read_files)
+
+    @property
+    def executable_paths(self) -> tuple[Path, ...]:
+        paths: dict[str, Path] = {}
+        for path in self.allowed_exec_paths:
+            paths.setdefault(str(path), path)
+            real = os.path.realpath(path)
+            paths.setdefault(real, Path(real))
+        return tuple(paths.values())
 
 
 def _canonical_roots(paths: tuple[Path, ...]) -> tuple[Path, ...]:

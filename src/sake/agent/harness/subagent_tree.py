@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
@@ -93,6 +94,24 @@ class TreeWaitResult:
     timed_out: bool = False
 
 
+SubagentStatus = Literal["running", "done", "failed", "cancelled"]
+
+
+@dataclass(frozen=True)
+class SubagentSnapshot:
+    """Immutable observation of one registered sub-agent."""
+
+    child_id: str
+    parent_id: str | None
+    name: str | None
+    role: str | None
+    task: str | None
+    depth: int
+    status: SubagentStatus
+    started_at: float
+    finished_at: float | None
+
+
 @dataclass
 class _TreeNode:
     child_id: str
@@ -101,6 +120,11 @@ class _TreeNode:
     depth: int
     order: int
     done: bool = False
+    name: str | None = None
+    role: str | None = None
+    started_at: float = field(default_factory=time.monotonic)
+    finished_at: float | None = None
+    status: SubagentStatus = "running"
 
 
 @dataclass(frozen=True)
@@ -147,8 +171,31 @@ class SubagentTreeTracker:
             grouped.setdefault(node.parent_id, []).append(node.child_id)
         return {parent: tuple(ids) for parent, ids in grouped.items()}
 
+    def snapshots(self) -> tuple[SubagentSnapshot, ...]:
+        """Return every registered sub-agent in registration order."""
+        return tuple(
+            SubagentSnapshot(
+                child_id=node.child_id,
+                parent_id=node.parent_id,
+                name=node.name,
+                role=node.role,
+                task=node.task,
+                depth=node.depth,
+                status=node.status,
+                started_at=node.started_at,
+                finished_at=node.finished_at,
+            )
+            for node in sorted(self._nodes.values(), key=lambda n: n.order)
+        )
+
     def register(
-        self, child_id: str, *, parent_id: str | None = None, task: str | None = None
+        self,
+        child_id: str,
+        *,
+        parent_id: str | None = None,
+        task: str | None = None,
+        name: str | None = None,
+        role: str | None = None,
     ) -> int:
         """Register a sub-agent and return its delegation depth."""
         if child_id in self._nodes:
@@ -165,11 +212,22 @@ class SubagentTreeTracker:
             raise SubagentDepthExceeded(child_id, parent_id, depth, self.max_depth)
         self._next_order += 1
         self._nodes[child_id] = _TreeNode(
-            child_id, parent_id, task, depth, self._next_order
+            child_id,
+            parent_id,
+            task,
+            depth,
+            self._next_order,
+            name=name,
+            role=role,
         )
         return depth
 
-    def mark_done(self, child_id: str) -> None:
+    def mark_done(
+        self,
+        child_id: str,
+        *,
+        status: Literal["done", "failed", "cancelled"] = "done",
+    ) -> None:
         """Mark a sub-agent finished; idempotent, wakes tree waiters."""
         node = self._nodes.get(child_id)
         if node is None:
@@ -177,6 +235,8 @@ class SubagentTreeTracker:
         if node.done:
             return
         node.done = True
+        node.status = status
+        node.finished_at = time.monotonic()
         for waiter in self._waiters:
             waiter.set_result(None)
         self._waiters.clear()

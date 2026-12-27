@@ -1,11 +1,4 @@
-"""Tests for the bundled LiteLLM model snapshot (R1).
-
-Covers the on-disk artifact (size cap, schema sanity, presence of
-sake-relevant ids) and the sync script's pure helpers (deterministic
-filter + render). The end-to-end network path is not exercised here —
-``--check`` mode is the regression check for sync drift and is run as
-part of the dev workflow, not pytest.
-"""
+"""Tests for the bundled models.dev snapshot and its sync script helpers."""
 
 from __future__ import annotations
 
@@ -17,13 +10,27 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SNAPSHOT = REPO_ROOT / "src" / "sake" / "provider" / "model_data" / "litellm.json"
+SNAPSHOT = REPO_ROOT / "src" / "sake" / "provider" / "model_data" / "models_dev.json"
 SOURCE_MD = REPO_ROOT / "src" / "sake" / "provider" / "model_data" / "SOURCE.md"
 SCRIPT = REPO_ROOT / "scripts" / "sync_model_registry.py"
 
+KEEP_FIELDS = {
+    "context",
+    "output",
+    "efforts",
+    "vision",
+    "provider_kind",
+    "supports_function_calling",
+    "supports_response_schema",
+    "supports_reasoning",
+    "supports_prompt_caching",
+    "input_cost_per_token",
+    "output_cost_per_token",
+    "cache_read_input_token_cost",
+}
+
 
 def _load_script_module():
-    """Import ``scripts/sync_model_registry.py`` as a module for unit tests."""
     spec = importlib.util.spec_from_file_location("sync_model_registry", SCRIPT)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -43,195 +50,180 @@ def sync_module():
 
 
 class TestSnapshotArtifact:
-    """The on-disk JSON file the wheel ships."""
-
     def test_file_exists_and_parses(self) -> None:
         assert SNAPSHOT.is_file()
         data = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
         assert isinstance(data, dict)
 
-    def test_size_under_cap(self) -> None:
-        # Hard cap mirrors scripts/sync_model_registry.MAX_OUTPUT_BYTES;
-        # if the upstream balloons, the sync script bails — this catches
-        # the case where someone bypassed the script and committed a
-        # bloated file.
-        assert SNAPSHOT.stat().st_size < 200_000, (
-            "snapshot exceeds 200KB cap; tighten provider allowlist or "
-            "field set in scripts/sync_model_registry.py"
-        )
+    def test_size_under_cap(self, sync_module) -> None:
+        assert SNAPSHOT.stat().st_size < sync_module.MAX_OUTPUT_BYTES
 
     def test_entry_count_reasonable(self, snapshot: dict[str, object]) -> None:
-        # An empty snapshot indicates a filter regression (likely a typo
-        # in the provider allowlist). 100 is well below the ~430 we
-        # expect from the current allowlist; flag the regression cleanly
-        # without coupling the test to upstream's exact size.
-        assert len(snapshot) >= 100
+        assert len(snapshot) >= 400
 
-    def test_no_sample_spec(self, snapshot: dict[str, object]) -> None:
-        # The upstream file uses ``sample_spec`` as a schema doc, not a
-        # real model — the filter must drop it.
-        assert "sample_spec" not in snapshot
-
-    def test_every_entry_is_chat_mode(
+    def test_only_kept_fields_present(
         self, snapshot: dict[str, dict[str, object]]
     ) -> None:
         for model_id, entry in snapshot.items():
-            assert entry.get("mode") == "chat", f"{model_id} is not chat mode"
+            extras = set(entry) - KEEP_FIELDS
+            assert not extras, f"{model_id}: unexpected fields {extras}"
 
     def test_provider_allowlist_enforced(
         self, snapshot: dict[str, dict[str, object]], sync_module
     ) -> None:
+        allowed = set(sync_module.BARE_PROVIDERS) | set(sync_module.GATEWAY_PROVIDERS)
         for model_id, entry in snapshot.items():
-            provider = entry.get("litellm_provider")
-            assert provider in sync_module.PROVIDER_ALLOWLIST, (
-                f"{model_id}: provider {provider!r} not in allowlist"
-            )
+            assert entry.get("provider_kind") in allowed, model_id
 
-    def test_only_kept_fields_present(
-        self, snapshot: dict[str, dict[str, object]], sync_module
+    def test_first_party_and_gateway_raw_ids(
+        self, snapshot: dict[str, dict[str, object]]
+    ) -> None:
+        assert "claude-opus-4-8" in snapshot
+        assert "gemini-2.5-pro" in snapshot
+        # Gateway entries are keyed by the raw id the caller passes:
+        # OpenRouter's own "openai/gpt-4o" and Groq's bare id.
+        assert snapshot["openai/gpt-4o"]["provider_kind"] == "openrouter"
+        assert snapshot["llama-3.3-70b-versatile"]["provider_kind"] == "groq"
+        assert "openrouter/openai/gpt-4o" not in snapshot
+        assert "groq/llama-3.3-70b-versatile" not in snapshot
+
+    def test_only_tool_calling_chat_models_kept(
+        self, snapshot: dict[str, dict[str, object]]
     ) -> None:
         for model_id, entry in snapshot.items():
-            extras = set(entry) - sync_module.KEEP_FIELDS
-            assert not extras, f"{model_id}: unexpected fields {extras}"
-
-    def test_sake_referenced_models_present(self, snapshot: dict[str, object]) -> None:
-        # Drift guard: these are upstream ids that R3/R4 will resolve to
-        # against sake's registry. If upstream stops shipping one of
-        # them, we want a loud test failure, not a silent UNKNOWN
-        # regression downstream.
-        #
-        # Note (id mapping): LiteLLM uses provider-prefixed ids for
-        # non-OpenAI providers (e.g. ``gemini/gemini-2.5-flash``,
-        # ``anthropic/claude-opus-4-5``). sake's current registry uses
-        # bare ids (``gemini-2.5-flash``, ``claude-opus-4-8``). The
-        # override + alias layer landing in R3 is responsible for
-        # bridging the two id spaces; this test asserts the upstream
-        # half exists.
-        for model_id in (
-            "gpt-4o",
-            "gpt-4o-mini",
-            "gemini/gemini-2.5-flash",
-            "gemini/gemini-2.5-pro",
-        ):
-            assert model_id in snapshot, (
-                f"{model_id} dropped from upstream snapshot — re-pin or "
-                "extend the override layer"
-            )
+            assert entry.get("supports_function_calling") is True, model_id
 
     def test_gpt_4o_mini_shape(self, snapshot: dict[str, dict[str, object]]) -> None:
-        # Lock the shape we depend on for at least one well-known model.
         entry = snapshot["gpt-4o-mini"]
-        assert entry.get("max_input_tokens") == 128_000
-        assert entry.get("max_output_tokens") == 16_384
-        assert entry.get("litellm_provider") == "openai"
+        assert entry.get("context") == 128_000
+        assert entry.get("output") == 16_384
+        assert entry.get("provider_kind") == "openai"
         assert entry.get("supports_function_calling") is True
+        assert entry.get("vision") is True
+        assert entry.get("input_cost_per_token") == pytest.approx(1.5e-07)
+
+    def test_efforts_and_cost_conversion(
+        self, snapshot: dict[str, dict[str, object]]
+    ) -> None:
+        opus = snapshot["claude-opus-4-6"]
+        assert opus.get("efforts") == ["low", "medium", "high", "max"]
+        assert opus.get("input_cost_per_token") == pytest.approx(5e-06)
+        assert opus.get("cache_read_input_token_cost") == pytest.approx(5e-07)
+        assert opus.get("supports_prompt_caching") is True
+        assert "efforts" not in snapshot["gemini-2.5-pro"]
 
 
 class TestSourceMd:
-    """The provenance file alongside the snapshot."""
-
     def test_source_md_exists(self) -> None:
         assert SOURCE_MD.is_file()
 
-    def test_records_upstream_url(self) -> None:
+    def test_records_upstream_url_and_license(self) -> None:
         text = SOURCE_MD.read_text(encoding="utf-8")
-        assert "raw.githubusercontent.com/BerriAI/litellm" in text
-
-    def test_records_license(self) -> None:
-        text = SOURCE_MD.read_text(encoding="utf-8")
+        assert "models.dev/api.json" in text
         assert "MIT" in text
-
-    def test_records_filter_summary(self) -> None:
-        text = SOURCE_MD.read_text(encoding="utf-8")
-        assert "Filter:" in text
-        assert "mode=chat" in text
+        assert "Captured:" in text
 
 
-class TestFilterEntries:
-    """``filter_entries`` is the deterministic core of the sync script."""
+class TestFilterModelsDevEntries:
+    def test_gateway_raw_keying_and_tool_call_filter(self, sync_module) -> None:
+        raw = {
+            "anthropic": {
+                "models": {
+                    "claude-x": {
+                        "limit": {"context": 100, "output": 10},
+                        "tool_call": True,
+                        "structured_output": False,
+                        "reasoning": True,
+                        "modalities": {"input": ["text", "image"]},
+                        "cost": {"input": 1.5, "output": 7.5, "cache_read": 0.3},
+                        "reasoning_options": [
+                            {"type": "toggle"},
+                            {"type": "effort", "values": ["low", "high"]},
+                        ],
+                    }
+                }
+            },
+            "groq": {
+                "models": {
+                    "llama-y": {
+                        "limit": {"context": 200, "output": 20},
+                        "tool_call": False,
+                        "reasoning": False,
+                        "modalities": {"input": ["text"]},
+                        "cost": {"input": 0.59},
+                        "reasoning_options": [{"type": "budget_tokens", "min": 0}],
+                    }
+                }
+            },
+        }
+        out = sync_module.filter_models_dev_entries(raw)
+        assert set(out) == {"claude-x"}
+        claude = out["claude-x"]
+        assert claude["provider_kind"] == "anthropic"
+        assert claude["context"] == 100
+        assert claude["supports_function_calling"] is True
+        assert claude["supports_response_schema"] is False
+        assert claude["supports_reasoning"] is True
+        assert claude["supports_prompt_caching"] is True
+        assert claude["input_cost_per_token"] == pytest.approx(1.5e-06)
+        assert claude["cache_read_input_token_cost"] == pytest.approx(3e-07)
+        assert claude["vision"] is True
+        assert claude["efforts"] == ["low", "high"]
+        # The groq entry above has tool_call False, so it is filtered out
+        # (embeddings/TTS/image-style entries never reach the snapshot).
 
-    def test_drops_sample_spec(self, sync_module) -> None:
-        out = sync_module.filter_entries(
+    def test_gateway_keyed_by_raw_id_first_party_wins(self, sync_module) -> None:
+        raw = {
+            "anthropic": {
+                "models": {
+                    "shared": {"limit": {"context": 100}, "tool_call": True},
+                }
+            },
+            "openrouter": {
+                "models": {
+                    "shared": {"limit": {"context": 999}, "tool_call": True},
+                    "vendor/only-gateway": {
+                        "limit": {"context": 50},
+                        "tool_call": True,
+                    },
+                    "no-tools": {"limit": {"context": 10}, "tool_call": False},
+                }
+            },
+            "groq": {"models": {"llama-y": {"tool_call": True}}},
+        }
+        out = sync_module.filter_models_dev_entries(raw)
+        assert out["shared"]["provider_kind"] == "anthropic"
+        assert out["shared"]["context"] == 100
+        assert out["vendor/only-gateway"]["provider_kind"] == "openrouter"
+        assert out["llama-y"]["provider_kind"] == "groq"
+        assert "no-tools" not in out
+
+    def test_skips_missing_providers_and_broken_entries(self, sync_module) -> None:
+        out = sync_module.filter_models_dev_entries(
             {
-                "sample_spec": {"mode": "chat", "litellm_provider": "openai"},
-                "real": {"mode": "chat", "litellm_provider": "openai"},
-            }
-        )
-        assert "sample_spec" not in out
-        assert "real" in out
-
-    def test_drops_non_chat_modes(self, sync_module) -> None:
-        out = sync_module.filter_entries(
-            {
-                "embed": {"mode": "embedding", "litellm_provider": "openai"},
-                "img": {"mode": "image_generation", "litellm_provider": "openai"},
-                "chat": {"mode": "chat", "litellm_provider": "openai"},
-            }
-        )
-        assert list(out) == ["chat"]
-
-    def test_drops_unallowed_providers(self, sync_module) -> None:
-        out = sync_module.filter_entries(
-            {
-                "bedrock-thing": {"mode": "chat", "litellm_provider": "bedrock"},
-                "azure-thing": {"mode": "chat", "litellm_provider": "azure"},
-                "ok": {"mode": "chat", "litellm_provider": "openai"},
-            }
-        )
-        assert list(out) == ["ok"]
-
-    def test_strips_unwanted_fields(self, sync_module) -> None:
-        out = sync_module.filter_entries(
-            {
-                "m": {
-                    "mode": "chat",
-                    "litellm_provider": "openai",
-                    "max_input_tokens": 128_000,
-                    "supported_regions": ["us-west-2", "eu-west-1"],
-                    "vector_store_cost_per_gb_per_day": 0.0,
-                    "code_interpreter_cost_per_session": 0.0,
+                "anthropic": {
+                    "models": {
+                        "ok": {"limit": {"context": 1}, "tool_call": True},
+                        "bad": "x",
+                        "no-tool-flag": {"limit": {"context": 1}},
+                    }
                 },
-            }
-        )
-        kept = out["m"]
-        assert "max_input_tokens" in kept
-        assert "supported_regions" not in kept
-        assert "vector_store_cost_per_gb_per_day" not in kept
-        assert "code_interpreter_cost_per_session" not in kept
-
-    def test_skips_non_dict_entries(self, sync_module) -> None:
-        # Defensive: the upstream JSON is hand-edited and could contain
-        # garbage; the filter must not crash on a stray value.
-        out = sync_module.filter_entries(
-            {
-                "broken": "not a dict",
-                "ok": {"mode": "chat", "litellm_provider": "openai"},
+                "openai": {"models": "nope"},
             }
         )
         assert list(out) == ["ok"]
 
 
 class TestRenderDeterminism:
-    """Same input → byte-identical output. Required for clean PR diffs."""
-
-    def test_render_is_deterministic(self, sync_module) -> None:
+    def test_render_is_deterministic_and_compact(self, sync_module) -> None:
         sample = {
-            "z-model": {"litellm_provider": "openai", "max_input_tokens": 1},
-            "a-model": {"litellm_provider": "openai", "max_input_tokens": 2},
+            "z-model": {"provider_kind": "openai", "context": 1},
+            "a-model": {"provider_kind": "openai", "context": 2},
         }
-        first = sync_module.render_json(sample)
-        second = sync_module.render_json(sample)
+        first = sync_module.render_models_dev_json(sample)
+        second = sync_module.render_models_dev_json(sample)
         assert first == second
-
-    def test_render_sorts_keys(self, sync_module) -> None:
-        sample = {
-            "z-model": {"litellm_provider": "openai", "max_input_tokens": 1},
-            "a-model": {"litellm_provider": "openai", "max_input_tokens": 2},
-        }
-        text = sync_module.render_json(sample).decode("utf-8")
-        # ``a-model`` must appear before ``z-model``.
+        text = first.decode("utf-8")
         assert text.index('"a-model"') < text.index('"z-model"')
-
-    def test_render_ends_with_newline(self, sync_module) -> None:
-        sample = {"m": {"litellm_provider": "openai"}}
-        assert sync_module.render_json(sample).endswith(b"\n")
+        assert text.endswith("\n")
+        assert ": " not in text

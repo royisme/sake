@@ -91,11 +91,11 @@ class TestLoadBearingClauses:
     def test_tdd_no_production_code_without_failing_test(self, extracted_root) -> None:
         # TDD's value collapses if this clause goes soft.
         text = _read(extracted_root, "tdd")
-        assert "NO PRODUCTION CODE WITHOUT A FAILING TEST FIRST" in text
+        assert "Write a failing test before any production code" in text
 
     def test_verify_no_completion_without_evidence(self, extracted_root) -> None:
         text = _read(extracted_root, "verify")
-        assert "NO COMPLETION CLAIMS WITHOUT FRESH VERIFICATION EVIDENCE" in text
+        assert "Claim completion only with fresh verification evidence" in text
 
     def test_review_phase_two_downgrade_only(self, extracted_root) -> None:
         # The downgrade-only rule prevents reviewers from re-litigating
@@ -108,12 +108,12 @@ class TestLoadBearingClauses:
         assert "Phase 1" in text or "phase 1" in text
         assert "Phase 2" in text or "phase 2" in text
 
-    def test_ask_routes_through_tool(self, extracted_root) -> None:
-        # The whole point: never stop the loop with a natural-language
-        # question — the harness will hang.
+    def test_ask_hands_decision_to_user(self, extracted_root) -> None:
+        # sake has no question tool: the skill asks in the reply and ends
+        # the turn so the answer arrives as the next user message.
         text = _read(extracted_root, "ask")
-        assert "ask" in text.lower()
-        assert "hang" in text.lower() or "stop the loop" in text.lower()
+        assert "no question tool" in text
+        assert "end the turn" in text
 
     def test_plan_uses_claim_anchors(self, extracted_root) -> None:
         # Numbered claims `[Sn]` are how the reviewer traces coverage.

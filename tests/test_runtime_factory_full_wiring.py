@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -672,3 +673,26 @@ async def test_all_opt_in_switches_compose_end_to_end_in_agent_turn(
     assert plan_mode.status is PlanModeStatus.APPROVED
     system_prompts = [call[0].content for call in provider.calls]
     assert len(set(system_prompts)) == 1
+
+
+def test_attach_context_projection_fills_git_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(
+        ["git", "init", "-b", "feature/roots-ctx", str(repo)],
+        check=True,
+        capture_output=True,
+    )
+    runtime = build_coding_runtime(
+        CodingRuntimeSpec(
+            workspace=repo,
+            store=FileTapeStore(tmp_path / "sessions"),
+            enable_context_projection=True,
+        )
+    )
+    state = runtime.session.context_builder.runtime_state
+    assert state is not None
+    assert state.git_branch == "feature/roots-ctx"

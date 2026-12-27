@@ -709,3 +709,16 @@ def test_tool_call_view_css_uses_left_rail_and_interactive_states() -> None:
     assert "border-left: thick $error;" in css
     assert "ToolCallView:hover" in css
     assert "ToolCallView:focus" in css
+
+
+def test_run_code_effect_lines_show_only_possible_changes() -> None:
+    from sake.app.tui.tool_views.run_code import effect_lines
+
+    states = ["completed", "unknown", "denied"]
+    effects = [{"tool": "write", "target": f"{s}.py", "state": s} for s in states]
+    assert effect_lines({"codemode_effects": effects}) == [
+        "write completed.py · completed",
+        "write unknown.py · unknown",
+    ]
+    assert effect_lines({"codemode_effects": effects[:1] * 10})[-1] == "…2 more calls"
+    assert effect_lines({}) == []

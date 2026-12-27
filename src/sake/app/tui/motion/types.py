@@ -25,6 +25,36 @@ MotionKind = Literal[
     "cancelled",
 ]
 
+ShinobiState = Literal[
+    "think",
+    "generate",
+    "run",
+    "read",
+    "batch",
+    "terminal",
+    "wait",
+    "save",
+    "cmdDone",
+    "success",
+    "fail",
+    "rollback",
+]
+
+_KIND_TO_SHINOBI: dict[MotionKind, ShinobiState] = {
+    "idle": "think",
+    "model_wait": "think",
+    "model_stream": "generate",
+    "tool_wait": "run",
+    "bash": "run",
+    "read": "read",
+    "write": "run",
+    "edit": "run",
+    "approval": "wait",
+    "success": "success",
+    "error": "fail",
+    "cancelled": "fail",
+}
+
 
 @dataclass(frozen=True)
 class FrameSequence:
@@ -46,6 +76,27 @@ class WaitLineData:
     token_in: int | None = None
     token_out: int | None = None
     detail: str | None = None
+    shinobi_state: ShinobiState | None = None
+    right_summary: str | None = None
+    exit_code: int | None = None
+
+    @property
+    def resolved_shinobi_state(self) -> ShinobiState:
+        """Shinobi state for this data, derived from ``kind`` when unset."""
+        if self.shinobi_state is not None:
+            return self.shinobi_state
+        return _KIND_TO_SHINOBI[self.kind]
 
 
-__all__ = ["FrameSequence", "MotionKind", "WaitLineData"]
+def resolve_shinobi_state(data: WaitLineData) -> ShinobiState:
+    """Return the effective shinobi state for ``data``."""
+    return data.resolved_shinobi_state
+
+
+__all__ = [
+    "FrameSequence",
+    "MotionKind",
+    "ShinobiState",
+    "WaitLineData",
+    "resolve_shinobi_state",
+]

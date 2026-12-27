@@ -45,16 +45,13 @@ class SwarmToolContext:
     """One participant's immutable binding to its swarm service.
 
     ``member_name`` is the authenticated ``sender`` for every board action.
-    ``worker_ready(member_name, session_id)`` finalizes a freshly added worker
-    session and ``title_setter`` renames the swarm; both are injected by the
-    composition root.
+    ``title_setter`` renames the swarm; the composition root injects it.
     """
 
     service: SwarmService
     member_name: str
     role: Literal["coordinator", "worker"]
     models_report: Callable[[], str]
-    worker_ready: Callable[[str, str], None] | None = None
     title_setter: Callable[[str], str] | None = None
 
 
@@ -208,13 +205,8 @@ async def _do_add(args: _SwarmActionInput, context: SwarmToolContext) -> ToolOut
             requested_model=args.model,
             workspace=args.workspace,
         )
-        for member in members:
-            if context.worker_ready is not None:
-                context.worker_ready(member.name, member.session_id)
         return ToolOutput(content=_sharded_summary(members))
     member = await _spawn_one(name, brief, args, context)
-    if context.worker_ready is not None:
-        context.worker_ready(member.name, member.session_id)
     content = f"worker {member.name!r} added; its brief was posted to the board."
     if member.worktree_warning:
         content = f"{content}\nwarning: {member.worktree_warning}"

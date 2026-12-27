@@ -1,4 +1,7 @@
-"""Untaped single-shot side-channel LLM queries for harness and extension consumers."""
+"""Single-shot side-channel LLM queries for harness and extension consumers.
+
+The exchange never enters the conversation; only its usage is traced.
+"""
 
 from __future__ import annotations
 
@@ -7,9 +10,17 @@ import logging
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
-from sake.agent.harness.subagents import ModelSpecHost, resolve_model_spec
+from sake.agent.harness.subagents import (
+    ModelSpecHost,
+    resolve_model_spec,
+    spec_profile,
+)
+from sake.agent.runtime.aux_metering import metered, no_sdk_retries
+from sake.agent.runtime.nested import current_active_model_spec
+from sake.agent.tools.types import ToolExecutionError
 from sake.provider.exceptions import LlmError
-from sake.provider.types import ReasoningLevel, Role
+from sake.provider.model_registry import vision_support
+from sake.provider.types import ImageAttachment, Message, ReasoningLevel, Role
 from sake.roles import resolve_role_model
 
 logger = logging.getLogger(__name__)
@@ -92,7 +103,7 @@ async def side_query(
     allow_default_fallback: bool = False,
     caller: str = "extension",
 ) -> str | None:
-    """Run an untaped, single-shot completion against a role slot."""
+    """Run an unprojected, single-shot completion against a role slot."""
     if owner.provider is None:
         return None
     if (
@@ -103,6 +114,9 @@ async def side_query(
     ledger = _ledger_for(owner)
     try:
         client, model, _ = resolve_model_spec(owner, slot)
+        client = no_sdk_retries(client)
+        tape = getattr(getattr(owner, "session", None), "tape", None)
+        provider = spec_profile(owner, slot)
         async with asyncio.timeout(timeout_s):
             prompt_tokens = 0
             completion_tokens = 0
@@ -113,10 +127,17 @@ async def side_query(
                 request_kwargs = client.request_options(
                     reasoning=reasoning, max_tokens=max_tokens
                 )
-                response = await client.create_chat_completion(
-                    [{"role": Role.USER, "content": prompt}],
+                response = await metered(
+                    client.create_chat_completion(
+                        [{"role": Role.USER, "content": prompt}],
+                        model=model,
+                        **request_kwargs,
+                    ),
+                    tape,
+                    source="side_query",
+                    caller=caller,
                     model=model,
-                    **request_kwargs,
+                    provider=provider,
                 )
                 text = (
                     (response.choices[0].message.content or "")
@@ -130,11 +151,18 @@ async def side_query(
                     details = usage.prompt_tokens_details
                     cached_tokens = (details.cached_tokens or 0) if details else 0
             else:
-                text = await client.complete_simple(
-                    prompt,
+                text = await metered(
+                    client.complete_simple(
+                        prompt,
+                        model=model,
+                        reasoning=reasoning,
+                        max_tokens=max_tokens,
+                    ),
+                    tape,
+                    source="side_query",
+                    caller=caller,
                     model=model,
-                    reasoning=reasoning,
-                    max_tokens=max_tokens,
+                    provider=provider,
                 )
     except (LlmError, TimeoutError, RuntimeError, KeyError) as exc:
         if ledger is not None:
@@ -150,3 +178,87 @@ async def side_query(
             cached_tokens=cached_tokens,
         )
     return text.strip() or None
+
+
+async def ask_image_question(
+    owner: SideQueryHost,
+    image: ImageAttachment,
+    question: str,
+    *,
+    max_tokens: int = 1024,
+    timeout_s: float = 60.0,
+) -> str:
+    """Delegate an image ``?q=`` question to the ``vision`` role (or default model)."""
+    if owner.provider is None:
+        raise ToolExecutionError("No provider is configured to answer image questions.")
+    if resolve_role_model("vision", owner.role_models):
+        spec = "vision"
+    else:
+        spec = current_active_model_spec() or "default"
+    try:
+        client, model, _ = resolve_model_spec(owner, spec)
+    except (KeyError, ValueError, RuntimeError) as exc:
+        raise ToolExecutionError(
+            f"Cannot resolve vision model for '{spec}': {exc}"
+        ) from exc
+    if vision_support(model) is False:
+        raise ToolExecutionError(
+            f"Resolved model '{model}' does not support image input. "
+            "Configure a vision-capable model with `/roles vision <model>`."
+        )
+    client = no_sdk_retries(client)
+    tape = getattr(getattr(owner, "session", None), "tape", None)
+    provider = spec_profile(owner, spec)
+    ledger = _ledger_for(owner)
+    message = Message(role=Role.USER, content=question, images=[image])
+    try:
+        async with asyncio.timeout(timeout_s):
+            request_kwargs = (
+                client.request_options(
+                    reasoning=ReasoningLevel.NONE, max_tokens=max_tokens
+                )
+                if callable(getattr(client, "request_options", None))
+                else {}
+            )
+            response = await metered(
+                client.create_chat_completion(
+                    [message],
+                    model=model,
+                    **request_kwargs,
+                ),
+                tape,
+                source="side_query",
+                caller="read_image_question",
+                model=model,
+                provider=provider,
+            )
+            text = (
+                (response.choices[0].message.content or "").strip()
+                if response.choices
+                else ""
+            )
+            usage = response.usage
+            if ledger is not None:
+                details = usage.prompt_tokens_details if usage is not None else None
+                ledger.record(
+                    caller="read_image_question",
+                    ok=bool(text),
+                    prompt_tokens=(usage.prompt_tokens or 0) if usage else 0,
+                    completion_tokens=(usage.completion_tokens or 0) if usage else 0,
+                    cached_tokens=(details.cached_tokens or 0) if details else 0,
+                )
+            if not text:
+                raise ToolExecutionError(
+                    "Vision model returned an empty answer for the image question."
+                )
+            return text
+    except TimeoutError as exc:
+        if ledger is not None:
+            ledger.record(caller="read_image_question", ok=False)
+        raise ToolExecutionError(
+            f"Image question timed out after {timeout_s:g}s."
+        ) from exc
+    except LlmError as exc:
+        if ledger is not None:
+            ledger.record(caller="read_image_question", ok=False)
+        raise ToolExecutionError(f"Vision model request failed: {exc}") from exc

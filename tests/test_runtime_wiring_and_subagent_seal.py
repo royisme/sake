@@ -20,7 +20,7 @@ from sake.agent.harness.subagent_tree import (
     TreeWaitResult,
     UnknownSubagentParent,
 )
-from sake.agent.loop import LoopResult, LoopStatus
+from sake.agent.loop import LoopConfig, LoopResult, LoopStatus
 from sake.agent.runtime.executor import ToolExecutor
 from sake.agent.runtime.tape import InMemoryTape
 from sake.agent.runtime.types import RuntimeConfig, ToolPolicyRequest
@@ -336,7 +336,7 @@ def _subagent_host(outputs: list[str]) -> tuple[SimpleNamespace, InMemoryTape]:
         client_for_profile_fn=None,
         goal=None,
         tasks=SimpleNamespace(render=lambda: ""),
-        loop_config=None,
+        loop_config=LoopConfig(max_steps=60),
         _subagents_in_flight=0,
         _provider_request_kwargs=lambda: {},
     )
@@ -494,3 +494,29 @@ async def test_run_subagent_rejects_overdeep_delegation(monkeypatch) -> None:
         "depth 2 exceeds max_depth 1 for 'b' under 'a'"
     )
     assert host._subagents_in_flight == 0
+
+
+async def test_subagent_caps_unlimited_parent_at_sixty(monkeypatch: Any) -> None:
+    from sake.agent.harness import subagents as mod
+
+    host, _tape = _subagent_host(["ok"])
+    host.session.config.owner = host
+    host.loop_config = LoopConfig(max_steps=None)
+    captured: dict[str, Any] = {}
+
+    class CapturingLoop:
+        def __init__(
+            self, client: Any, sub: Any, config: Any = None, **kwargs: Any
+        ) -> None:
+            captured["config"] = config
+
+        async def run(self) -> LoopResult:
+            return _completed("ok")
+
+    _fake_subagent_runtime(monkeypatch)
+    monkeypatch.setattr(mod, "AgentLoop", CapturingLoop)
+
+    text = await mod.run_subagent(host, "t", ToolRegistry(), None)  # type: ignore[arg-type]
+
+    assert text == "ok"
+    assert captured["config"].max_steps == 60

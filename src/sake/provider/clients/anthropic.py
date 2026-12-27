@@ -1,10 +1,15 @@
 # Tool calling docs - https://docs.anthropic.com/en/docs/build-with-claude/tool-use
 
+import asyncio
+import copy
+import re
 from collections.abc import AsyncIterator
 from typing import Any
 
 import anthropic
+from anthropic._constants import MODEL_NONSTREAMING_TOKENS
 
+from sake.provider import model_registry
 from sake.provider.client import ProviderClient
 from sake.provider.clients.converter.anthropic_blocks import AnthropicBlock
 from sake.provider.clients.converter.anthropic_converter import AnthropicConverter
@@ -12,6 +17,8 @@ from sake.provider.clients.converter.transform import (
     EMPTY_USER_FALLBACK_CONTENT,
     has_meaningful_text,
 )
+from sake.provider.exceptions import BadRequestError
+from sake.provider.streaming import closing_stream
 from sake.provider.types.completion_response import CompletionResponse
 from sake.provider.types.enums import Provider, ReasoningLevel, Role
 from sake.provider.types.message import MessageInput
@@ -20,6 +27,23 @@ from sake.provider.types.provider_config import ProviderConfig
 from sake.provider.types.stream import StreamEvent
 
 DEFAULT_MAX_TOKENS = 4096
+DEFAULT_STREAM_MAX_TOKENS = 16384
+MIN_THINKING_BUDGET = 1024
+MIN_ANSWER_TOKENS = 1024
+# Opus 4.6+, Sonnet 4.6 and the 5.x models take adaptive thinking (4.7 and later
+# reject budget_tokens); older ids and Anthropic-compatible gateways need a budget.
+_ADAPTIVE_THINKING_MODEL = re.compile(
+    r"claude-(opus-4-[678]|sonnet-4-6|(opus|sonnet|haiku)-5|fable|mythos)"
+)
+_LEGACY_THINKING_BUDGETS = {
+    "low": 1024,
+    "medium": 2048,
+    "high": 4096,
+    "xhigh": 4096,
+    "max": 4096,
+}
+# SDK 2.x rejects non-streaming requests above 600s (~21,333 tokens at standard rate).
+NONSTREAMING_MAX_TOKENS = 21_333
 
 
 class AnthropicProvider(ProviderClient):
@@ -34,6 +58,11 @@ class AnthropicProvider(ProviderClient):
         self.client = anthropic.AsyncAnthropic(**self._client_kwargs(config))
         self.converter = AnthropicConverter()
 
+    def with_no_sdk_retries(self) -> "AnthropicProvider":
+        view = copy.copy(self)
+        view.client = self.client.with_options(max_retries=0)
+        return view
+
     @staticmethod
     def _client_kwargs(config: ProviderConfig) -> dict[str, Any]:
         # Anthropic SDK 2.x forbids passing both api_key and auth_token; send
@@ -44,6 +73,8 @@ class AnthropicProvider(ProviderClient):
             kwargs["default_headers"] = {"Authorization": f"Bearer {config.api_key}"}
         if config.base_url:
             kwargs["base_url"] = config.base_url
+        if config.timeout is not None:
+            kwargs["timeout"] = config.timeout
         return kwargs
 
     async def create_chat_completion(
@@ -53,14 +84,14 @@ class AnthropicProvider(ProviderClient):
         **kwargs: Any,
     ) -> CompletionResponse:
         """Create a chat completion using the Anthropic API."""
-        kwargs = self._prepare_kwargs(kwargs)
+        resolved_model = self.resolve_model(model)
+        kwargs = self._prepare_kwargs(kwargs, model=resolved_model, stream=False)
         system_message, converted_messages = self.converter.convert_request(
             messages,
             include_thinking=self._thinking_enabled(kwargs),
         )
         converted_messages = _ensure_leading_user_message(converted_messages)
         converted_messages = self._mark_message_cache_breakpoint(converted_messages)
-        resolved_model = self.resolve_model(model)
 
         request_kwargs: dict[str, Any] = {
             "model": resolved_model,
@@ -90,14 +121,14 @@ class AnthropicProvider(ProviderClient):
         hierarchy.
         """
         kwargs.pop("stream", None)  # we set stream=True; avoid a duplicate-kwarg error
-        kwargs = self._prepare_kwargs(kwargs)
+        resolved_model = self.resolve_model(model)
+        kwargs = self._prepare_kwargs(kwargs, model=resolved_model, stream=True)
         system_message, converted_messages = self.converter.convert_request(
             messages,
             include_thinking=self._thinking_enabled(kwargs),
         )
         converted_messages = _ensure_leading_user_message(converted_messages)
         converted_messages = self._mark_message_cache_breakpoint(converted_messages)
-        resolved_model = self.resolve_model(model)
 
         request_kwargs: dict[str, Any] = {
             "model": resolved_model,
@@ -107,20 +138,104 @@ class AnthropicProvider(ProviderClient):
         if has_meaningful_text(system_message) and system_message:
             request_kwargs["system"] = self._cached_system(system_message)
 
-        vendor_stream = await self._create(
-            self.client.messages.create(**request_kwargs, stream=True)
+        first_deadline = (
+            asyncio.get_running_loop().time() + self.config.stream_first_timeout
         )
-        async for event in self._relay_stream(vendor_stream, resolved_model):
-            yield event
+        vendor_stream = await self._create(
+            self.client.messages.create(**request_kwargs, stream=True),
+            deadline=first_deadline,
+            timeout_seconds=self.config.stream_first_timeout,
+        )
+        async with closing_stream(
+            self._relay_stream(
+                vendor_stream, resolved_model, first_deadline=first_deadline
+            )
+        ) as events:
+            async for event in events:
+                yield event
 
     async def list_models(self) -> list[str]:
         """List model ids from the Anthropic ``/models`` endpoint."""
         return await self._list_openai_models()
 
-    def _prepare_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
-        """Prepare kwargs for the API call."""
+    def _prepare_kwargs(
+        self, kwargs: dict[str, Any], *, model: str, stream: bool
+    ) -> dict[str, Any]:
         prepared = kwargs.copy()
-        prepared.setdefault("max_tokens", DEFAULT_MAX_TOKENS)
+        # API version 2026-10-21 (anthropic SDK 2.x) rejects sampling parameters
+        # on every model; the goal judge still sends them for other providers.
+        for name in ("temperature", "top_p", "top_k"):
+            prepared.pop(name, None)
+        max_tokens = prepared.pop("max_tokens", None)
+        if max_tokens is None:
+            max_tokens = self.config.max_tokens
+        if max_tokens is None:
+            max_tokens = DEFAULT_STREAM_MAX_TOKENS if stream else DEFAULT_MAX_TOKENS
+        if (
+            not isinstance(max_tokens, int)
+            or isinstance(max_tokens, bool)
+            or max_tokens < 1
+        ):
+            raise BadRequestError("Anthropic max_tokens must be a positive integer.")
+        model_cap = model_registry.lookup(model).max_tokens
+        if model_cap is not None:
+            max_tokens = min(max_tokens, model_cap)
+        if not stream:
+            max_tokens = min(max_tokens, NONSTREAMING_MAX_TOKENS)
+            if (sdk_cap := MODEL_NONSTREAMING_TOKENS.get(model)) is not None:
+                max_tokens = min(max_tokens, sdk_cap)
+        prepared["max_tokens"] = max_tokens
+        thinking = prepared.get("thinking")
+        if (
+            isinstance(thinking, dict)
+            and thinking.get("type") == "disabled"
+            and not model_registry.lookup(model).supports_reasoning
+        ):
+            prepared.pop("thinking")
+        thinking = prepared.get("thinking")
+        if isinstance(thinking, dict) and thinking.get("type") == "adaptive":
+            if _ADAPTIVE_THINKING_MODEL.search(model):
+                output_config = prepared.get("output_config")
+                if isinstance(output_config, dict) and isinstance(
+                    output_config.get("effort"), str
+                ):
+                    prepared["output_config"] = {
+                        **output_config,
+                        "effort": model_registry.clamp_reasoning(
+                            model, output_config["effort"]
+                        ),
+                    }
+            else:
+                effort = prepared.pop("output_config")["effort"]
+                prepared["thinking"] = {
+                    "type": "enabled",
+                    "budget_tokens": _LEGACY_THINKING_BUDGETS[effort],
+                }
+        thinking = prepared.get("thinking")
+        if isinstance(thinking, dict) and thinking.get("type") in (
+            "enabled",
+            "adaptive",
+        ):
+            prepared["thinking"] = {
+                **thinking,
+                "display": thinking.get("display") or "summarized",
+            }
+        if self._thinking_enabled(prepared):
+            thinking = prepared["thinking"]
+            budget = thinking.get("budget_tokens")
+            if isinstance(budget, int):
+                clamped = min(budget, max_tokens - MIN_ANSWER_TOKENS)
+                if clamped < MIN_THINKING_BUDGET:
+                    msg = (
+                        f"Anthropic max_tokens ({max_tokens}) cannot fit the minimum "
+                        f"thinking budget ({MIN_THINKING_BUDGET}) plus "
+                        f"{MIN_ANSWER_TOKENS} answer tokens for {model}. "
+                        "Increase the output cap if the model allows it, "
+                        "or disable thinking."
+                    )
+                    raise BadRequestError(msg)
+                if clamped != budget:
+                    prepared["thinking"] = {**thinking, "budget_tokens": clamped}
 
         if "tools" in prepared:
             tools = self.converter.convert_tool_spec(prepared["tools"])
@@ -145,7 +260,10 @@ class AnthropicProvider(ProviderClient):
 
     def _thinking_enabled(self, kwargs: dict[str, Any]) -> bool:
         thinking = kwargs.get("thinking")
-        return isinstance(thinking, dict) and thinking.get("type") == "enabled"
+        return isinstance(thinking, dict) and thinking.get("type") in (
+            "enabled",
+            "adaptive",
+        )
 
     def _mark_message_cache_breakpoint(
         self, messages: list[dict[str, Any]]
@@ -187,17 +305,10 @@ class AnthropicProvider(ProviderClient):
 
     def _reasoning_kwargs(self, reasoning: ReasoningLevel) -> dict[str, Any]:
         if reasoning == ReasoningLevel.NONE:
-            return {}
-        budgets = {
-            ReasoningLevel.LOW: 1024,
-            ReasoningLevel.MEDIUM: 2048,
-            ReasoningLevel.HIGH: 4096,
-        }
+            return {"thinking": {"type": "disabled"}}
         return {
-            "thinking": {
-                "type": "enabled",
-                "budget_tokens": budgets[reasoning],
-            }
+            "thinking": {"type": "adaptive", "display": "summarized"},
+            "output_config": {"effort": reasoning.value},
         }
 
 

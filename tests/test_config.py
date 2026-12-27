@@ -183,6 +183,22 @@ def test_effective_prefs_merges_project_over_global(
     assert eff.model == "pm"  # project override wins
     assert eff.disabled_skills == ["a", "b"]  # union, sorted
     assert eff.idle_compact_at_tokens == 100  # global (project None)
+    assert eff.compact_mode is None
+
+
+def test_effective_prefs_compact_mode_global_and_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    config.save_prefs(config.Prefs(compact_mode="codex"))
+
+    assert config.effective_prefs(ws).compact_mode == "codex"
+
+    config.save_project_prefs(ws, config.Prefs(compact_mode="claude"))
+
+    assert config.effective_prefs(ws).compact_mode == "claude"
 
 
 def test_effective_prefs_role_models_merge_per_slot(
@@ -356,7 +372,7 @@ def test_effective_max_steps_env_overrides_prefs(
     assert config.effective_max_steps(ws) == 25
 
 
-@pytest.mark.parametrize("raw", ["abc", "0", "-5", "201", ""])
+@pytest.mark.parametrize("raw", ["abc", "-5", ""])
 def test_effective_max_steps_ignores_invalid_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str
 ) -> None:
@@ -370,6 +386,43 @@ def test_effective_max_steps_ignores_invalid_env(
 
     config.save_prefs(config.Prefs(max_steps=40))
     assert config.effective_max_steps(ws) == 40
+
+
+@pytest.mark.parametrize("raw", ["0", "none", "NONE", "unlimited", "UNLIMITED"])
+def test_effective_max_steps_unlimited_env_overrides_prefs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    config.save_prefs(config.Prefs(max_steps=40))
+    monkeypatch.setenv("SAKE_MAX_STEPS", raw)
+
+    assert config.effective_max_steps(ws) is None
+
+
+def test_effective_max_steps_large_env_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    monkeypatch.setenv("SAKE_MAX_STEPS", "201")
+
+    assert config.effective_max_steps(ws) == 201
+
+
+def test_effective_max_steps_interactive_default_unlimited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("SAKE_MAX_STEPS", raising=False)
+    ws = tmp_path / "proj"
+    ws.mkdir()
+
+    assert config.effective_max_steps(ws, default=None) is None
+    config.save_prefs(config.Prefs(max_steps=40))
+    assert config.effective_max_steps(ws, default=None) == 40
 
 
 def test_trust_is_project_scoped_and_outside_workspace(

@@ -13,6 +13,55 @@ from pydantic import BaseModel
 GIT_TIMEOUT_SECONDS = 30.0
 SHORT_SHA = 8
 
+_BRANCH_CACHE: dict[str, tuple[int, str | None]] = {}
+
+
+def _find_git_head(start: Path) -> Path | None:
+    current = start.resolve()
+    if current.is_file():
+        current = current.parent
+    for directory in (current, *current.parents):
+        dotgit = directory / ".git"
+        if dotgit.is_dir():
+            return dotgit / "HEAD"
+        if dotgit.is_file():
+            try:
+                first = dotgit.read_text(encoding="utf-8").splitlines()[0].strip()
+            except (OSError, IndexError):
+                return None
+            if not first.startswith("gitdir:"):
+                return None
+            gitdir = Path(first[len("gitdir:") :].strip())
+            if not gitdir.is_absolute():
+                gitdir = directory / gitdir
+            return gitdir / "HEAD"
+    return None
+
+
+def current_git_branch(cwd: Path | str) -> str | None:
+    """Return the checked-out branch for ``cwd`` from ``.git/HEAD``, cached by mtime."""
+    head = _find_git_head(Path(cwd))
+    if head is None:
+        return None
+    key = str(head)
+    try:
+        mtime = head.stat().st_mtime_ns
+    except OSError:
+        return None
+    cached = _BRANCH_CACHE.get(key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    try:
+        text = head.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    prefix = "ref: refs/heads/"
+    branch = text[len(prefix) :] if text.startswith(prefix) else None
+    if len(_BRANCH_CACHE) >= 128:
+        _BRANCH_CACHE.clear()
+    _BRANCH_CACHE[key] = (mtime, branch)
+    return branch
+
 
 class GitWorktreeError(RuntimeError):
     """Raised when an async git worktree operation fails."""

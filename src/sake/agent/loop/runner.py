@@ -1,13 +1,24 @@
 """Bounded ReAct loop runner."""
 
 import asyncio
-import inspect
-from collections.abc import Awaitable, Callable
-from typing import Any, Literal
+import logging
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any, Literal, cast
 
-from sake.agent.loop.errors import LoopStateError
-from sake.agent.loop.loop_gate import update_failure_streaks
-from sake.agent.loop.retry import should_retry_provider_error, sleep_before_retry
+from sake.agent.loop.errors import (
+    OUTPUT_TRUNCATED_EMPTY_MESSAGE,
+    IncompleteResponse,
+    LoopStateError,
+    OutputTruncatedEmpty,
+)
+from sake.agent.loop.finish import LoopSettlement
+from sake.agent.loop.loop_gate import (
+    clear_progressed_redirects,
+    collect_tripped_streaks,
+    format_loop_gate_error,
+    format_loop_gate_redirect,
+)
+from sake.agent.loop.retry import call_provider
 from sake.agent.loop.state import LoopState
 from sake.agent.loop.types import (
     LoopConfig,
@@ -16,23 +27,38 @@ from sake.agent.loop.types import (
     LoopStep,
     ProviderForLoop,
     QueuedUserMessage,
-    RetryConfig,
     RuntimeForLoop,
     ToolExecutionBatch,
     TurnSnapshot,
     UserQueueItem,
 )
-from sake.provider.clients.converter.media_parts import sanitize_messages_for_model
+from sake.agent.tools import ToolResult
 from sake.provider.exceptions import LlmError
 from sake.provider.types import (
     ChatCompletionMessageToolCall,
     CompletionResponse,
-    MessageInput,
+    FinishReason,
 )
 
 DrainMessages = Callable[[], Awaitable[list[UserQueueItem]]]
+RequeueMessages = Callable[
+    [Literal["steering", "follow_up"], Sequence[UserQueueItem]], None
+]
 PrepareNextTurn = Callable[[int, TurnSnapshot], Awaitable[TurnSnapshot | None]]
 PreStop = Callable[[], Awaitable[str | None]]
+PendingSource = Literal["steering", "follow_up", "pre_stop", "loop_redirect"]
+
+logger = logging.getLogger(__name__)
+
+
+def _return_pending(
+    requeue_pending: RequeueMessages | None,
+    source: PendingSource,
+    pending: list[UserQueueItem],
+) -> None:
+    if pending and requeue_pending is not None and source in ("steering", "follow_up"):
+        requeue_pending(source, pending)
+        pending.clear()
 
 
 class AgentLoop:
@@ -47,44 +73,48 @@ class AgentLoop:
         model: str | None = None,
         get_steering: DrainMessages | None = None,
         get_follow_up: DrainMessages | None = None,
+        requeue_pending: RequeueMessages | None = None,
         prepare_next_turn: PrepareNextTurn | None = None,
         pre_stop: PreStop | None = None,
         request_kwargs: dict[str, Any] | None = None,
+        propagate_cancel: bool = False,
     ) -> None:
         self.provider = provider
         self.runtime = runtime
         self.config = config or LoopConfig()
         self.model = model
         self.request_kwargs = request_kwargs or {}
-        # Turn-boundary drain hooks (pi's steering / follow-up queues). Default
-        # to None → the loop behaves exactly like the old single-level loop:
-        # run turns while the model calls tools, stop at the first turn with
-        # none. See docs/design/pi-reference.md §3 item 4.
         self.get_steering = get_steering
         self.get_follow_up = get_follow_up
+        self.requeue_pending = requeue_pending
         self.prepare_next_turn = prepare_next_turn
-        # Last-chance hook before natural completion: if it returns a message,
-        # the loop treats it like a follow-up (continues with that injection).
-        # Used by the task stop-gate to nudge about incomplete tasks. None →
-        # the loop stops as before.
         self.pre_stop = pre_stop
+        self.propagate_cancel = propagate_cancel
 
     async def run(self) -> LoopResult:
         """Run the loop through the pure function wrapper."""
+        managed = self.provider
+        with_no_retries: Callable[[], ProviderForLoop] | None = getattr(
+            managed, "with_no_sdk_retries", None
+        )
+        if callable(with_no_retries):
+            managed = cast(ProviderForLoop, with_no_retries())
         return await run_agent_loop(
             self.runtime,
             TurnSnapshot(
                 model=self.model,
                 stream=self.config.stream,
-                create_completion=self.provider.create_chat_completion,
-                stream_completion=self.provider.stream_chat_completion,
+                create_completion=managed.create_chat_completion,
+                stream_completion=managed.stream_chat_completion,
                 request_kwargs=self.request_kwargs,
             ),
             self.config,
             get_steering=self.get_steering,
             get_follow_up=self.get_follow_up,
+            requeue_pending=self.requeue_pending,
             prepare_next_turn=self.prepare_next_turn,
             pre_stop=self.pre_stop,
+            propagate_cancel=self.propagate_cancel,
         )
 
 
@@ -95,36 +125,38 @@ async def run_agent_loop(
     *,
     get_steering: DrainMessages | None = None,
     get_follow_up: DrainMessages | None = None,
+    requeue_pending: RequeueMessages | None = None,
     prepare_next_turn: PrepareNextTurn | None = None,
     pre_stop: PreStop | None = None,
+    propagate_cancel: bool = False,
 ) -> LoopResult:
-    """Run the bounded loop with all provider access injected as callables.
-
-    This is the replayable loop spine. ``AgentLoop`` remains as the compatibility
-    wrapper for provider objects, while tests and future replay engines can call
-    this function directly with plain fake create/stream functions.
-    """
+    """Run the replayable loop spine with injected provider callables."""
     loop_config = (config or LoopConfig()).model_copy(deep=True)
     state = LoopState()
     snapshot = initial_snapshot
     failure_streaks: dict[str, int] = {}
-    await runtime.append_event("loop.start", {"max_steps": loop_config.max_steps})
+    redirect_counts: dict[str, int] = {}
+    settlement = LoopSettlement(runtime, propagate_cancel=propagate_cancel)
     turn = 0
     active_turn: int | None = None
     active_step: LoopStep | None = None
+    pending: list[UserQueueItem] = []
+    pending_source: PendingSource = "steering"
+    runtime_state: Any = runtime
+    prev_served_model: str | None = getattr(runtime_state, "_last_served_model", None)
     try:
+        await settlement.start(loop_config.max_steps)
         pending = await _drain_messages(get_steering)
-        pending_source: Literal["steering", "follow_up", "pre_stop"] = "steering"
         while True:
             has_more_tools = True
             while has_more_tools or pending:
-                if turn >= loop_config.max_steps:
+                if loop_config.max_steps is not None and turn >= loop_config.max_steps:
+                    _return_pending(requeue_pending, pending_source, pending)
                     await runtime.append_event(
                         "loop.max_steps",
                         {"max_steps": loop_config.max_steps},
                     )
-                    return await _finish(
-                        runtime,
+                    return await settlement.finish(
                         LoopStatus.MAX_STEPS,
                         state,
                         stop_reason="max_steps_reached",
@@ -139,29 +171,56 @@ async def run_agent_loop(
                 await runtime.append_event("loop.turn.start", {"turn": turn})
                 active_turn = turn
                 active_step = None
-                for item in pending:
+                injected = 0
+                while pending:
+                    item = pending[0]
                     if isinstance(item, QueuedUserMessage) and item.images:
                         await runtime.append_user(item.text, images=item.images)
                     elif isinstance(item, QueuedUserMessage):
                         await runtime.append_user(item.text)
                     else:
                         await runtime.append_user(item)
-                if pending:
+                    pending.pop(0)
+                    injected += 1
+                if injected:
+                    if pending_source in ("steering", "follow_up"):
+                        failure_streaks.clear()
+                        redirect_counts.clear()
                     await runtime.append_event(
                         "steering.injected",
-                        {
-                            "turn": turn,
-                            "count": len(pending),
-                            "source": pending_source,
-                        },
+                        {"turn": turn, "count": injected, "source": pending_source},
                     )
-                pending = []
 
-                response = await _call_provider(
+                response = await call_provider(
                     runtime,
                     snapshot,
                     loop_config.provider_retry,
                 )
+                served = response.served_model
+                if served:
+                    drifted = (
+                        prev_served_model is not None and served != prev_served_model
+                    )
+                    first_mismatch = (
+                        prev_served_model is None and served != snapshot.model
+                    )
+                    if drifted or first_mismatch:
+                        await runtime.append_event(
+                            "provider.served_model",
+                            {
+                                "requested_model": snapshot.model,
+                                "served_model": served,
+                                "previous_served_model": prev_served_model,
+                            },
+                        )
+                        logger.info(
+                            "served_model mismatch requested=%s served=%s previous=%s",
+                            snapshot.model,
+                            served,
+                            prev_served_model,
+                        )
+                    prev_served_model = served
+                    runtime_state._last_served_model = served
                 await runtime.append_assistant_response(response, model=snapshot.model)
                 step = _step_from_response(turn, response)
                 active_step = step
@@ -169,7 +228,23 @@ async def run_agent_loop(
 
                 batch: ToolExecutionBatch | None = None
                 tool_calls = _tool_calls(response)
+                if (
+                    not tool_calls
+                    and step.finish_reason == FinishReason.LENGTH
+                    and not step.assistant_text.strip()
+                ):
+                    raise OutputTruncatedEmpty(OUTPUT_TRUNCATED_EMPTY_MESSAGE)
+                choice = response.choices[0]
+                if choice.finish_reason_detail and choice.finish_reason in (
+                    FinishReason.CONTENT_FILTER,
+                    FinishReason.ERROR,
+                ):
+                    msg = (
+                        f"Provider response incomplete ({choice.finish_reason_detail})."
+                    )
+                    raise IncompleteResponse(msg)
                 has_more_tools = bool(tool_calls)
+                pending_redirect: tuple[ToolResult, int, str, int] | None = None
                 if tool_calls:
                     batch = await runtime.execute_tool_calls(tool_calls)
                     await runtime.append_event(
@@ -183,101 +258,155 @@ async def run_agent_loop(
                     )
                     if batch.fatal:
                         fatal = next(r for r in batch.results if r.fatal)
-                        await _emit_turn_finish(runtime, turn, step)
+                        await settlement.emit_turn_finish(turn, step)
                         active_turn = None
-                        return await _finish(
-                            runtime,
+                        return await settlement.finish(
                             LoopStatus.TOOL_ERROR,
                             state,
                             stop_reason="fatal_tool_result",
                             error=fatal.content,
                             error_type=fatal.status,
                         )
-                    gate_trip = update_failure_streaks(
+                    tripped_list = collect_tripped_streaks(
                         batch.results,
                         failure_streaks,
                         loop_config.loop_gate_threshold,
                     )
-                    if gate_trip is not None:
-                        failure, count = gate_trip
-                        await runtime.append_event(
-                            "loop.gate.tripped",
-                            {"turn": turn, "tool": failure.tool_name, "count": count},
+                    clear_progressed_redirects(
+                        batch.results, failure_streaks, redirect_counts
+                    )
+                    if tripped_list:
+                        exhausted = next(
+                            (
+                                (failure, count)
+                                for failure, count in tripped_list
+                                if redirect_counts.get(
+                                    f"{failure.tool_name}:{failure.status}", 0
+                                )
+                                >= loop_config.loop_gate_redirects
+                            ),
+                            None,
                         )
-                        await _emit_turn_finish(runtime, turn, step)
-                        active_turn = None
-                        return await _finish(
-                            runtime,
-                            LoopStatus.TOOL_ERROR,
-                            state,
-                            stop_reason="loop_gate",
-                            error=failure.content,
-                            error_type=failure.status,
-                        )
+                        if exhausted is not None:
+                            failure, count = exhausted
+                            await runtime.append_event(
+                                "loop.gate.tripped",
+                                {
+                                    "turn": turn,
+                                    "tool": failure.tool_name,
+                                    "count": count,
+                                },
+                            )
+                            await settlement.emit_turn_finish(turn, step)
+                            active_turn = None
+                            return await settlement.finish(
+                                LoopStatus.TOOL_ERROR,
+                                state,
+                                stop_reason="loop_gate",
+                                error=format_loop_gate_error(failure, count),
+                                error_type=failure.status,
+                            )
+                        failure, count = tripped_list[0]
+                        gate_key = f"{failure.tool_name}:{failure.status}"
+                        used = redirect_counts.get(gate_key, 0)
+                        pending_redirect = (failure, count, gate_key, used + 1)
 
-                await _emit_turn_finish(runtime, turn, step)
+                await settlement.emit_turn_finish(turn, step)
                 active_turn = None
                 if batch is not None and batch.terminate:
-                    return await _finish(
-                        runtime,
+                    return await settlement.finish(
                         LoopStatus.COMPLETED,
                         state,
                         stop_reason="tool_terminate",
                     )
                 pending = await _drain_messages(get_steering)
                 pending_source = "steering"
+                has_turn_budget = (
+                    loop_config.max_steps is None or turn < loop_config.max_steps
+                )
+                if not pending and pending_redirect is not None and has_turn_budget:
+                    failure, count, gate_key, next_redirect = pending_redirect
+                    redirect_counts[gate_key] = next_redirect
+                    await runtime.append_event(
+                        "loop.gate.redirect",
+                        {
+                            "turn": turn,
+                            "tool": failure.tool_name,
+                            "status": failure.status,
+                            "count": count,
+                            "redirect": next_redirect,
+                        },
+                    )
+                    pending = [format_loop_gate_redirect(failure, count)]
+                    pending_source = "loop_redirect"
 
             follow = await _drain_messages(get_follow_up)
             if follow:
                 pending = follow
                 pending_source = "follow_up"
                 continue
-            # Last-chance nudge before completing: a pre_stop hook may inject a
-            # message (e.g. the task stop-gate listing incomplete tasks), which
-            # the loop treats as a follow-up and continues with.
             if pre_stop is not None:
                 nudge = await pre_stop()
                 if nudge:
                     pending = [nudge]
                     pending_source = "pre_stop"
                     continue
-            return await _finish(
-                runtime,
+                if late := await _drain_messages(get_steering):
+                    pending, pending_source = late, "steering"
+                    continue
+                if late := await _drain_messages(get_follow_up):
+                    pending, pending_source = late, "follow_up"
+                    continue
+            return await settlement.finish(
                 LoopStatus.COMPLETED,
                 state,
                 stop_reason="assistant_completed",
             )
     except asyncio.CancelledError as exc:
-        await _emit_turn_finish(runtime, active_turn, active_step)
-        await runtime.append_event(
-            "loop.error",
-            _error_event(LoopStatus.CANCELLED, exc),
-        )
-        return await _finish(
-            runtime,
+        _return_pending(requeue_pending, pending_source, pending)
+        await settlement.emit_turn_finish(active_turn, active_step)
+        await settlement.emit_error(LoopStatus.CANCELLED, exc)
+        result = await settlement.finish(
             LoopStatus.CANCELLED,
             state,
             stop_reason="cancelled",
             error=str(exc),
             error_type=type(exc).__name__,
         )
-    except LlmError as exc:
-        await _emit_turn_finish(runtime, active_turn, active_step)
-        await runtime.append_event(
-            "loop.error",
-            _error_event(
-                LoopStatus.PROVIDER_ERROR,
-                exc,
-                status_code=getattr(exc, "status_code", None),
-            ),
-        )
-        return await _finish(
-            runtime,
+        if propagate_cancel:
+            raise
+        return result
+    except LoopStateError as exc:
+        _return_pending(requeue_pending, pending_source, pending)
+        await settlement.emit_turn_finish(active_turn, active_step)
+        await settlement.emit_error(LoopStatus.PROVIDER_ERROR, exc)
+        return await settlement.finish(
             LoopStatus.PROVIDER_ERROR,
             state,
-            stop_reason="provider_error",
+            stop_reason="stream_state_error",
             error=str(exc),
             error_type=type(exc).__name__,
+        )
+    except LlmError as exc:
+        _return_pending(requeue_pending, pending_source, pending)
+        await settlement.emit_turn_finish(active_turn, active_step)
+        await settlement.emit_error(
+            LoopStatus.PROVIDER_ERROR,
+            exc,
+            status_code=getattr(exc, "status_code", None),
+        )
+        error_class = getattr(getattr(exc, "error_class", None), "value", None)
+        return await settlement.finish(
+            LoopStatus.PROVIDER_ERROR,
+            state,
+            stop_reason=(
+                exc.stop_reason
+                if isinstance(exc, (OutputTruncatedEmpty, IncompleteResponse))
+                else "provider_error"
+            ),
+            error=str(exc),
+            error_type=type(exc).__name__,
+            error_class=error_class,
         )
 
 
@@ -306,159 +435,6 @@ async def _drain_messages(drain: DrainMessages | None) -> list[UserQueueItem]:
     return await drain()
 
 
-async def _run_non_stream_with_retry(
-    runtime: RuntimeForLoop,
-    snapshot: TurnSnapshot,
-    messages: list[MessageInput],
-    kwargs: dict[str, Any],
-    retry_config: RetryConfig,
-) -> CompletionResponse:
-    response: CompletionResponse | None = None
-    for attempt in range(1, retry_config.max_attempts + 1):
-        try:
-            response = await snapshot.create_completion(
-                messages,
-                model=snapshot.model,
-                **kwargs,
-            )
-            break
-        except LlmError as exc:
-            if not should_retry_provider_error(exc, attempt, retry_config):
-                raise
-            await sleep_before_retry(runtime, retry_config, attempt, exc)
-    if response is None:
-        msg = "provider retry attempts exhausted"
-        raise LlmError(msg)
-    return response
-
-
-async def _call_provider(
-    runtime: RuntimeForLoop,
-    snapshot: TurnSnapshot,
-    retry_config: RetryConfig,
-) -> CompletionResponse:
-    context = await runtime.build_context()
-    messages = sanitize_messages_for_model(context.messages, snapshot.model)
-    kwargs: dict[str, Any] = dict(snapshot.request_kwargs)
-    if context.tool_specs:
-        kwargs["tools"] = context.tool_specs
-    if not snapshot.stream:
-        response = await _run_non_stream_with_retry(
-            runtime,
-            snapshot,
-            messages,
-            kwargs,
-            retry_config,
-        )
-    else:
-        response = await _stream_completion(
-            runtime,
-            snapshot,
-            messages,
-            kwargs,
-            retry_config,
-        )
-    if not response.choices:
-        msg = "provider returned no choices"
-        raise LlmError(msg)
-    return response
-
-
-async def _stream_completion(
-    runtime: RuntimeForLoop,
-    snapshot: TurnSnapshot,
-    messages: list[MessageInput],
-    kwargs: dict[str, Any],
-    retry_config: RetryConfig,
-) -> CompletionResponse:
-    for attempt in range(1, retry_config.max_attempts + 1):
-        done_response: CompletionResponse | None = None
-        emitted = False
-        try:
-            async for event in snapshot.stream_completion(
-                messages,
-                model=snapshot.model,
-                **kwargs,
-            ):
-                emitted = True
-                await runtime.emit_stream_event(event)
-                if event.type == "error":
-                    if event.error is not None:
-                        raise event.error.to_exception()
-                    msg = event.delta or "provider stream error"
-                    raise LlmError(msg)
-                if event.type == "done":
-                    done_response = event.response
-        except LlmError as exc:
-            # Retry only connection/initial failures raised before the first
-            # event. Once anything has streamed (including an error *event*) we
-            # cannot cleanly resume mid-stream; that surfaces to the harness,
-            # which retries once for retryable error types.
-            if emitted or not should_retry_provider_error(exc, attempt, retry_config):
-                raise
-            await sleep_before_retry(runtime, retry_config, attempt, exc)
-            continue
-        if done_response is None:
-            msg = "stream ended without a done response"
-            raise LoopStateError(msg)
-        return done_response
-
-    msg = "provider retry attempts exhausted"
-    raise LlmError(msg)
-
-
-async def _flush_runtime(runtime: RuntimeForLoop) -> None:
-    flush = getattr(runtime, "flush", None)
-    if callable(flush):
-        result = flush()
-        if inspect.isawaitable(result):
-            await result
-
-
-async def _emit_turn_finish(
-    runtime: RuntimeForLoop,
-    turn: int | None,
-    step: LoopStep | None,
-) -> None:
-    """Close a started turn; a turn without a step never reached a response."""
-    if turn is None:
-        return
-    await runtime.append_event(
-        "loop.turn.finish",
-        {
-            "turn": turn,
-            "finish_reason": step.finish_reason if step is not None else None,
-            "tool_call_count": step.tool_call_count if step is not None else 0,
-        },
-    )
-    await _flush_runtime(runtime)
-
-
-async def _finish(
-    runtime: RuntimeForLoop,
-    status: LoopStatus,
-    state: LoopState,
-    *,
-    stop_reason: str | None = None,
-    error: str | None = None,
-    error_type: str | None = None,
-) -> LoopResult:
-    result = LoopResult(
-        status=status,
-        steps=state.steps,
-        assistant_text=state.assistant_text,
-        stop_reason=stop_reason,
-        error=error,
-        error_type=error_type,
-    )
-    await runtime.append_event(
-        "loop.finish",
-        {"status": status.value, "stop_reason": stop_reason},
-    )
-    await _flush_runtime(runtime)
-    return result
-
-
 def _step_from_response(index: int, response: CompletionResponse) -> LoopStep:
     choice = response.choices[0]
     message = choice.message
@@ -472,17 +448,3 @@ def _step_from_response(index: int, response: CompletionResponse) -> LoopStep:
 
 def _tool_calls(response: CompletionResponse) -> list[ChatCompletionMessageToolCall]:
     return list(response.choices[0].message.tool_calls or [])
-
-
-def _error_event(
-    status: LoopStatus,
-    exc: BaseException,
-    **metadata: object,
-) -> dict[str, object]:
-    event: dict[str, object] = {
-        "status": status.value,
-        "error_type": type(exc).__name__,
-        "message": str(exc),
-    }
-    event.update(metadata)
-    return event

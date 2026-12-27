@@ -38,11 +38,11 @@ class RetryConfig(BaseModel):
 
 
 class LoopConfig(BaseModel):
-    """Configuration for one bounded loop run."""
+    """Configuration for one loop run; ``max_steps=None`` disables the step cap."""
 
-    max_steps: int = Field(default=20, ge=1, le=200)
-    # ponytail: consecutive failing calls of the same tool (any arguments); 0 disables.
+    max_steps: int | None = Field(default=20, ge=1)
     loop_gate_threshold: int = Field(default=3, ge=0, le=20)
+    loop_gate_redirects: int = Field(default=1, ge=0, le=5)
     stream: bool = True
     provider_retry: RetryConfig = Field(default_factory=RetryConfig)
 
@@ -65,6 +65,7 @@ class LoopResult(BaseModel):
     stop_reason: str | None = None
     error: str | None = None
     error_type: str | None = None
+    error_class: str | None = None
 
 
 class RuntimeContext(BaseModel):

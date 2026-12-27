@@ -780,3 +780,40 @@ async def test_default_read_returns_the_latest_window(tmp_path: Path) -> None:
             await harness.service.read_board("backend", limit=0)
     finally:
         await harness.close()
+
+
+async def test_state_changed_at_wall_clock_kill_and_legacy_load(tmp_path: Path) -> None:
+    import time as _time
+
+    from sake.swarm.scheduler import WakeRunner
+    from sake.swarm.types import SwarmMember as _Member
+
+    harness = await _build(tmp_path)
+    try:
+        session_id = harness.host.open_session(None).record.meta.id
+        _add_member(harness, "backend", session_id)
+        member = harness.service.roster.require("backend")
+        assert abs(member.state_changed_at - _time.time()) < 5
+
+        stale = _time.time() - 3600
+        member.state_changed_at = stale
+        killed = await harness.service.kill("backend")
+        assert killed.state is MemberState.KILLED
+        assert killed.state_changed_at > stale + 3500
+        assert abs(killed.state_changed_at - _time.time()) < 5
+
+        legacy = _Member.model_validate(
+            {
+                "name": "w1",
+                "swarm_id": "s1",
+                "owner_session_id": "owner",
+                "session_id": "sess",
+                "state_changed_at": 12345.5,
+            }
+        )
+        assert legacy.state_changed_at == 12345.5
+        runner = WakeRunner(harness.service)
+        runner._advance(legacy, MemberState.WORKING)
+        assert abs(legacy.state_changed_at - _time.time()) < 5
+    finally:
+        await harness.close()

@@ -465,6 +465,20 @@ def test_gate_reports_every_simultaneous_failure() -> None:
     cand = _report(
         "cand", {"g-1": ("golden", 1, 0.0)}, avg_steps=3.0, total_cost_usd=5.0
     )
+    base = base.model_copy(
+        update={
+            "case_summaries": [
+                s.model_copy(update={"avg_steps": 1.0}) for s in base.case_summaries
+            ]
+        }
+    )
+    cand = cand.model_copy(
+        update={
+            "case_summaries": [
+                s.model_copy(update={"avg_steps": 3.0}) for s in cand.case_summaries
+            ]
+        }
+    )
     verdict = ImmutableGate().evaluate(
         proposal,
         baseline_report=base,

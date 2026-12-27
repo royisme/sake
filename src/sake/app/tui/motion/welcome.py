@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import os
-
 from rich.cells import cell_len
 from rich.text import Text
 
+from sake.app.motion.env import motion_disabled as _motion_disabled
 from sake.app.tui.motion.pixel_sake import (
     CANVAS_COLS,
     CANVAS_ROWS,
@@ -112,12 +111,6 @@ def _text_only_frame(
     title_w = cell_len(WORDMARK) + 2 + cell_len(ver_tag)
     width = max(title_w, cell_len(caption_for(mode)))
     return _wordmark_and_caption(mode, accent=accent, width=width, version=ver_tag)
-
-
-def _motion_disabled() -> bool:
-    raw = os.environ.get("SAKE_NO_MOTION", "").strip().lower()
-    term = os.environ.get("TERM", "").strip().lower()
-    return raw in ("1", "true", "yes") or term == "dumb"
 
 
 def _fits_pixel_art(width: int | None, height: int | None) -> bool:

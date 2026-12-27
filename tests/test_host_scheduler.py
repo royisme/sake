@@ -467,18 +467,10 @@ async def test_scheduler_fires_through_real_host(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("steer_when_busy", "queue_attr", "queued_event_attr"),
-    [
-        (False, "follow_up_queue", "followed"),
-        (True, "steering_queue", "steered"),
-    ],
-)
-async def test_default_scheduler_runner_acknowledges_busy_real_host(
+@pytest.mark.parametrize("steer_when_busy", [False, True])
+async def test_default_scheduler_runner_waits_when_busy_real_host(
     tmp_path: Path,
     steer_when_busy: bool,
-    queue_attr: str,
-    queued_event_attr: str,
 ) -> None:
     store = FileTapeStore(tmp_path / "sessions")
     session = _BlockingSession(tmp_path)
@@ -513,23 +505,21 @@ async def test_default_scheduler_runner_acknowledges_busy_real_host(
         source=Source.HEARTBEAT,
     )
     fire_task = asyncio.create_task(scheduler._fire(job))
-    queued_event = getattr(session, queued_event_attr)
-    await asyncio.wait_for(queued_event.wait(), timeout=1.0)
-    second_submit_wait = asyncio.create_task(session.second_submit_started.wait())
-    done, pending = await asyncio.wait(
-        {fire_task, second_submit_wait},
-        timeout=1.0,
-        return_when=asyncio.FIRST_COMPLETED,
-    )
     try:
-        assert fire_task in done
-        assert second_submit_wait not in done
-        assert len(getattr(session, queue_attr)) == 1
+        await asyncio.sleep(0.05)
+        assert not fire_task.done()
+        assert not session.follow_up_queue
+        assert not session.steering_queue
         assert session.submitted == ["held"]
         assert session.max_active_submits == 1
+
+        session.release_submit.set()
+        await asyncio.wait_for(running.wait(), timeout=1.0)
+        await asyncio.wait_for(fire_task, timeout=1.0)
+        assert session.submitted == ["held", "scheduled nudge"]
+        assert session.max_active_submits == 1
+        assert "sched-1" not in host._tasks
     finally:
-        for task in pending:
-            task.cancel()
         session.release_submit.set()
         await asyncio.gather(running.wait(), fire_task, return_exceptions=True)
         await scheduler.stop()
@@ -565,3 +555,90 @@ async def test_host_starts_and_stops_registered_services(tmp_path) -> None:
 
     await host.stop()
     assert svc.stop_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_scheduler_fire_survives_only_submission_cancelled(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    caplog.set_level(logging.INFO)
+    from sake.host import HostSubmission
+
+    child = asyncio.create_task(asyncio.sleep(3600))
+    child.cancel()
+    second_sleep = asyncio.Event()
+    sleeps = 0
+    gate = asyncio.Event()
+
+    async def _sleep(_seconds: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps >= 2:
+            second_sleep.set()
+            await gate.wait()
+
+    class _Host:
+        async def submit(self, *args: object, **kwargs: object) -> HostSubmission:
+            return HostSubmission(child)
+
+    job = Job(
+        name="cancel-me",
+        session_id="s1",
+        prompt="x",
+        trigger="interval",
+        interval_seconds=0.01,
+    )
+    scheduler = Scheduler(
+        [job],
+        turn_runner_factory=lambda _j: lambda _ctx: None,
+        sleep=_sleep,
+    )
+    await scheduler.start(_Host())
+    try:
+        await asyncio.wait_for(second_sleep.wait(), timeout=1.0)
+    finally:
+        await scheduler.stop()
+        gate.set()
+    assert "scheduler job cancel-me fire cancelled" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_scheduler_fire_reraises_when_caller_cancelled() -> None:
+    from sake.host import HostSubmission
+
+    child = asyncio.create_task(asyncio.sleep(3600))
+    started = asyncio.Event()
+
+    class _Host:
+        async def submit(self, *args: object, **kwargs: object) -> HostSubmission:
+            started.set()
+            return HostSubmission(child)
+
+    async def _never_sleep(_seconds: float) -> None:
+        await asyncio.Event().wait()
+
+    job = Job(
+        name="cancel-caller",
+        session_id="s1",
+        prompt="x",
+        trigger="interval",
+        interval_seconds=60.0,
+    )
+    scheduler = Scheduler(
+        [job],
+        turn_runner_factory=lambda _j: lambda _ctx: None,
+        sleep=_never_sleep,
+    )
+    await scheduler.start(_Host())
+    fire = asyncio.create_task(scheduler._fire(job))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+    fire.cancel()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await fire
+    finally:
+        await scheduler.stop()
+        await asyncio.gather(child, return_exceptions=True)

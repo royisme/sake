@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from sake.agent.harness import (
     AdmissionDecision,
     AgentSession,
+    BusyMode,
     TurnAdmission,
     TurnManager,
 )
@@ -40,6 +41,7 @@ async def launch_turn(
     stream_sink: StreamSink | None,
     source: Source,
     images: Sequence[ImageAttachment] | None = None,
+    busy_mode: BusyMode | None = None,
 ) -> HostSubmission:
     """Build the host task for one submission and register it on the host.
 
@@ -135,61 +137,61 @@ async def launch_turn(
             if acquired:
                 host._capacity.release()
 
-    async def run_turn() -> HostTurnResult | None:
-        try:
-            if images:
-                await manager.handle(
-                    text, images=images, on_turn=adapted, stream_sink=stream_sink
-                )
-            else:
-                await manager.handle(text, on_turn=adapted, stream_sink=stream_sink)
-        except asyncio.CancelledError:
-            # cancel/pause record their own terminal transition at the call site.
-            raise
-        except Exception:
-            if processed and host.is_current(session_id, generation[0]):
-                snap = host._run_snapshots.get(session_id)
-                if snap is not None and snap.status is HostRunStatus.RUNNING:
-                    with suppress(HostStateError):
-                        record_transition(
-                            session,
-                            host._run_snapshots,
-                            HostRunStatus.FAILED,
-                            reason=HostReason.TOOL_ERROR,
-                        )
-            raise
-        if processed:
-            host._finalize_turn(session, generation[0])
-        return result_slot[0] if result_slot else None
-
-    task = asyncio.create_task(run_turn(), name=f"host-turn-{session_id}")
-    live = host._all_tasks.setdefault(session_id, set())
-    live.add(task)
-
-    def _forget(done_task: asyncio.Task[HostTurnResult | None]) -> None:
+    def _cleanup(done_task: asyncio.Task[HostTurnResult | None]) -> None:
         bucket = host._all_tasks.get(session_id)
         if bucket is not None:
             bucket.discard(done_task)
             if not bucket:
                 host._all_tasks.pop(session_id, None)
+        owns_slot = host._tasks.get(session_id) is done_task
+        current = generation[0] is None or host.is_current(session_id, generation[0])
+        if owns_slot and current:
+            host._tasks.pop(session_id, None)
 
-    task.add_done_callback(_forget)
+    async def run_turn() -> HostTurnResult | None:
+        try:
+            try:
+                await manager.handle(
+                    text,
+                    images=images or None,
+                    on_turn=adapted,
+                    stream_sink=stream_sink,
+                    busy_mode=busy_mode,
+                    wait_when_busy=source is not Source.USER,
+                )
+            except asyncio.CancelledError:
+                # cancel/pause record their own terminal transition at the call site.
+                raise
+            except Exception:
+                if processed and host.is_current(session_id, generation[0]):
+                    snap = host._run_snapshots.get(session_id)
+                    if snap is not None and snap.status is HostRunStatus.RUNNING:
+                        with suppress(HostStateError):
+                            record_transition(
+                                session,
+                                host._run_snapshots,
+                                HostRunStatus.FAILED,
+                                reason=HostReason.TOOL_ERROR,
+                            )
+                raise
+            if processed:
+                host._finalize_turn(session, generation[0])
+            return result_slot[0] if result_slot else None
+        finally:
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                _cleanup(current_task)
+
+    task = asyncio.create_task(run_turn(), name=f"host-turn-{session_id}")
+    live = host._all_tasks.setdefault(session_id, set())
+    live.add(task)
+    task.add_done_callback(_cleanup)
     existing = host._tasks.get(session_id)
     if existing is None or existing is task or existing.done():
         if not task.done():
             host._tasks[session_id] = task
         elif existing is task:
             host._tasks.pop(session_id, None)
-
-        def _untrack(done_task: asyncio.Task[HostTurnResult | None]) -> None:
-            owns_slot = host._tasks.get(session_id) is done_task
-            current = generation[0] is None or host.is_current(
-                session_id, generation[0]
-            )
-            if owns_slot and current:
-                host._tasks.pop(session_id, None)
-
-        task.add_done_callback(_untrack)
     else:
 
         def _retire(_t: object) -> None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from sake.agent.runtime.surface import injected_user_sources
+from sake.agent.runtime.surface import AUTO_INJECTED_SOURCES, injected_user_sources
 from sake.agent.runtime.tape import TapeEntry, TapeEntryKind
 from sake.host.continuation import GOAL_CONTINUATION_PROMPT
 
@@ -15,7 +15,9 @@ _UNSET = object()
 def auto_nudge_ids(entries: Sequence[TapeEntry], lineage_ids: set[int]) -> set[int]:
     """Return USER entry ids injected by ``pre_stop`` auto-nudges."""
     sources = injected_user_sources(entries, lineage_ids)
-    return {uid for uid, source in sources.items() if source == "pre_stop"}
+    return {
+        uid for uid, source in sources.items() if source in AUTO_INJECTED_SOURCES
+    }
 
 
 def history_entries(entries: Sequence[TapeEntry], auto_ids: set[int]) -> list[str]:

@@ -31,8 +31,6 @@ from pydantic import BaseModel, Field, model_validator
 
 _CRON_VALIDATION_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
-# App-level default for one session's step budget. The loop primitive keeps its
-# own (lower) default; the composition root passes this via ``LoopConfig``.
 DEFAULT_SESSION_MAX_STEPS = 60
 
 
@@ -212,12 +210,12 @@ class Prefs(BaseModel):
     role_models: dict[str, str] = Field(default_factory=dict)
     disabled_skills: list[str] = Field(default_factory=list)
     idle_compact_at_tokens: int | None = None
-    # Step budget for one bounded loop run. ``None`` = unset here, fall back;
-    # :func:`effective_max_steps` resolves env -> project -> global -> default.
-    max_steps: int | None = Field(default=None, ge=1, le=200)
+    # Optional step cap per loop run. ``None`` inherits global prefs / caller default.
+    max_steps: int | None = Field(default=None, ge=1)
     # Compaction strategy knobs (see docs/design/compaction-strategies.md). All
     # ``None`` → harness defaults (LLM compactor, fixed token trigger, no prune).
     compactor: Literal["llm", "extract"] | None = None
+    compact_mode: Literal["sake", "codex", "claude"] | None = None
     compact_at_context_fraction: float | None = None
     prune_tool_output: bool | None = None
     # TUI color theme (a Textual theme name). Global-only: it follows the user's
@@ -236,6 +234,8 @@ class Prefs(BaseModel):
     prompt_suggestions: bool | None = None
     memory_selector: bool | None = None
     memory_extractor: bool | None = None
+    codemode: Literal["off", "on", "only"] | None = None
+    context_mode: Literal["off", "on"] | None = None
 
 
 def global_skills_dir() -> Path:
@@ -353,6 +353,7 @@ def effective_prefs(workspace: Path | str) -> Prefs:
         ),
         max_steps=p.max_steps if p.max_steps is not None else g.max_steps,
         compactor=p.compactor or g.compactor,
+        compact_mode=p.compact_mode or g.compact_mode,
         compact_at_context_fraction=(
             p.compact_at_context_fraction
             if p.compact_at_context_fraction is not None
@@ -377,6 +378,8 @@ def effective_prefs(workspace: Path | str) -> Prefs:
         memory_extractor=(
             p.memory_extractor if p.memory_extractor is not None else g.memory_extractor
         ),
+        codemode=p.codemode if p.codemode is not None else g.codemode,
+        context_mode=p.context_mode if p.context_mode is not None else g.context_mode,
     )
 
 
@@ -398,34 +401,34 @@ def skill_roots(workspace: Path, prefs: Prefs | None = None) -> list[Path]:
 
 
 def _env_max_steps() -> int | None:
-    """Parse ``SAKE_MAX_STEPS``; ignore missing, malformed, out-of-range values."""
+    """Parse ``SAKE_MAX_STEPS``: ``0`` = unlimited, ``None`` = unset/invalid."""
     raw = os.environ.get("SAKE_MAX_STEPS")
     if raw is None:
         return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in ("0", "none", "unlimited"):
+        return 0
     try:
-        value = int(raw)
+        value = int(cleaned)
     except ValueError:
         return None
-    return value if 1 <= value <= 200 else None
+    return value if value >= 1 else None
 
 
-def effective_max_steps(workspace: Path | str, prefs: Prefs | None = None) -> int:
-    """Resolve the session step budget: env -> project -> global -> default.
-
-    ``SAKE_MAX_STEPS`` wins when parseable and within 1..200; otherwise the
-    project prefs value, then the global one, then
-    :data:`DEFAULT_SESSION_MAX_STEPS`. Pass ``prefs`` when the caller already
-    merged them (e.g. ``build_app_runtime``) to avoid a second disk read.
-    """
+def effective_max_steps(
+    workspace: Path | str,
+    prefs: Prefs | None = None,
+    *,
+    default: int | None = DEFAULT_SESSION_MAX_STEPS,
+) -> int | None:
+    """Resolve the session step cap: env -> project -> global -> default."""
     env_value = _env_max_steps()
     if env_value is not None:
-        return env_value
+        return None if env_value == 0 else env_value
     resolved = prefs if prefs is not None else effective_prefs(workspace)
-    return (
-        resolved.max_steps
-        if resolved.max_steps is not None
-        else DEFAULT_SESSION_MAX_STEPS
-    )
+    return resolved.max_steps if resolved.max_steps is not None else default
 
 
 class Trust(BaseModel):

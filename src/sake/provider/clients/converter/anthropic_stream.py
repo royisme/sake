@@ -15,6 +15,7 @@ from sake.provider.clients.converter.stream_partial import (
     assistant_snapshot,
     tool_calls_from_acc,
 )
+from sake.provider.exceptions import APIConnectionError, ErrorClass
 from sake.provider.types.completion_response import CompletionResponse
 from sake.provider.types.message import Message, ReasoningBlock
 from sake.provider.types.stream import StreamEvent
@@ -59,21 +60,32 @@ class AnthropicStreamAccumulator:
         """Yield normalized stream events for an Anthropic raw SSE stream."""
         block_meta: dict[int, dict[str, Any]] = {}
         stop_reason: str | None = None
-        usage_obj: Any = None
-        input_tokens: int = 0
+        saw_message_stop = False
+        served_model: str | None = None
+        output_tokens: int | None = None
+        input_tokens: int | None = None
         cached_tokens: int | None = None
+        write_tokens: int | None = None
 
         yield StreamEvent(type="stream_start", partial=self._snapshot(block_meta))
 
         async for event in vendor_stream:
             event_type = event.type
+            terminal = saw_message_stop or bool(stop_reason)
+            if terminal and event_type != "message_delta":
+                continue
 
             if event_type == "message_start":
+                if served_model is None and hasattr(event, "message"):
+                    served_model = getattr(event.message, "model", None) or None
                 if hasattr(event, "message") and hasattr(event.message, "usage"):
                     start_usage = event.message.usage
-                    input_tokens = getattr(start_usage, "input_tokens", 0)
+                    input_tokens = getattr(start_usage, "input_tokens", None)
                     cached_tokens = getattr(
                         start_usage, "cache_read_input_tokens", None
+                    )
+                    write_tokens = getattr(
+                        start_usage, "cache_creation_input_tokens", None
                     )
 
             elif event_type == "content_block_start":
@@ -95,16 +107,45 @@ class AnthropicStreamAccumulator:
                     yield stream_event
 
             elif event_type == "message_delta":
-                stop_reason = getattr(event.delta, "stop_reason", None)
-                usage_obj = getattr(event, "usage", None)
+                if not terminal:
+                    stop_reason = getattr(event.delta, "stop_reason", None)
+                delta_usage = getattr(event, "usage", None)
+                if delta_usage is not None:
+                    # Refresh cumulative counters only when the delta
+                    # actually carries them; message_start values stand.
+                    if getattr(delta_usage, "output_tokens", None) is not None:
+                        output_tokens = delta_usage.output_tokens
+                    if getattr(delta_usage, "input_tokens", None) is not None:
+                        input_tokens = delta_usage.input_tokens
+                    if (
+                        getattr(delta_usage, "cache_read_input_tokens", None)
+                        is not None
+                    ):
+                        cached_tokens = delta_usage.cache_read_input_tokens
+                    if (
+                        getattr(delta_usage, "cache_creation_input_tokens", None)
+                        is not None
+                    ):
+                        write_tokens = delta_usage.cache_creation_input_tokens
+
+            elif event_type == "message_stop":
+                saw_message_stop = True
+
+        if not saw_message_stop and not stop_reason:
+            raise APIConnectionError(
+                "Anthropic stream ended without terminal stop marker",
+                error_class=ErrorClass.TRANSIENT,
+            )
 
         response = self._convert_response(
             self._assembled_response(
                 block_meta=block_meta,
                 stop_reason=stop_reason,
-                usage_obj=usage_obj,
+                output_tokens=output_tokens,
                 input_tokens=input_tokens,
                 cached_tokens=cached_tokens,
+                write_tokens=write_tokens,
+                served_model=served_model,
             )
         )
         yield StreamEvent(
@@ -290,9 +331,11 @@ class AnthropicStreamAccumulator:
         *,
         block_meta: dict[int, dict[str, Any]],
         stop_reason: str | None,
-        usage_obj: Any,
-        input_tokens: int,
+        output_tokens: int | None,
+        input_tokens: int | None,
         cached_tokens: int | None,
+        write_tokens: int | None = None,
+        served_model: str | None = None,
     ) -> Any:
         content_blocks: list[Any] = []
         for idx in sorted(block_meta):
@@ -331,13 +374,14 @@ class AnthropicStreamAccumulator:
                     )
                 )
 
-        output_tokens: int = getattr(usage_obj, "output_tokens", 0) if usage_obj else 0
         return SimpleNamespace(
+            model=served_model,
             stop_reason=stop_reason or AnthropicStopReason.END_TURN,
             content=content_blocks,
             usage=SimpleNamespace(
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 cache_read_input_tokens=cached_tokens,
+                cache_creation_input_tokens=write_tokens,
             ),
         )

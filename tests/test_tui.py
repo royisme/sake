@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 from textual.containers import VerticalScroll
-from textual.widgets import Static
+from textual.widgets import OptionList, Static
 
 from sake.agent.runtime.tool_events import ToolEvent
 from sake.app.build import build_app_runtime
@@ -944,6 +944,67 @@ async def test_cancelled_turn_does_not_render_error(
         assert "assistant" not in kinds
 
 
+@pytest.mark.asyncio
+async def test_truncated_empty_reply_surfaces_error_and_closes_thinking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sake.app.tui.turn_state import TurnState
+    from sake.app.tui.turn_view import ThinkingBlock
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    error_text = (
+        "Response truncated at max_tokens (finish_reason=length) with empty "
+        "output; increase max_tokens or reduce reasoning effort."
+    )
+    truncated = CompletionResponse(
+        choices=[
+            Choice(
+                finish_reason=FinishReason.LENGTH,
+                message=Message(role=Role.ASSISTANT, content=""),
+            )
+        ]
+    )
+
+    class TruncatedProvider(FakeProvider):
+        def __init__(self, response: CompletionResponse) -> None:
+            super().__init__([response])
+            self.calls = 0
+
+        async def stream_chat_completion(
+            self,
+            messages: list[MessageInput],
+            model: str | None = None,
+            **kwargs: Any,
+        ) -> AsyncIterator[StreamEvent]:
+            self.calls += 1
+            yield StreamEvent(type="thinking_start", delta="Considering")
+            yield StreamEvent(type="thinking_delta", delta=" options")
+            yield StreamEvent(type="done", response=self.responses.pop(0))
+
+    provider = TruncatedProvider(truncated)
+    runtime = build_app_runtime(
+        tmp_path,
+        store=FileTapeStore(tmp_path / "sessions"),
+        provider=provider,
+    )
+    app = SakeApp(runtime=runtime)
+
+    async with app.run_test() as pilot:
+        await pilot.app.submit_text("hello")
+        await pilot.pause()
+
+        assert error_text in _messages(app)
+        assert provider.calls == 1
+        role_tags = [str(w._Static__content) for w in pilot.app.query(".role-tag")]
+        assert not any("auto" in tag for tag in role_tags)
+        assert app._transcript.state_machine.state is TurnState.FAILED
+        assert app._transcript.active_thinking is None
+        thinking_blocks = list(pilot.app.query(ThinkingBlock))
+        assert thinking_blocks
+        assert all(block.finished for block in thinking_blocks)
+
+
 # ---------------------------------------------------------------------------
 # §B task-tree widget wiring
 # ---------------------------------------------------------------------------
@@ -970,7 +1031,7 @@ async def test_task_tree_shows_after_task_command(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """/task add makes the tree visible with the new task."""
+    """/task add fills the hidden sidebar without opening it."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     runtime = build_app_runtime(tmp_path, store=FileTapeStore(tmp_path / "sessions"))
     app = SakeApp(runtime=runtime)
@@ -980,8 +1041,11 @@ async def test_task_tree_shows_after_task_command(
         await pilot.pause()
         sidebar = app.query_one("#sidebar")
         tree = app.query_one("#task-tree", TaskTree)
-        assert sidebar.display is True
+        assert sidebar.display is False
         assert "wire the feature" in tree._build_text()
+        await pilot.press("f2")
+        await pilot.pause()
+        assert sidebar.display is True
 
 
 @pytest.mark.asyncio
@@ -1001,7 +1065,7 @@ async def test_task_tree_reflects_nested_subtasks(
         await pilot.pause()
         sidebar = app.query_one("#sidebar")
         tree = app.query_one("#task-tree", TaskTree)
-        assert sidebar.display is True
+        assert sidebar.display is False
         text = tree._build_text()
         assert "T1 parent" in text
         assert "T1.1 child" in text
@@ -1028,7 +1092,7 @@ async def test_task_tree_lives_in_sidebar_not_dock(
         assert main_col.parent is body
         assert sidebar.parent is body
         assert transcript.parent is main_col
-        assert tree.parent is sidebar
+        assert sidebar in list(tree.ancestors_with_self)
 
 
 # ---------------------------------------------------------------------------
@@ -1059,6 +1123,27 @@ async def test_sessions_picker_groups_sessions_by_day(
     labels = "\n".join(o.prompt for o in opts if not o.disabled)
     assert "first" in labels
     assert "second" in labels
+
+
+@pytest.mark.asyncio
+async def test_sessions_picker_renders_titles_literally(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Titles are user text: the list must not parse them as Rich markup."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    store = FileTapeStore(tmp_path / "sessions")
+    record = store.create(cwd=tmp_path, title="[/] boom")
+    runtime = build_app_runtime(tmp_path, store=store, session_id=record.meta.id)
+    app = SakeApp(runtime=runtime)
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.push_screen(SessionsPicker(store.list()))
+        await pilot.pause()
+        assert app.screen.query_one("#sessions-list", OptionList)._markup is False
+        await pilot.press("escape")
+        await pilot.pause()
 
 
 @pytest.mark.asyncio
@@ -1726,10 +1811,13 @@ async def test_spinner_stays_live_across_streaming_and_tool_calls_above_composer
     async with app.run_test(size=(90, 24)) as pilot:
         await pilot.pause()
         slot = pilot.app.query_one("#turn-status")
-        assert slot.size.height == 1
+        assert slot.size.height == 0
+        assert slot.display is False
 
         await pilot.app._mount_spinner()
+        await pilot.pause()
         assert slot.size.height == 1
+        assert slot.display is True
         spinner = pilot.app._active_spinner
         assert spinner is not None
         assert spinner.parent is slot
@@ -1778,7 +1866,8 @@ async def test_spinner_stays_live_across_streaming_and_tool_calls_above_composer
         assert pilot.app._active_spinner is None
         assert spinner._done is True
         await pilot.pause()
-        assert slot.size.height == 1
+        assert slot.size.height == 0
+        assert slot.display is False
         assert not slot.children
 
 
@@ -1831,3 +1920,89 @@ async def test_composer_stays_visible_on_short_viewport_with_picker_and_autocomp
         await pilot.press("escape")
         await pilot.pause()
         assert await task is None
+
+
+def _cancelled_child_task() -> asyncio.Task[Any]:
+    child = asyncio.create_task(asyncio.sleep(3600))
+    child.cancel()
+    return child
+
+
+@pytest.mark.asyncio
+async def test_command_flow_resume_run_settles_when_only_submission_task_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sake.agent.loop import LoopStatus
+    from sake.app.tui import command_flow, ui_sync
+    from sake.host import HostSubmission
+
+    settled: list[Any] = []
+
+    async def _settle(app, final_loop, sid, runtime, **kwargs):
+        settled.append(final_loop)
+
+    monkeypatch.setattr(command_flow, "settle_final_turn", _settle)
+    monkeypatch.setattr(ui_sync, "finish_turn_chrome", lambda app: None)
+
+    child = _cancelled_child_task()
+
+    class _Host:
+        def snapshot(self, sid: str) -> Any:
+            return SimpleNamespace(status=SimpleNamespace(value="paused"))
+
+        async def resume(self, sid: str, *, on_turn: Any) -> HostSubmission:
+            return HostSubmission(child)
+
+    runtime = object()
+    controller = SimpleNamespace(
+        host=_Host(),
+        runtime=runtime,
+        active_session_id="s1",
+        app=SimpleNamespace(active_session_id="s1"),
+    )
+    await command_flow.resume_run(controller)
+    assert len(settled) == 1
+    assert settled[0].status is LoopStatus.CANCELLED
+    assert settled[0].stop_reason == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_command_flow_resume_run_reraises_when_caller_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sake.app.tui import command_flow, ui_sync
+    from sake.host import HostSubmission
+
+    settled: list[Any] = []
+
+    async def _settle(app, final_loop, sid, runtime, **kwargs):
+        settled.append(final_loop)
+
+    monkeypatch.setattr(command_flow, "settle_final_turn", _settle)
+    monkeypatch.setattr(ui_sync, "finish_turn_chrome", lambda app: None)
+    child = asyncio.create_task(asyncio.sleep(3600))
+    started = asyncio.Event()
+
+    class _Host:
+        def snapshot(self, sid: str) -> Any:
+            return SimpleNamespace(status=SimpleNamespace(value="paused"))
+
+        async def resume(self, sid: str, *, on_turn: Any) -> HostSubmission:
+            started.set()
+            return HostSubmission(child)
+
+    runtime = object()
+    controller = SimpleNamespace(
+        host=_Host(),
+        runtime=runtime,
+        active_session_id="s1",
+        app=SimpleNamespace(active_session_id="s1"),
+    )
+    task = asyncio.create_task(command_flow.resume_run(controller))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert settled == []
+    await asyncio.gather(child, return_exceptions=True)

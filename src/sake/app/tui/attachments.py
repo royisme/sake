@@ -93,6 +93,13 @@ class AttachmentBar(Horizontal):
         self._sync()
         return len(self._items)
 
+    def prepend_all(self, attachments: Sequence[ImageAttachment]) -> None:
+        """Prepend attachments in order ahead of existing draft images."""
+        if not attachments:
+            return
+        self._items = [*attachments, *self._items]
+        self._sync()
+
     def remove_at(self, index: int) -> ImageAttachment | None:
         """Remove and return the attachment at ``index``, if valid."""
         if not (0 <= index < len(self._items)):

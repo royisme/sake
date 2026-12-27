@@ -102,7 +102,9 @@ def _anthropic_wire(
     provider: AnthropicProvider, call: dict[str, Any]
 ) -> dict[str, Any]:
     tools = call["kwargs"].get("tools", [])
-    prepared = provider._prepare_kwargs({"tools": tools})
+    prepared = provider._prepare_kwargs(
+        {"tools": tools}, model=provider.resolve_model(), stream=True
+    )
     system_msg, converted = provider.converter.convert_request(call["messages"])
     marked = provider._mark_message_cache_breakpoint(converted)
     return {

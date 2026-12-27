@@ -1,7 +1,7 @@
 """Composition-root swarm wiring: member sessions, bindings, and model specs.
 
 ``MemberSessionBuilder`` finalizes worker sessions (internal ``SessionMeta``
-tagging plus the Slice-1 fail-closed read-only tool surface) on both spawn and
+tagging plus the fail-closed worker tool surface) on both spawn and
 rehydration. The per-session binding map lets the unified ``build`` +
 ``/reload`` hooks re-inject swarm tools and prompt sections deterministically.
 """
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from weakref import finalize
@@ -17,7 +18,9 @@ from weakref import finalize
 from sake import auth, config
 from sake.agent.harness import AgentSession, Question, auto_deny
 from sake.agent.runtime import RuntimeSession
+from sake.agent.runtime.roots import AccessRoots
 from sake.agent.tools import ToolDefinition
+from sake.app.permission_mode import PermissionMode, shared_permission_mode
 from sake.app.swarm_approvals import SwarmApprovalRouter, WorkerRoute
 from sake.capability.tools import create_core_registry
 from sake.swarm.models import ResolvedModel
@@ -108,8 +111,9 @@ def coordinator_prompt(swarm_id: str) -> str:
         "sender identity is bound to this session.\n"
         "- The swarm tool operates the roster: add (name + brief), model, "
         "kill, title, status, models.\n"
-        "- Workers run read-only in Slice 1 and may only use swarm "
-        "status/models.\n"
+        "- Workers added with workspace='share' work in their own git "
+        "worktree with read, write, edit and bash; other workers can only "
+        "read. Of the swarm tool, workers may use only status and models.\n"
         "- Call swarm_wait whenever you are waiting on members; a matching "
         "board post wakes you."
     )
@@ -121,8 +125,7 @@ def worker_prompt(member_name: str, swarm_id: str, *, share: bool = False) -> st
         "- Your workspace is an isolated git worktree; read, write, edit, "
         "and bash operate there; report results with post_message.\n"
         if share
-        else "- Your workspace access is read-only in Slice 1; report results "
-        "with post_message.\n"
+        else "- Your workspace access is read-only; report results with post_message.\n"
     )
     return (
         "## Swarm mode\n"
@@ -273,12 +276,18 @@ class MemberSessionBuilder:
         prompt = session.session.config.system_prompt
         if section not in prompt:
             prompt = f"{prompt}\n\n{section}"
+        base_config = session.session.config
+        existing_roots = base_config.roots or AccessRoots(primary=base_config.workspace)
+        member_roots = existing_roots.model_copy(update={"read_grants": ()})
         session.session = RuntimeSession(
-            session.session.config.model_copy(update={"system_prompt": prompt}),
+            base_config.model_copy(
+                update={"system_prompt": prompt, "roots": member_roots}
+            ),
             registry,
             policy=self.approvals.wrap_policy(
                 spec.session_id,
                 session.session.executor.policy,
+                owner_mode_fn=partial(self._owner_mode, spec.owner_session_id),
             ),
             stream_sinks=session.session.stream_sinks,
             tool_event_sinks=session.session.tool_event_sinks,
@@ -302,6 +311,10 @@ class MemberSessionBuilder:
                 core_tools=SHARE_CORE_TOOLS if worktree else ("read",),
             ),
         )
+
+    def _owner_mode(self, owner_session_id: str) -> PermissionMode:
+        """The owner session's live mode, whichever runtime last set it."""
+        return shared_permission_mode(self._host.runtimes_on(owner_session_id))
 
     def _owner_ask(self, question: Question) -> Awaitable[str]:
         """Route one worker question to the host's owner ask (fail closed)."""

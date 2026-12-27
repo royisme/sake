@@ -30,8 +30,7 @@ def effective_reasoning(owner: ProviderOptionsHost) -> ReasoningLevel:
         return owner._reasoning_override
     if owner.provider is not None and owner.provider.config.reasoning is not None:
         return owner.provider.config.reasoning
-    registry_default = model_registry.lookup(owner.model).default_reasoning
-    return registry_default or ReasoningLevel.NONE
+    return model_registry.default_reasoning(owner.model)
 
 
 def effective_max_tokens(owner: ProviderOptionsHost) -> int | None:

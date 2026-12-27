@@ -6,9 +6,9 @@ hidden: true
 
 # compose:verify — Evidence before claims
 
-**NO COMPLETION CLAIMS WITHOUT FRESH VERIFICATION EVIDENCE.**
+Claim completion only with fresh verification evidence.
 
-"Should pass," "looks correct," "I think the tests run" are NOT evidence. The evidence is the output of the verification commands you just ran in this session, captured in the tool log.
+"Should pass," "looks correct," "I think the tests run" are not evidence. The evidence is the output of the verification commands you just ran in this session, captured in the tool log.
 
 ## What "verification" means
 
@@ -34,7 +34,7 @@ End the verification turn with a one-line summary:
 verify: pytest -q (exit 0, 642 passed) | ruff check . (exit 0) | pyright (0 errors)
 ```
 
-If anything fails, do NOT claim completion. Hand off to `compose:debug`.
+If anything fails, the work is not complete. Hand off to `compose:debug`.
 
 ## Anti-patterns
 
@@ -45,4 +45,4 @@ If anything fails, do NOT claim completion. Hand off to `compose:debug`.
 
 ## Gate
 
-`compose:verify` is the last step before `compose:merge` (or before stopping if no merge step is in scope). If verify fails, the orchestrator MUST either fix and re-verify, or surface the failure to the user via `compose:ask`. Do not stop with a red gate.
+`compose:verify` is the last step before `compose:merge` (or before stopping if no merge step is in scope). If verify fails, the orchestrator either fixes and re-verifies, or surfaces the failure to the user via `compose:ask`. Do not stop with a red gate.

@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from sake import __version__, config
 from sake.agent.harness.ask import Question, auto_deny
 from sake.agent.loop import LoopStatus
+from sake.agent.runtime.events import RuntimeEvent
 from sake.host import AgentHost
 from sake.host.context import current_session_id
 from sake.host.types import Source
@@ -163,6 +164,20 @@ class _SakeAgent:
             )
             await self._send_update(session_id, update)
 
+        async def on_runtime_event(event: RuntimeEvent) -> None:
+            nonlocal msg_id, streamed
+            if event.type == "loop.provider_retry":
+                msg_id = _message_id("msg_agent")
+                streamed = False
+                await self.dispatch(
+                    Envelope(
+                        channel=AcpChannel.name,
+                        chat_id=session_id,
+                        session_id=session_id,
+                        content="Provider request failed. Retrying…",
+                    )
+                )
+
         result = await manager.handle(
             Envelope(
                 channel=AcpChannel.name,
@@ -172,14 +187,16 @@ class _SakeAgent:
                 source=Source.USER,
             ),
             stream_sink=stream_sink,
+            on_runtime_event=on_runtime_event,
         )
 
-        if not streamed:
-            for envelope in result.envelopes:
-                if self._dispatcher is not None:
-                    await self._dispatcher.dispatch(envelope)
-                else:
-                    await self.dispatch(envelope)
+        for envelope in result.envelopes:
+            if streamed and envelope.metadata.get("kind") != "error":
+                continue
+            if self._dispatcher is not None:
+                await self._dispatcher.dispatch(envelope)
+            else:
+                await self.dispatch(envelope)
         # Consume the cancel flag on EVERY path: a cancel that landed during a
         # command-only turn used to stay in ``_cancelled`` and made the next
         # real prompt report itself as cancelled.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from sake.agent.harness.queues import BusyMode
 from sake.provider.types import ImageAttachment
 
 if TYPE_CHECKING:
@@ -20,6 +21,7 @@ class ChatMode:
         self,
         text: str,
         images: tuple[ImageAttachment, ...] = (),
+        busy_mode: BusyMode | None = None,
     ) -> None:
         """Submit one user message (with optional images) or slash command."""
         text = text.strip()
@@ -32,4 +34,7 @@ class ChatMode:
         if text.startswith("/"):
             await self.app._run_command(text)
             return
-        await self.app._submit_user_turn(text, images=images)
+        if busy_mode is not None:
+            await self.app._submit_user_turn(text, images=images, busy_mode=busy_mode)
+        else:
+            await self.app._submit_user_turn(text, images=images)

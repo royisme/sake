@@ -478,6 +478,8 @@ async def test_reasoning_picker_select_noop_esc_and_headless(
         "low",
         "medium",
         "high",
+        "xhigh",
+        "max",
     ]
     assert runtime.effective_reasoning().value in ("high", "low")
     assert "Reasoning set to" in chosen.message
@@ -759,9 +761,9 @@ async def test_autocomplete_requires_args_prefills_composer(
         started: list[str] = []
         original_start = pilot.app.controller._start_turn
 
-        def capture(text: str) -> None:
+        def capture(text: str, **_kw: Any) -> None:
             started.append(text)
-            return original_start(text)
+            return original_start(text, **_kw)
 
         pilot.app.controller._start_turn = capture  # type: ignore[method-assign]
         composer.text = "/ren"

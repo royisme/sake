@@ -43,10 +43,11 @@ def make_subagent_tool(
             str,
             Field(
                 description=(
-                    "A self-contained task for the sub-agent to complete. The"
-                    " sub-agent runs in a fresh context seeded with an excerpt of"
-                    " the recent parent turns (not the full conversation) and"
-                    " returns only a final answer."
+                    "A self-contained task for the sub-agent to complete. Most"
+                    " agents also get an excerpt of the recent parent turns;"
+                    " some (such as `explore`) get the task alone, so write it"
+                    " to stand on its own. The sub-agent returns only a final"
+                    " answer."
                 ),
             ),
         ),
@@ -110,8 +111,9 @@ def make_subagent_tool(
         name="subagent",
         description=(
             "Spawn a one-level sub-agent to handle a self-contained sub-task "
-            "end-to-end; it is seeded with the recent conversation context and "
-            "returns only its final answer. Pick an `agent` type:\n"
+            "end-to-end; it returns only its final answer. Some agents (such as "
+            "`explore`) see only the task, so write it to stand alone. Pick an "
+            "`agent` type:\n"
             f"{roster}\n"
             "Set `model` to override the agent's model — a cheaper model "
             "(e.g. 'sonnet') or another profile ('profile@model')."

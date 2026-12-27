@@ -255,6 +255,19 @@ async def test_tasks_shard_workers_with_their_own_slice(tmp_path: Path) -> None:
         await env.close()
 
 
+async def test_each_shard_is_finalized_before_its_brief_is_posted(
+    tmp_path: Path,
+) -> None:
+    env = await _env(tmp_path)
+    seen: list[tuple[str, list[str]]] = []
+    env.service.member_ready = lambda name, _sid: seen.append((name, env.board_texts()))
+    try:
+        await env.run(action="add", name="w", brief="same", n=2)
+        assert seen == [("w-1", []), ("w-2", ["@w-1 same"])]
+    finally:
+        await env.close()
+
+
 async def test_tasks_validate_every_name_before_spawning(tmp_path: Path) -> None:
     env = await _env(tmp_path)
     try:

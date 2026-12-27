@@ -4,14 +4,30 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import os
 import struct
 from pathlib import Path
+
+from PIL import Image, ImageOps
 
 from sake.config import config_dir
 from sake.provider.types.media import SUPPORTED_IMAGE_MEDIA_TYPES, ImageAttachment
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+# Providers bill images by area, so a larger image buys detail at several times the
+# input-token cost. 1536 = 2x768 Gemini tiles = 3x512 OpenAI tiles, and sits under
+# Anthropic's 1568 px standard-tier edge.
+MAX_IMAGE_EDGE = 1536
+
+# 4.5MB of base64 payload, headroom below Anthropic's 5MB per-image limit.
+MAX_IMAGE_BASE64_BYTES = int(4.5 * 1024 * 1024)
+TARGET_IMAGE_BYTES = 500 * 1024
+COMFORTABLE_IMAGE_BYTES = TARGET_IMAGE_BYTES // 4
+_JPEG_QUALITIES = (80, 70, 60, 50, 40)
+_SCALE_STEPS = (0.75, 0.5, 0.35, 0.25)
+_MIN_SCALED_EDGE = 100
 
 IMAGE_EXTENSIONS: dict[str, str] = {
     ".png": "image/png",
@@ -19,6 +35,13 @@ IMAGE_EXTENSIONS: dict[str, str] = {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
     ".gif": "image/gif",
+}
+
+# 4:4:4 chroma keeps coloured text in JPEG screenshots sharp.
+_PIL_SAVE_BY_MEDIA_TYPE: dict[str, tuple[str, dict[str, int]]] = {
+    "image/png": ("PNG", {}),
+    "image/jpeg": ("JPEG", {"quality": 85, "subsampling": 0}),
+    "image/webp": ("WEBP", {"quality": 85}),
 }
 
 _EXT_BY_MEDIA_TYPE: dict[str, str] = {
@@ -149,6 +172,124 @@ def _probe_webp(data: bytes) -> tuple[int, int] | None:
     return None
 
 
+def _base64_size(byte_count: int) -> int:
+    return ((byte_count + 2) // 3) * 4
+
+
+def _flatten_to_rgb(img: Image.Image) -> Image.Image:
+    # JPEG has no alpha; composite on white so transparent pixels stay light
+    # instead of showing whatever RGB the encoder stored under alpha 0.
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.getchannel("A"))
+        return background
+    return img if img.mode == "RGB" else img.convert("RGB")
+
+
+def _encode_jpeg(img: Image.Image, quality: int) -> bytes:
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=quality, subsampling=0)
+    return out.getvalue()
+
+
+def _reencode_under_target(img: Image.Image, target_bytes: int) -> bytes:
+    rgb = _flatten_to_rgb(img)
+    best = _encode_jpeg(rgb, _JPEG_QUALITIES[0])
+    if len(best) <= target_bytes and _base64_size(len(best)) <= MAX_IMAGE_BASE64_BYTES:
+        return best
+    for quality in _JPEG_QUALITIES[1:]:
+        candidate = _encode_jpeg(rgb, quality)
+        if len(candidate) < len(best):
+            best = candidate
+        if (
+            len(best) <= target_bytes
+            and _base64_size(len(best)) <= MAX_IMAGE_BASE64_BYTES
+        ):
+            return best
+    orig_w, orig_h = rgb.size
+    for scale in _SCALE_STEPS:
+        w, h = round(orig_w * scale), round(orig_h * scale)
+        if w < _MIN_SCALED_EDGE or h < _MIN_SCALED_EDGE:
+            break
+        scaled = rgb.resize((w, h), Image.Resampling.LANCZOS)
+        for quality in _JPEG_QUALITIES:
+            candidate = _encode_jpeg(scaled, quality)
+            if len(candidate) < len(best):
+                best = candidate
+            if (
+                len(best) <= target_bytes
+                and _base64_size(len(best)) <= MAX_IMAGE_BASE64_BYTES
+            ):
+                return best
+    return best
+
+
+def downscale_image_bytes(
+    data: bytes,
+    media_type: str,
+    *,
+    target_bytes: int = TARGET_IMAGE_BYTES,
+) -> bytes:
+    """Resize and re-encode images exceeding the edge cap or comfortable byte size.
+
+    Images within ``MAX_IMAGE_EDGE`` and ``target_bytes // 4`` (125 KiB by default)
+    pass through untouched. Larger images are scaled to ``MAX_IMAGE_EDGE`` and
+    compressed along a JPEG quality/dimension ladder until within ``target_bytes``.
+    GIFs and undecodable payloads pass through untouched.
+    """
+    if media_type == "image/gif":
+        return data
+    dims = probe_image_dimensions(data, media_type)
+    comfortable_bytes = target_bytes // 4
+    within_edge = dims is not None and max(dims) <= MAX_IMAGE_EDGE
+    if (
+        within_edge
+        and len(data) <= comfortable_bytes
+        and _base64_size(len(data)) <= MAX_IMAGE_BASE64_BYTES
+    ):
+        return data
+
+    save = _PIL_SAVE_BY_MEDIA_TYPE.get(media_type)
+    if save is None:
+        return data
+    fmt, options = save
+    try:
+        with Image.open(io.BytesIO(data)) as src:
+            if getattr(src, "is_animated", False):
+                return data
+            img = ImageOps.exif_transpose(src)
+            if max(img.size) > MAX_IMAGE_EDGE:
+                if img.mode in ("P", "PA", "1"):
+                    img = img.convert("RGBA")
+                img.thumbnail(
+                    (MAX_IMAGE_EDGE, MAX_IMAGE_EDGE), Image.Resampling.LANCZOS
+                )
+            out = io.BytesIO()
+            img.save(out, format=fmt, **options)
+            same_fmt = out.getvalue()
+            if (
+                within_edge
+                and len(data) <= len(same_fmt)
+                and _base64_size(len(data)) <= MAX_IMAGE_BASE64_BYTES
+            ):
+                same_fmt = data
+            if (
+                len(same_fmt) <= comfortable_bytes
+                and _base64_size(len(same_fmt)) <= MAX_IMAGE_BASE64_BYTES
+            ):
+                return same_fmt
+            if media_type == "image/png" or len(same_fmt) > target_bytes:
+                jpeg_best = _reencode_under_target(img, target_bytes)
+                if len(jpeg_best) < len(same_fmt) or len(same_fmt) > target_bytes:
+                    return jpeg_best
+            if _base64_size(len(same_fmt)) > MAX_IMAGE_BASE64_BYTES:
+                return _reencode_under_target(img, target_bytes)
+            return same_fmt
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return data
+
+
 def store_image_bytes(
     data: bytes,
     *,
@@ -171,6 +312,9 @@ def store_image_bytes(
             "Unsupported image format (supported: PNG, JPEG, WebP, GIF)."
         )
 
+    data = downscale_image_bytes(data, resolved_type)
+    # The byte cap may have re-encoded the payload as JPEG.
+    resolved_type = sniff_image_media_type(data) or resolved_type
     digest = hashlib.sha256(data).hexdigest()
     ext = _EXT_BY_MEDIA_TYPE[resolved_type]
     target_dir = storage_dir or default_attachment_dir()

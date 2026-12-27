@@ -220,7 +220,7 @@ def _run_cli(
     args: list[str], home: Path, provider: ScriptedProvider, monkeypatch
 ) -> Any:
     monkeypatch.setenv("SAKE_HOME", str(home))
-    monkeypatch.setattr("sake.capability.cli.current_client", lambda: provider)
+    monkeypatch.setattr("sake.cli_harness_run.current_client", lambda: provider)
     result = CliRunner().invoke(app, ["harness", *args])
     assert result.exit_code == 0, result.output
     return json.loads(result.output.strip().splitlines()[-1])
@@ -386,7 +386,7 @@ def test_harness_run_without_provider_exits_with_clear_error(
     def _no_model() -> None:
         raise RuntimeError("No model selected; run /login then /switch first")
 
-    monkeypatch.setattr("sake.capability.cli.current_client", _no_model)
+    monkeypatch.setattr("sake.cli_harness_run.current_client", _no_model)
     result = CliRunner().invoke(
         app, ["harness", "run", "do work", "--repo-root", str(repo)]
     )
@@ -564,6 +564,42 @@ async def test_run_ralph_blocked_invalid_report_failing_verify_and_round_limit(
     )
     assert outside_git.status == "round_limit"
     assert outside_git.final_report is None and outside_git.workspace_changes is None
+
+
+async def test_run_round_closes_second_controller_when_first_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sake.capability.ralph import _run_round
+
+    closed: list[str] = []
+
+    class _Bad:
+        async def aclose(self) -> None:
+            raise RuntimeError("codemode close failed")
+
+    class _Good:
+        async def aclose(self) -> None:
+            closed.append("context_mode")
+
+    async def _submit(_prompt: str) -> SimpleNamespace:
+        return SimpleNamespace(assistant_text="round text")
+
+    fake_session = SimpleNamespace(
+        loop_config=SimpleNamespace(
+            model_copy=lambda **_kw: SimpleNamespace(stream=False)
+        ),
+        submit_user=_submit,
+        codemode=_Bad(),
+        context_mode=_Good(),
+    )
+    monkeypatch.setattr(
+        "sake.capability.ralph.build_coding_runtime",
+        lambda _spec: fake_session,
+    )
+    config = RalphConfig(objective="o", workspace=tmp_path)
+    text = await _run_round(config, None, None, None, "prompt")  # type: ignore[arg-type]
+    assert text == "round text"
+    assert closed == ["context_mode"]
 
 
 async def test_compute_workspace_changes_summarizes_and_degrades(

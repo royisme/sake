@@ -81,6 +81,8 @@ def _isolate_sake_home(
 ) -> None:
     """Keep every test isolated from the developer's real ~/.sake."""
     monkeypatch.setenv("SAKE_HOME", str(tmp_path / "sake-home"))
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("SAKE_NO_MOTION", raising=False)
 
 
 @pytest.fixture(autouse=True)

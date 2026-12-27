@@ -216,7 +216,7 @@ async def test_wait_line_settled_states_use_plain_honest_copy() -> None:
         await pilot.pause(0.05)
         wait.stop()
         text = _static_text(wait)
-        assert text.startswith("✓ Thought for ") and text.endswith("s")
+        assert text.startswith("✓  Thought for ") and text.endswith("s")
         assert "Poured" not in text
         assert wait._timer is None
 
@@ -226,7 +226,7 @@ async def test_wait_line_settled_states_use_plain_honest_copy() -> None:
         await pilot.pause(0.05)
         wait.stop()
         text = _static_text(wait)
-        assert text.startswith("✓ Done (") and text.endswith("s)")
+        assert text.startswith("✓  Done (") and text.endswith("s)")
         assert "Poured" not in text
 
     app_cancel = _WaitApp(WaitLineData(primary="Thinking…", kind="model_wait"))
@@ -235,7 +235,7 @@ async def test_wait_line_settled_states_use_plain_honest_copy() -> None:
         await pilot.pause(0.05)
         wait.interrupt()
         text = _static_text(wait)
-        assert text.startswith("✗ Interrupted (") and text.endswith("s)")
+        assert text.startswith("⊘  Interrupted (") and text.endswith("s)")
         assert "Cup set down" not in text
 
     app_fail = _WaitApp(WaitLineData(primary="Thinking…", kind="model_wait"))
@@ -243,8 +243,9 @@ async def test_wait_line_settled_states_use_plain_honest_copy() -> None:
         wait = pilot.app.query_one("#wait", WaitLine)
         await pilot.pause(0.05)
         wait.fail()
+        await pilot.pause(0.85)
         text = _static_text(wait)
-        assert text.startswith("✗ Failed (") and text.endswith("s)")
+        assert text.startswith("✗") and "Failed" in text and text.endswith("s)")
         assert "Spilled" not in text
 
 
@@ -300,3 +301,26 @@ async def test_animated_static_unmount_cancels_timer() -> None:
         await anim.remove()
         await pilot.pause()
         assert anim._timer is None
+
+
+def test_reveal_combining_marks_capped_and_linear() -> None:
+    import time
+
+    from sake.app.motion.reveal import RevealBuffer
+
+    buffer = RevealBuffer()
+    buffer.start(0.0)
+    text = "a" + "\u0301" * 20_000
+    started = time.perf_counter()
+    for pos in range(0, len(text), 8):
+        buffer.feed(text[pos : pos + 8])
+    elapsed = time.perf_counter() - started
+    assert elapsed < 2.0
+    out = ""
+    now = 0.0
+    for _ in range(2000):
+        now += 0.05
+        out += buffer.tick(now)
+        if buffer.backlog_chars == 0:
+            break
+    assert out + buffer.flush() == text

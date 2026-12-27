@@ -113,6 +113,47 @@ async def read_clipboard_image() -> tuple[bytes, str, str | None] | None:
     return None
 
 
+async def copy_to_clipboard(text: str) -> bool:
+    """Write ``text`` to the OS clipboard; return True on success."""
+    if not text:
+        return False
+    commands: list[list[str]] = []
+    if sys.platform == "darwin":
+        commands = [["pbcopy"]]
+    elif sys.platform.startswith("linux"):
+        commands = [
+            ["wl-copy"],
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+        ]
+    elif sys.platform == "win32":
+        commands = [["clip"]]
+    for cmd in commands:
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError:
+            continue
+        try:
+            await asyncio.wait_for(
+                proc.communicate(text.encode("utf-8")),
+                timeout=_CLIPBOARD_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            continue
+        if proc.returncode == 0:
+            return True
+    return False
+
+
 async def read_clipboard_text() -> str | None:
     """Read plain text from the OS clipboard, or return ``None`` if unavailable."""
     commands: list[tuple[str, ...]] = []
@@ -240,7 +281,7 @@ def _split_pasted_tokens(text: str) -> list[str]:
 
 def _split_single_line(line: str) -> list[str]:
     direct = _candidate_path(line)
-    if direct is not None and is_supported_image_path(direct):
+    if direct is not None and direct.is_file():
         return [line]
     try:
         parts = shlex.split(line)
@@ -249,15 +290,22 @@ def _split_single_line(line: str) -> list[str]:
     return parts or [line]
 
 
-def extract_pasted_image_paths(text: str) -> list[Path]:
-    """Return paths when pasted text consists solely of existing image file paths."""
+def extract_pasted_file_paths(text: str) -> tuple[list[Path], list[Path]]:
+    """Split pasted file paths into ``(images, other files)``.
+
+    Returns two empty lists unless every token resolves to an existing file.
+    """
     tokens = _split_pasted_tokens(text)
     if not tokens:
-        return []
-    paths: list[Path] = []
+        return [], []
+    images: list[Path] = []
+    files: list[Path] = []
     for token in tokens:
         candidate = _candidate_path(token)
-        if candidate is None or not is_supported_image_path(candidate):
-            return []
-        paths.append(candidate)
-    return paths
+        if candidate is None or not candidate.is_file():
+            return [], []
+        if is_supported_image_path(candidate):
+            images.append(candidate)
+        else:
+            files.append(candidate)
+    return images, files

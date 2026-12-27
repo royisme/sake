@@ -2,9 +2,14 @@
 
 import asyncio
 from collections import deque
+from threading import Lock
 from types import SimpleNamespace
+from typing import Any
 
-from sake.agent.harness import AdmissionDecision, TurnAdmission, TurnManager
+import pytest
+
+from sake.agent.harness import AdmissionDecision, TurnAdmission, TurnManager, queues
+from sake.provider.types import ImageAttachment
 
 
 class _FakeSession:
@@ -129,3 +134,138 @@ async def test_queued_turn_body_never_runs_process() -> None:
     assert second_result == "queued"
     # The text was routed onto the queue for the in-flight run's loop to drain.
     assert list(sess.follow_up_queue) == ["b"]
+
+
+async def _busy_decision(
+    *, steer_when_busy: bool, busy_mode: Any
+) -> tuple[list[AdmissionDecision], _FakeSession]:
+    sess = _FakeSession()
+    manager: TurnManager = TurnManager(sess, steer_when_busy=steer_when_busy)
+    started, release = asyncio.Event(), asyncio.Event()
+    decisions: list[AdmissionDecision] = []
+
+    async def first(_: TurnAdmission) -> None:
+        started.set()
+        await release.wait()
+
+    async def second(admission: TurnAdmission) -> None:
+        decisions.append(admission.decision)
+
+    inflight = asyncio.create_task(manager.handle("a", on_turn=first))
+    await started.wait()
+    kwargs: dict[str, Any] = {} if busy_mode is None else {"busy_mode": busy_mode}
+    await manager.handle("b", on_turn=second, **kwargs)
+    release.set()
+    await inflight
+    return decisions, sess
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("steer_when_busy", "busy_mode", "expected"),
+    [
+        (True, "follow_up", AdmissionDecision.FOLLOW_UP),
+        (False, "steer", AdmissionDecision.STEER),
+        (True, None, AdmissionDecision.STEER),
+        (False, None, AdmissionDecision.FOLLOW_UP),
+    ],
+)
+async def test_busy_mode_overrides_steer_when_busy(
+    steer_when_busy: bool, busy_mode: Any, expected: AdmissionDecision
+) -> None:
+    decisions, sess = await _busy_decision(
+        steer_when_busy=steer_when_busy, busy_mode=busy_mode
+    )
+    assert decisions == [expected]
+    if expected is AdmissionDecision.STEER:
+        assert list(sess.steering_queue) == ["b"]
+        assert not sess.follow_up_queue
+    else:
+        assert list(sess.follow_up_queue) == ["b"]
+        assert not sess.steering_queue
+
+
+def _queue_owner() -> SimpleNamespace:
+    return SimpleNamespace(
+        _queue_lock=Lock(),
+        steering_queue=deque(),
+        follow_up_queue=deque(),
+        queue_mode="all",
+        _queue_rev=0,
+    )
+
+
+def test_queues_snapshot_order_and_pop_last_rev_and_mode_guards() -> None:
+    owner = _queue_owner()
+    image = ImageAttachment(path="/tmp/a.png", media_type="image/png", name="a.png")
+    queues.steer(owner, "steer one", images=[image])
+    queues.follow_up(owner, "queued one")
+    queues.steer(owner, "steer two")
+    queues.follow_up(owner, "queued two")
+
+    snap = queues.snapshot(owner)
+    assert [(item.text, item.mode) for item in snap.items] == [
+        ("steer one", "steer"),
+        ("steer two", "steer"),
+        ("queued one", "follow_up"),
+        ("queued two", "follow_up"),
+    ]
+    assert snap.items[0].images == (image,)
+
+    assert queues.pop_last(owner, expected_rev=snap.revision - 1) is None
+    assert len(queues.snapshot(owner).items) == 4
+    assert (
+        queues.pop_last(owner, expected_rev=snap.revision, expected_mode="steer")
+        is None
+    )
+    assert len(queues.snapshot(owner).items) == 4
+
+    popped = queues.pop_last(
+        owner, expected_rev=snap.revision, expected_mode="follow_up"
+    )
+    assert popped is not None and popped.text == "queued two"
+    snap2 = queues.snapshot(owner)
+    assert snap2.revision > snap.revision
+    popped2 = queues.pop_last(
+        owner, expected_rev=snap2.revision, expected_mode="follow_up"
+    )
+    assert popped2 is not None and popped2.text == "queued one"
+    snap3 = queues.snapshot(owner)
+    popped3 = queues.pop_last(owner, expected_rev=snap3.revision, expected_mode="steer")
+    assert popped3 is not None and popped3.text == "steer two"
+    assert popped3.mode == "steer"
+
+
+@pytest.mark.asyncio
+async def test_wait_when_busy_serializes_as_process_without_queueing() -> None:
+    sess = _FakeSession()
+    manager: TurnManager = TurnManager(sess, steer_when_busy=True)
+    started, release = asyncio.Event(), asyncio.Event()
+    order: list[tuple[str, AdmissionDecision]] = []
+
+    async def first(admission: TurnAdmission) -> None:
+        order.append(("first_start", admission.decision))
+        started.set()
+        await release.wait()
+        order.append(("first_end", admission.decision))
+
+    async def second(admission: TurnAdmission) -> None:
+        order.append(("second", admission.decision))
+
+    inflight = asyncio.create_task(manager.handle("a", on_turn=first))
+    await started.wait()
+    waiting = asyncio.create_task(
+        manager.handle("b", on_turn=second, wait_when_busy=True)
+    )
+    await asyncio.sleep(0.02)
+    assert not waiting.done()
+    assert not sess.follow_up_queue
+    assert not sess.steering_queue
+
+    release.set()
+    await asyncio.gather(inflight, waiting)
+    assert order == [
+        ("first_start", AdmissionDecision.PROCESS),
+        ("first_end", AdmissionDecision.PROCESS),
+        ("second", AdmissionDecision.PROCESS),
+    ]

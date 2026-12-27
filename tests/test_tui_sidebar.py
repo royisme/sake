@@ -143,7 +143,7 @@ async def test_single_turn_chat_keeps_sidebar_hidden_during_and_after_turn(
 
 
 @pytest.mark.asyncio
-async def test_paused_run_shows_sidebar_then_hides_once_a_run_completes(
+async def test_paused_run_summary_waits_for_user_to_open_sidebar(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -174,8 +174,12 @@ async def test_paused_run_shows_sidebar_then_hides_once_a_run_completes(
 
         await app.submit_text("/run pause")
         assert app.host.snapshot(sid).status is HostRunStatus.PAUSED
-        assert _sidebar(app) == (True, True)
+        assert _sidebar(app) == (False, True)
         assert "paused" in str(app.query_one("#run-summary").content)
+
+        await pilot.press("f2")
+        await pilot.pause()
+        assert _sidebar(app) == (True, True)
 
         await app.submit_text("/run cancel")
         assert app.host.snapshot(sid).status is HostRunStatus.CANCELLED
@@ -183,32 +187,34 @@ async def test_paused_run_shows_sidebar_then_hides_once_a_run_completes(
 
         await app.submit_text("hi")
         assert app.host.snapshot(sid).status is HostRunStatus.COMPLETED
-        assert _sidebar(app) == (False, False)
+        assert _sidebar(app) == (True, False)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("size", "shown"), [(WIDE, True), (NARROW, False)])
-async def test_task_tree_sidebar_follows_viewport_width(
+async def test_task_tree_sidebar_opens_on_demand_at_any_width(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    size: tuple[int, int],
-    shown: bool,
 ) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     runtime = build_app_runtime(tmp_path, store=FileTapeStore(tmp_path / "sessions"))
     app = SakeApp(runtime=runtime)
 
-    async with app.run_test(size=size) as pilot:
+    async with app.run_test(size=WIDE) as pilot:
         await pilot.app.submit_text("/task add wire the feature")
         await pilot.pause()
         tree = pilot.app.query_one("#task-tree", TaskTree)
         assert "wire the feature" in tree._build_text()
-        assert pilot.app.query_one("#sidebar").display is shown
+        sidebar = pilot.app.query_one("#sidebar")
+        assert sidebar.display is False
 
-        if shown:
-            await pilot.resize_terminal(*NARROW)
-            await pilot.pause()
-            assert pilot.app.query_one("#sidebar").display is False
-            await pilot.resize_terminal(*WIDE)
-            await pilot.pause()
-            assert pilot.app.query_one("#sidebar").display is True
+        await pilot.press("f2")
+        await pilot.pause()
+        assert sidebar.display is True
+
+        await pilot.resize_terminal(*NARROW)
+        await pilot.pause()
+        assert sidebar.display is True
+
+        await pilot.resize_terminal(*WIDE)
+        await pilot.pause()
+        assert sidebar.display is True

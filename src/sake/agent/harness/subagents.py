@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import uuid
 from typing import Any, Protocol
 
@@ -20,14 +22,42 @@ from sake.agent.harness.subagent_tree import (
 from sake.agent.harness.tasks import TaskLedger
 from sake.agent.loop import AgentLoop, LoopConfig, LoopStatus
 from sake.agent.runtime import InMemoryTape, RuntimeSession, TapeEntryKind
-from sake.agent.runtime.events import ApprovalRequest, BeforeToolCall
+from sake.agent.runtime.aux_metering import MeteredClient
+from sake.agent.runtime.events import ApprovalRequest, BeforeToolCall, RuntimeEvent
+from sake.agent.runtime.nested import (
+    enter_active_model,
+    enter_subagent_context,
+    leave_active_model,
+    leave_subagent_context,
+)
+from sake.agent.runtime.roots import AccessRoots
+from sake.agent.runtime.spill import artifacts_root
 from sake.agent.tools import ToolRegistry
 from sake.provider import model_registry
 from sake.provider.client import ProviderClient
-from sake.provider.types import ReasoningLevel
 from sake.roles import ROLE_SLOT_SET, resolve_role_model
 
 _SUBAGENT_TAIL_TURNS = 4
+_MODES_START = "<!-- sake:modes:start -->"
+_MODES_END = "<!-- sake:modes:end -->"
+
+
+def _strip_parent_modes_block(prompt: str) -> str:
+    start = prompt.find(_MODES_START)
+    if start < 0:
+        return prompt
+    end = prompt.find(_MODES_END, start + len(_MODES_START))
+    if end < 0:
+        return prompt
+    prefix = prompt[:start]
+    suffix = prompt[end + len(_MODES_END) :]
+    if prefix.endswith("\n\n") and suffix.startswith("\n\n"):
+        return prefix[:-2] + suffix
+    if prefix.endswith("\n\n") and not suffix.strip():
+        return prefix[:-2]
+    if not prefix.strip() and suffix.startswith("\n\n"):
+        return suffix[2:]
+    return prefix + suffix
 
 
 class ModelSpecHost(Protocol):
@@ -98,9 +128,7 @@ def request_kwargs_for(
         return {}
     reasoning = client.config.reasoning
     if reasoning is None:
-        reasoning = (
-            model_registry.lookup(model).default_reasoning or ReasoningLevel.NONE
-        )
+        reasoning = model_registry.default_reasoning(model)
     max_tokens = client.config.max_tokens
     if max_tokens is None:
         max_tokens = model_registry.lookup(model).max_tokens
@@ -142,6 +170,15 @@ def resolve_model_spec(
     return owner.provider, model, request_kwargs_for(owner.provider, model)
 
 
+def spec_profile(owner: Any, spec: str | None) -> str | None:
+    """The profile a model spec runs on, as ``resolve_model_spec`` picks it."""
+    if spec in ROLE_SLOT_SET:
+        spec = resolve_role_model(spec, getattr(owner, "role_models", {}))
+    if spec and "@" in spec:
+        return spec.split("@", 1)[0]
+    return getattr(owner, "profile", None)
+
+
 def resolve_subagent_runtime(
     owner: SubagentHost,
     spec: str | None,
@@ -157,6 +194,21 @@ def tree_tracker(owner: SubagentHost) -> SubagentTreeTracker:
         tracker = SubagentTreeTracker()
         owner.subagent_tree = tracker  # pyright: ignore[reportAttributeAccessIssue]
     return tracker
+
+
+async def _emit_lifecycle(
+    owner: SubagentHost, child_id: str, name: str, role: str | None, status: str
+) -> None:
+    emit = getattr(owner.session.bus, "emit", None)
+    if callable(emit):
+        outcome = emit(
+            RuntimeEvent(
+                "subagent.lifecycle",
+                {"child_id": child_id, "name": name, "role": role, "status": status},
+            )
+        )
+        if inspect.isawaitable(outcome):
+            await outcome
 
 
 async def run_subagent(
@@ -229,15 +281,26 @@ async def _run_subagent(
         return SubagentOutput("No model selected; cannot spawn sub-agent.", seal)
     tracker = tree_tracker(owner)
     child_id = child_id or f"sub-{uuid.uuid4().hex[:8]}"
+    agent_name = child_id
+    agent_role = model
     try:
-        depth = tracker.register(child_id, parent_id=parent_id, task=task)
+        depth = tracker.register(
+            child_id,
+            parent_id=parent_id,
+            task=task,
+            name=agent_name,
+            role=agent_role,
+        )
     except (SubagentDepthExceeded, UnknownSubagentParent) as exc:
         owner.session.tape.append_event("subagent.rejected", {"reason": str(exc)})
         return SubagentOutput(f"Cannot spawn sub-agent: {exc}", seal)
+    await _emit_lifecycle(owner, child_id, agent_name, agent_role, "running")
+    final_status: str = "done"
     try:
         client, sub_model, sub_kwargs = resolve_subagent_runtime(owner, model)
     except (KeyError, RuntimeError) as exc:
-        tracker.mark_done(child_id)
+        tracker.mark_done(child_id, status="failed")
+        await _emit_lifecycle(owner, child_id, agent_name, agent_role, "failed")
         return SubagentOutput(f"Cannot spawn sub-agent: {exc}", seal, depth=depth)
     fork = InMemoryTape()
     if context != "fresh":
@@ -246,12 +309,37 @@ async def _run_subagent(
         if preamble:
             fork.append_user(preamble)
     fork.append_user(task)
-    updates: dict[str, Any] = {"task_ledger_context": owner.tasks.render()}
-    if prompt_suffix:
-        updates["system_prompt"] = (
-            f"{owner.session.config.system_prompt}\n\n{prompt_suffix}".strip()
+    base_prompt = _strip_parent_modes_block(owner.session.config.system_prompt)
+    updates: dict[str, Any] = {
+        "task_ledger_context": owner.tasks.render(),
+        "system_prompt": (
+            f"{base_prompt}\n\n{prompt_suffix}".strip()
+            if prompt_suffix
+            else base_prompt
+        ),
+    }
+    base_config = owner.session.config.model_copy(update=updates)
+    workspace = getattr(base_config, "workspace", None)
+    parent_roots = getattr(base_config, "roots", None)
+    artifact_grants = (
+        tuple(
+            grant
+            for grant in parent_roots.read_grants
+            if grant.path == artifacts_root(workspace)
         )
-    sub_config = owner.session.config.model_copy(update=updates)
+        if parent_roots is not None and workspace is not None
+        else ()
+    )
+    sub_config = base_config.model_copy(
+        update={
+            "confine_reads": True,
+            "roots": (
+                AccessRoots(primary=workspace, read_grants=artifact_grants)
+                if workspace is not None
+                else None
+            ),
+        }
+    )
     sub = RuntimeSession(
         sub_config,
         registry,
@@ -265,24 +353,68 @@ async def _run_subagent(
         "subagent.start",
         {"task": task, "model": sub_model, "child_id": child_id, "depth": depth},
     )
+    # ponytail: mirrors config.DEFAULT_SESSION_MAX_STEPS (harness avoids config).
+    sub_loop_config = (
+        owner.loop_config
+        if owner.loop_config.max_steps is not None
+        else owner.loop_config.model_copy(update={"max_steps": 60})
+    )
+    sub_token = enter_subagent_context()
+    model_token = enter_active_model(sub_model, spec=model or sub_model)
     try:
-        result = await AgentLoop(
+        metered_client = MeteredClient(
             client,
+            owner.session.tape,
+            source="subagent",
+            caller=child_id,
+            provider=spec_profile(owner, model),
+        )
+        result = await AgentLoop(
+            metered_client,
             sub,
-            owner.loop_config,
+            sub_loop_config,
             model=sub_model,
             request_kwargs=sub_kwargs,
+            propagate_cancel=True,
         ).run()
         commit = SealCommitResult(SealState.OPEN)
         if schema is not None and result.status is not LoopStatus.CANCELLED:
             commit = await seal.try_commit(result.assistant_text, schema)
+    except asyncio.CancelledError:
+        final_status = "cancelled"
+        owner.session.tape.append_event(
+            "subagent.cancelled",
+            {
+                "task": task,
+                "model": sub_model,
+                "steps": sum(
+                    1 for entry in fork.entries if entry.kind == TapeEntryKind.ASSISTANT
+                ),
+            },
+        )
+        raise
+    except Exception:
+        final_status = "failed"
+        raise
     finally:
+        leave_active_model(model_token)
+        leave_subagent_context(sub_token)
         owner._subagents_in_flight -= 1
-        tracker.mark_done(child_id)
+        resolved = locals().get("result")
+        if final_status == "done" and resolved is not None:
+            if resolved.status is LoopStatus.CANCELLED:
+                final_status = "cancelled"
+            elif resolved.status in (
+                LoopStatus.PROVIDER_ERROR,
+                LoopStatus.TOOL_ERROR,
+            ):
+                final_status = "failed"
+        tracker.mark_done(child_id, status=final_status)  # type: ignore[arg-type]
+        await _emit_lifecycle(owner, child_id, agent_name, agent_role, final_status)
     if result.status is LoopStatus.CANCELLED:
         owner.session.tape.append_event(
             "subagent.cancelled",
-            {"task": task, "model": sub_model},
+            {"task": task, "model": sub_model, "steps": len(result.steps)},
         )
         text = result.assistant_text or "(sub-agent cancelled)"
     else:

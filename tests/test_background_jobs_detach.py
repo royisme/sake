@@ -176,7 +176,7 @@ async def test_tui_ctrl_b_detaches_running_bash_and_updates_status_badge(
         assert bash_tool_def is not None
         bash_task = asyncio.create_task(
             bash_tool_def.handler(
-                BashInput(cmd="echo GO; sleep 0.2; echo DONE"),
+                BashInput(cmd="echo GO; sleep 2; echo DONE"),
                 ToolContext(
                     tool_call_id="c1",
                     on_update=on_update,

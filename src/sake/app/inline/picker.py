@@ -5,16 +5,19 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Callable
+from functools import lru_cache
 from typing import Any
 
 from prompt_toolkit import Application
 from prompt_toolkit.application.current import get_app_or_none
 from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.data_structures import Point
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import HSplit, Layout, VSplit, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
+from prompt_toolkit.layout.screen import Char
 from prompt_toolkit.styles import Style
 from rich.cells import cell_len, chop_cells
 
@@ -54,6 +57,7 @@ class _Picker:
         self.question = question
         self.query = ""
         self.index = 0
+        self.scroll = 0
         self.custom = False
         self.result: str | None = None
         if isinstance(question, PickerRequest):
@@ -95,8 +99,28 @@ class _Picker:
         start = min(max(0, self.index - MAX_VISIBLE_OPTIONS // 2), total - 10)
         return start, start + MAX_VISIBLE_OPTIONS
 
-    def header(self) -> StyleAndTextTuples:
-        return [("class:header", self.question.prompt)] if self.question.prompt else []
+    def header(self, width: int | None = None) -> StyleAndTextTuples:
+        if not (prompt := self.question.prompt):
+            return []
+        text = prompt if width is None else "\n".join(_wrap(prompt, width))
+        return [("class:header", text)]
+
+    def scroll_by(self, delta: int, height: int, total: int) -> None:
+        self.scroll = max(0, min(self.scroll + delta, total - height))
+
+    def clamp_scroll(self, width: int, height: int) -> int:
+        """Tighten ``scroll`` to the wrapped prompt at the current size.
+
+        Widening the terminal reduces wrapped rows; without this the cursor
+        row lands past the last line and rendering clears the approval.
+        """
+        if not self.question.prompt:
+            self.scroll = 0
+            return self.scroll
+        text = "".join(part[1] for part in self.header(width))
+        total = text.count("\n") + 1 if text else 0
+        self.scroll = max(0, min(self.scroll, max(0, total - height)))
+        return self.scroll
 
     def footer(self) -> StyleAndTextTuples:
         return [("class:footer", CUSTOM_FOOTER if self.custom else self._footer_text)]
@@ -116,6 +140,23 @@ class _Picker:
             marker = SELECTED if selected else "  "
             fragments.append((style, _clip(marker + choice.label, width)))
         return fragments
+
+
+@lru_cache(maxsize=4)
+def _wrap(text: str, width: int) -> tuple[str, ...]:
+    """Split into screen rows, measuring characters as prompt_toolkit draws them."""
+    rows: list[str] = []
+    for line in text.split("\n"):
+        row, used = "", 0
+        for char in line:
+            size = Char(char).width
+            if row and used + size > width:
+                rows.append(row)
+                row, used = "", 0
+            row += char
+            used += size
+        rows.append(row)
+    return tuple(rows)
 
 
 def _clip(text: str, width: int) -> str:
@@ -147,13 +188,37 @@ def _build_app(state: _Picker, input: Any, output: Any) -> Application[None]:
         app.layout.focus(model_window if custom else list_focus())
         app.invalidate()
 
-    def prompt_header() -> Window:
-        return Window(
-            FormattedTextControl(state.header),
-            wrap_lines=True,
-            dont_extend_height=True,
-            height=Dimension(min=1, max=12),
-        )
+    # prompt_toolkit scrolls only unwrapped windows, and only to keep the cursor
+    # visible, so the text is wrapped beforehand and the cursor marks the top row.
+    def clamped_scroll() -> int:
+        info = header_window.render_info
+        height = info.window_height if info is not None else 12
+        return state.clamp_scroll(_columns(), height)
+
+    header_window = Window(
+        FormattedTextControl(
+            lambda: state.header(_columns()),
+            get_cursor_position=lambda: Point(0, clamped_scroll()),
+        ),
+        get_vertical_scroll=lambda _window: clamped_scroll(),
+        dont_extend_height=True,
+        height=Dimension(min=1, max=12),
+    )
+
+    def scroll_header(delta: int = 0, *, pages: int = 0) -> None:
+        if info := header_window.render_info:
+            height = info.window_height
+            state.scroll_by(delta + pages * height, height, info.content_height)
+
+    def footer() -> StyleAndTextTuples:
+        # Drawn after the header, so render_info already describes this frame.
+        info = header_window.render_info
+        if info is None or info.content_height <= info.window_height:
+            return state.footer()
+        top = info.vertical_scroll
+        shown = f"{top + 1}-{top + info.window_height}/{info.content_height}"
+        hint = f"Lines {shown} · PgUp/PgDn scroll · "
+        return [("class:filter", hint), *state.footer()]
 
     def label(text: str, width: int | None = None) -> Window:
         return Window(
@@ -174,7 +239,7 @@ def _build_app(state: _Picker, input: Any, output: Any) -> Application[None]:
         return filter_window if question.searchable else list_window
 
     def container(custom: bool) -> HSplit:
-        rows: list[Any] = [prompt_header()] if question.prompt else []
+        rows: list[Any] = [header_window] if question.prompt else []
         if custom:
             prompt_text = (
                 "Value: "
@@ -187,8 +252,7 @@ def _build_app(state: _Picker, input: Any, output: Any) -> Application[None]:
             if question.searchable:
                 rows.append(VSplit([label("Filter: ", 8), filter_window]))
             rows.append(list_window)
-        footer = Window(FormattedTextControl(state.footer), height=1)
-        return HSplit([*rows, footer])
+        return HSplit([*rows, Window(FormattedTextControl(footer), height=1)])
 
     @bindings.add("up")
     @bindings.add("c-p")
@@ -203,6 +267,22 @@ def _build_app(state: _Picker, input: Any, output: Any) -> Application[None]:
         if not state.custom:
             state.move(1)
             event.app.invalidate()
+
+    @bindings.add("pageup")
+    def _page_up(event: Any) -> None:
+        scroll_header(pages=-1)
+
+    @bindings.add("pagedown")
+    def _page_down(event: Any) -> None:
+        scroll_header(pages=1)
+
+    @bindings.add("s-up")
+    def _line_up(event: Any) -> None:
+        scroll_header(-1)
+
+    @bindings.add("s-down")
+    def _line_down(event: Any) -> None:
+        scroll_header(1)
 
     @bindings.add("enter")
     def _enter(event: Any) -> None:

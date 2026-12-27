@@ -10,8 +10,19 @@ class ToolRegistry:
 
     def __init__(self, tools: Iterable[ToolDefinition] | None = None) -> None:
         self._tools: dict[str, ToolDefinition] = {}
+        self._model_filter: Callable[[ToolDefinition], bool] | None = None
         for tool in tools or ():
             self.register(tool)
+
+    def set_model_filter(
+        self, predicate: Callable[[ToolDefinition], bool] | None
+    ) -> None:
+        """Set a filter restricting which tools appear in ``model_specs()``."""
+        self._model_filter = predicate
+
+    def is_model_visible(self, tool: ToolDefinition) -> bool:
+        """Return True when ``tool`` is exposed in ``model_specs()``."""
+        return self._model_filter is None or bool(self._model_filter(tool))
 
     def register(self, tool: ToolDefinition) -> None:
         """Register a tool definition, rejecting duplicate names."""
@@ -53,16 +64,23 @@ class ToolRegistry:
 
     def model_specs(self) -> list[dict[str, object]]:
         """Return OpenAI-shaped model-visible tool schemas."""
-        return [model_spec(tool) for tool in self._tools.values()]
+        return [
+            model_spec(tool)
+            for tool in self._tools.values()
+            if self.is_model_visible(tool)
+        ]
 
 
 def model_spec(tool: ToolDefinition) -> dict[str, object]:
     """Render one tool definition as an OpenAI function tool spec."""
+    parameters = tool.input_schema
+    if parameters is None:
+        parameters = tool.input_model.model_json_schema()
     return {
         "type": "function",
         "function": {
             "name": tool.name,
             "description": tool.description,
-            "parameters": tool.input_model.model_json_schema(),
+            "parameters": parameters,
         },
     }

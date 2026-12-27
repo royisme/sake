@@ -18,6 +18,7 @@ from sake.agent.runtime.context_projection import (
 )
 from sake.agent.tools import ToolTimeoutError
 from sake.agent.tools.operations import Operations
+from sake.capability.git_ops import current_git_branch
 from sake.capability.plan_mode import PlanDocument, PlanModeStatus, PlanReviewer
 from sake.capability.sandbox import SandboxMode
 from sake.capability.tools import BashInput, LocalOperations
@@ -182,6 +183,7 @@ def attach_context_projection(
     app.session.context_builder.context_projection = projection
     app.session.context_builder.runtime_state = RuntimeContextState(
         cwd=str(app.workspace),
+        git_branch=current_git_branch(app.workspace),
         active_profile=active_profile,
         active_goal=active_goal,
         plan_mode=(

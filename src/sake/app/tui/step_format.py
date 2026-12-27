@@ -9,6 +9,7 @@ from typing import Any, Protocol
 from rich.cells import cell_len
 from rich.text import Text
 
+from sake.app.tui.diff_format import format_diff_stats, format_diff_stats_text
 from sake.app.tui.turn_state import (
     StepRecord,
     StepState,
@@ -202,7 +203,25 @@ def _exit_text(step: StepRecord) -> tuple[str, str | None]:
         return f"exit {step.exit_code}", "muted"
     if step.state is StepState.FAILED:
         return "failed", "red"
+    if step.tool_name == "run_code" and step.dispatch_count is not None:
+        unit = "call" if step.dispatch_count == 1 else "calls"
+        return f"{step.dispatch_count} {unit}", "muted"
     return "", None
+
+
+def _append_diff_stats_col(
+    text: Text, diff: dict[str, Any] | None, cols: int, theme: ThemeLike
+) -> None:
+    plain = format_diff_stats(diff)
+    styled = format_diff_stats_text(diff, theme)
+    if not plain or styled is None:
+        text.append(" " * cols)
+        return
+    if cell_len(plain) > cols:
+        text.append(truncate_cols(plain, cols), style=_style(theme, "muted"))
+        return
+    text.append(" " * (cols - cell_len(plain)))
+    text.append_text(styled)
 
 
 def format_step_row(
@@ -213,7 +232,9 @@ def format_step_row(
     effective = width if width > 0 else 100
     show_lines = effective >= 100
     show_exit = effective >= 84
-    right_cols = 9
+    diff_plain = format_diff_stats(step.diff)
+    narrow_diff = not show_exit and bool(diff_plain)
+    right_cols = max(9, cell_len(diff_plain) + 1) if narrow_diff else 9
     if show_exit:
         right_cols += 10
     if show_lines:
@@ -234,16 +255,22 @@ def format_step_row(
     exit_text, exit_token = _exit_text(step)
     if show_exit:
         text.append(" ")
-        text.append(pad_left(exit_text, 9), style=_style(resolved, exit_token))
+        if diff_plain and not exit_text:
+            _append_diff_stats_col(text, step.diff, 9, resolved)
+        else:
+            text.append(pad_left(exit_text, 9), style=_style(resolved, exit_token))
     if show_lines:
         lines_text = f"{step.line_count} lines" if step.line_count is not None else ""
         text.append(" ")
         text.append(pad_left(lines_text, 9), style=_style(resolved, "muted"))
     text.append(" ")
-    text.append(
-        pad_left(format_step_duration(step.duration_s), 8),
-        style=_style(resolved, "muted"),
-    )
+    if narrow_diff:
+        _append_diff_stats_col(text, step.diff, right_cols - 1, resolved)
+    else:
+        text.append(
+            pad_left(format_step_duration(step.duration_s), 8),
+            style=_style(resolved, "muted"),
+        )
     return text
 
 
@@ -340,14 +367,24 @@ def format_activity_header(
     text = Text()
     text.append(glyph + " ", style=_state_style(resolved, state_name))
     unit = "step" if count == 1 else "steps"
+    nested_calls = sum(
+        s.dispatch_count
+        for s in steps
+        if s.tool_name == "run_code" and s.dispatch_count
+    )
+    nested_suffix = (
+        f" · {nested_calls} {'call' if nested_calls == 1 else 'calls'}"
+        if nested_calls > 0
+        else ""
+    )
     if effective < 100:
-        main = f"{chevron} Activity · {count} {unit}"
+        main = f"{chevron} Activity · {count} {unit}{nested_suffix}"
         if duration_text and cell_len(main) + cell_len(duration_text) + 3 <= effective:
             main += f" · {duration_text}"
         text.append(main, style=_style(resolved, "fg", bold=True))
         return text
 
-    main = f"{chevron} Activity · {count} {unit}"
+    main = f"{chevron} Activity · {count} {unit}{nested_suffix}"
     if duration_text:
         main += f" · {duration_text}"
     counts = step_counts_summary(steps)

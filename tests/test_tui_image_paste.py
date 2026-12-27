@@ -154,42 +154,69 @@ def _capture_notifications(
     return notes
 
 
-def test_extract_pasted_image_paths_single_png(tmp_path: Path) -> None:
+def test_extract_pasted_file_paths_single_png(tmp_path: Path) -> None:
     img = tmp_path / "shot.png"
     img.write_bytes(_make_png())
-    assert tui_clipboard.extract_pasted_image_paths(str(img)) == [img]
+    assert tui_clipboard.extract_pasted_file_paths(str(img)) == ([img], [])
 
 
-def test_extract_pasted_image_paths_quoted_and_escaped_spaces(tmp_path: Path) -> None:
+def test_extract_pasted_file_paths_quoted_and_escaped_spaces(tmp_path: Path) -> None:
     img = tmp_path / "my screen shot.png"
     img.write_bytes(_make_png())
     quoted = f"'{img}'"
     escaped = str(img).replace(" ", "\\ ")
-    assert tui_clipboard.extract_pasted_image_paths(quoted) == [img]
-    assert tui_clipboard.extract_pasted_image_paths(escaped) == [img]
+    assert tui_clipboard.extract_pasted_file_paths(quoted) == ([img], [])
+    assert tui_clipboard.extract_pasted_file_paths(escaped) == ([img], [])
 
 
-def test_extract_pasted_image_paths_file_uri_with_encoded_space(
+def test_extract_pasted_file_paths_file_uri_with_encoded_space(
     tmp_path: Path,
 ) -> None:
     img = tmp_path / "my shot.png"
     img.write_bytes(_make_png())
     uri = img.as_uri()
     assert "%20" in uri
-    assert tui_clipboard.extract_pasted_image_paths(uri) == [img]
+    assert tui_clipboard.extract_pasted_file_paths(uri) == ([img], [])
 
 
-def test_extract_pasted_image_paths_multiline_multiple_images(tmp_path: Path) -> None:
+def test_extract_pasted_file_paths_multiline_multiple_images(tmp_path: Path) -> None:
     img1 = tmp_path / "one.png"
     img2 = tmp_path / "two space.png"
     img3 = tmp_path / "three space.jpg"
     for p in (img1, img2, img3):
         p.write_bytes(_make_png())
     pasted = f"{img1}\n'{img2}'\n{img3.as_uri()}"
-    assert tui_clipboard.extract_pasted_image_paths(pasted) == [img1, img2, img3]
+    assert tui_clipboard.extract_pasted_file_paths(pasted) == ([img1, img2, img3], [])
 
 
-def test_extract_pasted_image_paths_rejects_mixed_missing_or_non_image(
+def test_extract_pasted_file_paths_mixed_image_and_other_files(
+    tmp_path: Path,
+) -> None:
+    img1 = tmp_path / "one.png"
+    img1.write_bytes(_make_png())
+    img2 = tmp_path / "two.png"
+    img2.write_bytes(_make_png())
+    py_file = tmp_path / "script.py"
+    py_file.write_text("print(1)\n", encoding="utf-8")
+    notes = tmp_path / "my notes.txt"
+    notes.write_text("hi\n", encoding="utf-8")
+    pasted = f"{img1}\n{py_file}\n{img2}\n{notes}"
+    assert tui_clipboard.extract_pasted_file_paths(pasted) == (
+        [img1, img2],
+        [py_file, notes],
+    )
+
+
+def test_extract_pasted_file_paths_only_non_images(tmp_path: Path) -> None:
+    py_file = tmp_path / "script.py"
+    py_file.write_text("print(1)\n", encoding="utf-8")
+    txt_file = tmp_path / "notes.txt"
+    txt_file.write_text("hi\n", encoding="utf-8")
+    pasted = f"'{py_file}' {txt_file}"
+    assert tui_clipboard.extract_pasted_file_paths(pasted) == ([], [py_file, txt_file])
+
+
+def test_extract_pasted_file_paths_rejects_non_path_text_and_missing(
     tmp_path: Path,
 ) -> None:
     img = tmp_path / "valid.png"
@@ -201,13 +228,15 @@ def test_extract_pasted_image_paths_rejects_mixed_missing_or_non_image(
     for sample in (
         "",
         "   ",
+        "hello world",
         f"{img} hello",
         f"{img}\nhello",
+        f"{py_file} hello",
         str(missing),
-        str(py_file),
-        f"{img}\n{py_file}",
+        f"{img}\n{missing}",
+        f"{img} {tmp_path}",
     ):
-        assert tui_clipboard.extract_pasted_image_paths(sample) == []
+        assert tui_clipboard.extract_pasted_file_paths(sample) == ([], [])
 
 
 @pytest.mark.asyncio
@@ -550,6 +579,37 @@ async def test_paste_event_plain_text_inserts_once(
 
 
 @pytest.mark.asyncio
+async def test_paste_event_mixed_and_only_non_images(
+    tmp_path: Path,
+) -> None:
+    img = tmp_path / "dragged.png"
+    img.write_bytes(_make_png())
+    py_file = tmp_path / "script.py"
+    py_file.write_text("print(1)\n", encoding="utf-8")
+    txt_file = tmp_path / "my notes.txt"
+    txt_file.write_text("hi\n", encoding="utf-8")
+    app = _build_app(tmp_path, model="gpt-4o")
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        dock = pilot.app.query_one(DockView)
+        dock.composer.focus()
+
+        pilot.app.post_message(events.Paste(f"{img}\n{py_file}"))
+        await pilot.pause()
+        await pilot.pause()
+        assert dock.attachment_bar.has_attachments() is True
+        assert dock.attachment_bar.attachments[0].display_name == "dragged.png"
+        assert dock.composer.text == f"@{py_file} "
+
+        pilot.app.post_message(events.Paste(str(txt_file)))
+        await pilot.pause()
+        await pilot.pause()
+        assert len(dock.attachment_bar.attachments) == 1
+        assert dock.composer.text == f'@{py_file} @"{txt_file}" '
+
+
+@pytest.mark.asyncio
 async def test_remove_attachments_via_chip_click_and_backspace(
     tmp_path: Path,
 ) -> None:
@@ -610,7 +670,7 @@ async def test_vision_gate_blocks_non_vision_model_and_preserves_inputs(
 ) -> None:
     img = tmp_path / "photo.png"
     img.write_bytes(_make_png())
-    app = _build_app(tmp_path, model="o3-mini")
+    app = _build_app(tmp_path, model="glm-5.1")
     assert app.runtime is not None
     notes = _capture_notifications(app, monkeypatch)
 

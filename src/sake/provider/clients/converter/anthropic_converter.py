@@ -196,6 +196,11 @@ class AnthropicConverter(BaseMessageConverter):
     def convert_response(self, response: Any) -> CompletionResponse:
         """Normalize the Anthropic API response to the framework format."""
         normalized = CompletionResponse()
+        normalized.served_model = (
+            getattr(response, "model", None)
+            or (response.get("model") if isinstance(response, dict) else None)
+            or None
+        )
         normalized.choices[0].finish_reason = self._get_finish_reason(response)
         normalized.choices[0].message = self._build_message(response)
         normalized.usage = self._get_completion_usage(response)
@@ -266,14 +271,33 @@ class AnthropicConverter(BaseMessageConverter):
 
     def _get_completion_usage(self, response: Any) -> CompletionUsage:
         """Get the usage statistics."""
-        usage = response.usage
+        usage = getattr(response, "usage", None)
+        input_tokens = getattr(usage, "input_tokens", None)
+        output_tokens = getattr(usage, "output_tokens", None)
         cached_tokens = getattr(usage, "cache_read_input_tokens", None)
+        write_tokens = getattr(usage, "cache_creation_input_tokens", None)
+        # Anthropic's input_tokens excludes cache reads/writes; normalize to
+        # total prompt input like OpenAI so pricing sees the full prompt.
+        prompt_tokens = (
+            None
+            if input_tokens is None
+            else input_tokens + (cached_tokens or 0) + (write_tokens or 0)
+        )
+        has_details = cached_tokens is not None or write_tokens is not None
+        total_tokens = (
+            None
+            if prompt_tokens is None or output_tokens is None
+            else prompt_tokens + output_tokens
+        )
         return CompletionUsage(
-            completion_tokens=usage.output_tokens,
-            prompt_tokens=usage.input_tokens,
-            total_tokens=usage.input_tokens + usage.output_tokens,
-            prompt_tokens_details=PromptTokensDetails(cached_tokens=cached_tokens)
-            if cached_tokens is not None
+            completion_tokens=output_tokens,
+            prompt_tokens=prompt_tokens,
+            total_tokens=total_tokens,
+            prompt_tokens_details=PromptTokensDetails(
+                cached_tokens=cached_tokens,
+                cache_write_tokens=write_tokens,
+            )
+            if has_details
             else None,
         )
 
@@ -303,11 +327,7 @@ class AnthropicConverter(BaseMessageConverter):
                 {
                     "name": function["name"],
                     "description": function["description"],
-                    "input_schema": {
-                        "type": "object",
-                        "properties": function["parameters"]["properties"],
-                        "required": function["parameters"].get("required", []),
-                    },
+                    "input_schema": {"type": "object", **function["parameters"]},
                 }
             )
 

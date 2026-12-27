@@ -4,9 +4,11 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from sake.agent.runtime.nested import is_nested_call
 from sake.agent.tools.operations import Operations
 from sake.agent.tools.registry import ToolRegistry
 from sake.agent.tools.types import (
+    PathAction,
     ToolContext,
     ToolDefinition,
     ToolOutput,
@@ -14,6 +16,7 @@ from sake.agent.tools.types import (
     ToolSideEffect,
 )
 from sake.capability.tools.local import LocalOperations
+from sake.capability.tools.read_query import strip_read_selector
 from sake.capability.tools.schemas import (
     DEFAULT_BASH_TIMEOUT_SECONDS,
     DEFAULT_MAX_OUTPUT_BYTES,
@@ -22,6 +25,7 @@ from sake.capability.tools.schemas import (
     ReadInput,
     WriteInput,
 )
+from sake.capability.tools.utils import coerce_input
 
 
 def create_core_registry(
@@ -53,8 +57,18 @@ def core_tool_definitions(
     """Return the four V1 core tool definitions, rooted at ``workspace``."""
     ops = operations or LocalOperations(workspace)
 
-    async def read_handler(input_data: BaseModel) -> ToolOutput:
-        return await ops.read(input_data)
+    async def read_handler(
+        input_data: BaseModel,
+        context: ToolContext | None = None,
+    ) -> ToolOutput:
+        data = coerce_input(input_data, ReadInput)
+        if (
+            data.mode == "text"
+            and data.max_bytes > DEFAULT_MAX_OUTPUT_BYTES
+            and (context is None or not is_nested_call(context.tool_call_id))
+        ):
+            data = data.model_copy(update={"max_bytes": DEFAULT_MAX_OUTPUT_BYTES})
+        return await ops.read(data)
 
     async def write_handler(input_data: BaseModel) -> ToolOutput:
         return await ops.write(input_data)
@@ -71,17 +85,29 @@ def core_tool_definitions(
     return [
         ToolDefinition(
             name="read",
-            description="Read file contents, directory summaries, and image metadata.",
+            description=(
+                "Read file contents, directory summaries, images, JSON jq queries "
+                "(`file.json?q=.items[0]&limit=20&offset=0`), SQLite read-only "
+                "queries (`db.sqlite`, `db.sqlite:table`, `db.sqlite?q=SELECT ...`), "
+                "and delegated image questions (`img.png?q=<question>`). "
+                "Read a file before you edit it, and use this rather than "
+                "cat/sed/head through a shell."
+            ),
             input_model=ReadInput,
             handler=read_handler,
             side_effect=ToolSideEffect.READ,
             permission=ToolPermission.READ_WORKSPACE,
             max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
-            paths=lambda a: [a.path],
+            paths=lambda a: [
+                strip_read_selector(a.path, root=getattr(ops, "root", None))
+            ],
         ),
         ToolDefinition(
             name="write",
-            description="Create a new file without overwriting an existing path.",
+            description=(
+                "Create a new file only; refuses to overwrite an existing path "
+                "(use edit to modify existing files)."
+            ),
             input_model=WriteInput,
             handler=write_handler,
             side_effect=ToolSideEffect.WRITE,
@@ -91,7 +117,10 @@ def core_tool_definitions(
         ToolDefinition(
             name="edit",
             description=(
-                "Edit an existing file by exact replacement, insertion, or patch."
+                "Edit an existing file with one mutually exclusive operation per "
+                "call: exact replacement (path + old + new), insertion (path + "
+                "insert_before or insert_after + content), or unified diff "
+                "(path + patch)."
             ),
             input_model=EditInput,
             handler=edit_handler,
@@ -102,7 +131,12 @@ def core_tool_definitions(
         ToolDefinition(
             name="bash",
             description=(
-                "Run a non-interactive shell command with timeout and output caps."
+                "Run a command in a fresh non-interactive shell (/bin/bash if "
+                "available, falling back to /bin/sh) with timeout and output caps. "
+                "Working directory and environment variables do not persist across "
+                "calls; redirect stdout/stderr when starting background processes. "
+                "Use it for discovery and inspection (ls, rg, find; prefer rg over "
+                "grep), builds and tests."
             ),
             input_model=BashInput,
             handler=bash_handler,
@@ -111,6 +145,7 @@ def core_tool_definitions(
             timeout_seconds=DEFAULT_BASH_TIMEOUT_SECONDS,
             max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
             paths=lambda a: [a.cwd] if a.cwd else [],
+            path_action=PathAction.CWD,
         ),
     ]
 

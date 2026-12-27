@@ -220,12 +220,17 @@ class _TestSandboxBackend:
         return ["/usr/bin/env", *argv]
 
     async def diagnose(
-        self, output: str, *, returncode: int | None, policy: sb.SandboxPolicy
+        self,
+        output: str,
+        *,
+        returncode: int | None,
+        policy: sb.SandboxPolicy,
+        cwd: Path | None = None,
     ) -> sb.SandboxDenial | None:
         if self._delegate is None:
             return None
         return await self._delegate.diagnose(
-            output, returncode=returncode, policy=policy
+            output, returncode=returncode, policy=policy, cwd=cwd
         )
 
 

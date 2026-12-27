@@ -36,12 +36,14 @@ class ExtensionManager:
         session_id_getter: Callable[[], str | None],
         trusted: bool = False,
         builtins: Sequence[tuple[str, SetupFn]] = (),
+        load_workspace_extensions: bool = True,
     ) -> None:
         self.extensions_dir = extensions_dir
         self.workspace = workspace
         self.runtime_getter = runtime_getter
         self.session_id_getter = session_id_getter
         self._trusted = bool(trusted)
+        self._load_workspace_extensions = bool(load_workspace_extensions)
         self._builtins = tuple(builtins)
         self.result = ExtensionLoadResult()
 
@@ -81,6 +83,8 @@ class ExtensionManager:
                 storage_dir=config.project_dir(self.workspace) / "extensions" / name,
                 source=setup_fn,
             )
+        if not self._load_workspace_extensions:
+            return self.result
         if not self.extensions_dir.is_dir():
             return self.result
         if not self._trusted:

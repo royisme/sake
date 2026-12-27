@@ -147,7 +147,7 @@ class DockPicker(Vertical):
     def compose(self) -> ComposeResult:
         yield Static("", id="picker-prompt")
         yield _PickerFilterInput(id="picker-filter-input", placeholder="Filter…")
-        yield OptionList(id="picker-options")
+        yield OptionList(id="picker-options", markup=False)
         yield Input(
             placeholder=_CUSTOM_PLACEHOLDER,
             id="picker-custom-input",

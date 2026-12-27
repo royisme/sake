@@ -12,6 +12,7 @@ import pty
 import re
 import subprocess
 import termios
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -22,6 +23,7 @@ from prompt_toolkit.document import Document
 from rich.cells import cell_len
 from rich.console import Console
 
+from sake.agent.runtime.tape import InMemoryTape, TapeEntryKind
 from sake.agent.runtime.tool_events import ToolEvent, ToolUpdate
 from sake.agent.tools.types import ToolResult
 from sake.app.inline import status as status_module
@@ -246,6 +248,30 @@ def test_toolbar_wide_layout_has_two_rows_and_metrics() -> None:
     assert bottom.rstrip().endswith("/model · /help")
     for line in (top, bottom):
         assert cell_len(line) <= 100
+
+
+@pytest.mark.parametrize("width", [40, 60, 100])
+def test_toolbar_shows_the_permission_mode(width: int) -> None:
+    bottom = render_toolbar_text(_snapshot(permission_mode="plan"), width)
+    assert bottom.splitlines()[1].startswith("plan")
+
+
+def test_print_tool_detail_prints_content_when_the_diff_has_no_lines() -> None:
+    renderer, buffer = _console()
+    renderer.on_tool_event(
+        ToolEvent(
+            phase="finish",
+            tool_call_id="c1",
+            tool_name="write",
+            arguments=None,
+            result=_tool_result(
+                content="wrote big.txt", diff={"path": "big.txt", "hunks": []}
+            ),
+        )
+    )
+    buffer.truncate(0)
+    assert renderer.print_tool_detail() is True
+    assert "wrote big.txt" in _text_of(buffer)
 
 
 @pytest.mark.parametrize("width", [50, 60, 79])
@@ -732,15 +758,12 @@ def test_print_tool_detail_expands_reverse_index() -> None:
 
 def test_print_replay_renders_user_and_assistant_turns() -> None:
     renderer, buffer = _console()
-    tape = SimpleNamespace(
-        entries=[
-            _entry("system", {"content": "ignored"}),
-            _entry("user", {"content": "what is sake?"}),
-            _entry(
-                "assistant",
-                {"message": {"content": [{"type": "text", "text": "A CLI harness."}]}},
-            ),
-        ]
+    tape = InMemoryTape()
+    tape.append_system("ignored")
+    tape.append_user("what is sake?")
+    tape.append(
+        TapeEntryKind.ASSISTANT,
+        {"message": {"content": [{"type": "text", "text": "A CLI harness."}]}},
     )
     renderer.print_replay(tape)
     text = _text_of(buffer)
@@ -750,7 +773,7 @@ def test_print_replay_renders_user_and_assistant_turns() -> None:
 
 def test_print_replay_reports_empty_transcript() -> None:
     renderer, buffer = _console()
-    renderer.print_replay(SimpleNamespace(entries=[]))
+    renderer.print_replay(InMemoryTape())
     assert "(no transcript yet)" in _text_of(buffer)
 
 
@@ -921,22 +944,56 @@ def test_model_row_without_any_label_or_model() -> None:
 
 def test_replay_accepts_string_assistant_content() -> None:
     renderer, buffer = _console()
-    tape = SimpleNamespace(
-        entries=[
-            _entry("assistant", {"message": {"content": "plain answer"}}),
-            _entry("assistant", {"message": {"content": {"unexpected": True}}}),
-        ]
-    )
+    tape = InMemoryTape()
+    tape.append(TapeEntryKind.ASSISTANT, {"message": {"content": "plain answer"}})
+    tape.append(TapeEntryKind.ASSISTANT, {"message": {"content": {"unexpected": True}}})
     renderer.print_replay(tape)
     assert "plain answer" in _text_of(buffer)
 
 
 def test_replay_with_no_renderable_turns_reports_empty() -> None:
     renderer, buffer = _console()
-    renderer.print_replay(
-        SimpleNamespace(entries=[_entry("assistant", {"message": {"content": {}}})])
-    )
+    tape = InMemoryTape()
+    tape.append(TapeEntryKind.ASSISTANT, {"message": {"content": {}}})
+    renderer.print_replay(tape)
     assert "(no transcript yet)" in _text_of(buffer)
+
+
+@pytest.mark.parametrize(
+    "record_error_event", [False, True], ids=["legacy", "recorded"]
+)
+def test_print_replay_renders_truncated_empty_error_once_on_active_branch(
+    record_error_event: bool,
+) -> None:
+    tape = InMemoryTape()
+    user = tape.append_user("first prompt")
+    tape.append_event("loop.start", {})
+    tape.append(
+        TapeEntryKind.ASSISTANT,
+        {"message": {"content": "  "}, "finish_reason": "length"},
+    )
+    if record_error_event:
+        tape.append_event(
+            "loop.error",
+            {"error_type": "OutputTruncatedEmpty", "message": "Recorded failure"},
+        )
+    tape.append_event("loop.finish", {"stop_reason": "output_truncated_empty"})
+    tape.append_user("second prompt")
+    tape.append(TapeEntryKind.ASSISTANT, {"message": {"content": "Recovered"}})
+
+    renderer, buffer = _console(width=180)
+    renderer.print_replay(tape)
+    text = _text_of(buffer)
+    expected = (
+        "Recorded failure" if record_error_event else "Response truncated at max_tokens"
+    )
+    assert text.count(expected) == 1
+    assert text.index("first prompt") < text.index(expected) < text.index("Recovered")
+
+    tape.append_leaf(user.id, reason="rewind")
+    renderer, buffer = _console()
+    renderer.print_replay(tape)
+    assert expected not in _text_of(buffer)
 
 
 def test_readable_stream_rejects_objects_without_isatty() -> None:
@@ -1210,3 +1267,349 @@ async def test_watcher_detaches_reader_on_eof_or_fatal_error(
     watcher._on_readable()
     assert removed == [99]
     assert watcher._reader_attached is False
+
+
+def test_inline_reveal_paces_burst_and_flushes_full_text_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SAKE_NO_MOTION", "0")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    renderer, buffer = _console()
+    renderer.begin_turn()
+    delta = "alpha beta gamma delta epsilon zeta eta theta"
+    renderer.on_stream_event(StreamEvent(type="text", delta=delta))
+    assert renderer._live is not None and renderer._reveal_buffer is not None
+    time.sleep(0.1)
+    renderer._live_block()
+    shown = "".join(renderer._text)
+    assert 0 < len(shown) < len(delta)
+    assert delta.startswith(shown)
+    renderer.on_stream_event(StreamEvent(type="text_end"))
+    assert renderer._live is None and renderer._reveal_buffer is None
+    assert renderer.last_committed_text == delta
+    assert _replay_terminal(_text_of(buffer)).count(delta) == 1
+
+
+def test_inline_reveal_flushes_before_tool_and_ignores_empty_deltas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SAKE_NO_MOTION", "0")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    renderer, buffer = _console()
+    renderer.begin_turn()
+    renderer.on_stream_event(StreamEvent(type="text", delta=""))
+    assert renderer._live is None and renderer._text == []
+    renderer.on_stream_event(StreamEvent(type="text", delta="first "))
+    renderer.on_stream_event(StreamEvent(type="text", delta="second"))
+    renderer.on_stream_event(StreamEvent(type="tool_call_start"))
+    assert renderer._live is None and renderer._reveal_buffer is None
+    assert renderer.last_committed_text == "first second"
+    assert _replay_terminal(_text_of(buffer)).count("first second") == 1
+
+
+def test_inline_motion_disabled_appends_deltas_directly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SAKE_NO_MOTION", "1")
+    renderer, _buffer = _console()
+    renderer.begin_turn()
+    renderer.on_stream_event(StreamEvent(type="text", delta=""))
+    assert renderer._live is None and renderer._text == []
+    renderer.on_stream_event(StreamEvent(type="text", delta="direct "))
+    assert renderer._reveal_buffer is None
+    assert renderer._text == ["direct "]
+    renderer.on_stream_event(StreamEvent(type="text", delta="text"))
+    assert renderer._text == ["direct ", "text"]
+    renderer.on_stream_event(StreamEvent(type="text_end"))
+    assert renderer.last_committed_text == "direct text"
+
+
+def test_inline_reveal_preview_shows_tail_not_whole_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression (review N2): released chunks are separate _text entries so
+    # the last-_PREVIEW_LINES preview is a rolling tail, not the whole
+    # message cropped at the top.
+    monkeypatch.setenv("SAKE_NO_MOTION", "0")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    renderer, _buffer = _console()
+    renderer.begin_turn()
+    delta = " ".join(f"w{i}" for i in range(300)) + " "
+    renderer._reveal.feed(delta)
+    now = 1000.0
+    renderer._reveal.tick(now)  # prime: dt=0, emits nothing
+    for _ in range(30):
+        now += 0.05
+        renderer._reveal.tick(now)
+    assert len(renderer._text) > 12
+    shown = "".join(renderer._text)
+    assert delta.startswith(shown) and len(shown) > 100
+    preview = "".join(renderer._text[-12:])
+    assert preview != shown
+    assert preview.split()[0] != "w0"
+    renderer.on_stream_event(StreamEvent(type="text_end"))
+    assert renderer.last_committed_text == delta.strip()
+
+
+def test_inline_resume_live_with_buffered_reveal_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression (review N5): text still held in the reveal buffer counts
+    # as transient state for resume_live.
+    monkeypatch.setenv("SAKE_NO_MOTION", "0")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    renderer, _buffer = _console()
+    renderer.begin_turn()
+    renderer.on_stream_event(StreamEvent(type="thinking_start"))
+    assert renderer._live is not None
+    renderer.suspend_live()
+    assert renderer._live is None
+    renderer._thinking_since = None  # as a text event would leave it
+    renderer._reveal.feed("buffered words ")
+    assert renderer._text == [] and renderer._reveal.active
+    renderer.resume_live()
+    assert renderer._live is not None
+    renderer.finish_turn()
+
+
+def test_inline_commit_text_stops_live_before_flushing_reveal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SAKE_NO_MOTION", "0")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    renderer, _buffer = _console()
+    renderer.begin_turn()
+    renderer.on_stream_event(StreamEvent(type="text", delta="alpha beta gamma"))
+    assert renderer._live is not None
+
+    order: list[str] = []
+    orig_stop_live = renderer._stop_live
+    orig_flush = renderer._reveal.flush
+
+    def _recording_stop_live() -> None:
+        order.append("stop_live")
+        orig_stop_live()
+
+    def _recording_flush() -> None:
+        order.append("flush")
+        assert renderer._live is None
+        orig_flush()
+
+    monkeypatch.setattr(renderer, "_stop_live", _recording_stop_live)
+    monkeypatch.setattr(renderer._reveal, "flush", _recording_flush)
+
+    renderer.on_stream_event(StreamEvent(type="text_end"))
+
+    assert order == ["stop_live", "flush"]
+    assert renderer.last_committed_text == "alpha beta gamma"
+
+
+@pytest.mark.asyncio
+async def test_inline_submit_turn_finishes_renderer_before_awaiting_cancel_tasks() -> (
+    None
+):
+    from sake.app.inline.app import InlineApp
+
+    cancel_started = asyncio.Event()
+    release = asyncio.Event()
+    captured: dict[str, Any] = {}
+
+    class _Watcher:
+        def __init__(self, cancel: Any, arm: Any) -> None:
+            captured["cancel"] = cancel
+
+        async def __aenter__(self) -> _Watcher:
+            return self
+
+        async def __aexit__(self, *exc: Any) -> None:
+            return None
+
+    class _Submission:
+        async def wait(self) -> Any:
+            return None
+
+    class _Host:
+        async def submit(
+            self, session_id: str, text: str, *, on_turn: Any = None
+        ) -> _Submission:
+            captured["cancel"]()
+            return _Submission()
+
+        async def cancel(self, session_id: str) -> None:
+            cancel_started.set()
+            await release.wait()
+
+    class _Renderer:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, Any]] = []
+
+        def print_user(self, text: str) -> None:
+            self.calls.append(("print_user", text))
+
+        def begin_turn(self) -> None:
+            self.calls.append(("begin_turn", None))
+
+        def set_interrupt_hint(self, hint: Any) -> None:
+            self.calls.append(("set_interrupt_hint", hint))
+
+        def finish_turn(self, *, interrupted: bool = False) -> None:
+            self.calls.append(("finish_turn", interrupted))
+
+    renderer = _Renderer()
+    host = _Host()
+    app = InlineApp(
+        runtime=SimpleNamespace(),
+        host=host,  # type: ignore[arg-type]
+        renderer=renderer,
+        interrupt_factory=lambda cancel, arm: _Watcher(cancel, arm),
+    )
+    app.session_id = "sid-1"
+    task = asyncio.create_task(app._submit_turn("work"))
+    await asyncio.wait_for(cancel_started.wait(), timeout=3)
+    assert app._active_watcher is None
+    assert ("set_interrupt_hint", None) in renderer.calls
+    assert ("finish_turn", True) in renderer.calls
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
+    await asyncio.sleep(0)
+    assert renderer.calls.count(("finish_turn", True)) == 1
+
+
+class _RecordingRenderer:
+    def __init__(self) -> None:
+        self.system_lines: list[str] = []
+        self.finish_calls: list[bool] = []
+
+    def print_user(self, text: str) -> None:
+        pass
+
+    def begin_turn(self) -> None:
+        pass
+
+    def set_interrupt_hint(self, hint: Any) -> None:
+        pass
+
+    def finish_turn(self, *, interrupted: bool = False) -> None:
+        self.finish_calls.append(interrupted)
+
+    def print_system(self, text: str) -> None:
+        self.system_lines.append(text)
+
+
+class _NoopWatcher:
+    def __init__(self, cancel: Any, arm: Any) -> None:
+        pass
+
+    async def __aenter__(self) -> Any:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_inline_shows_served_model_drift_line() -> None:
+    from sake.agent.runtime.events import RuntimeEvent
+    from sake.app.inline.app import InlineApp
+
+    renderer = _RecordingRenderer()
+    app = InlineApp(runtime=SimpleNamespace(), renderer=renderer)
+    await app._on_runtime_event(
+        RuntimeEvent(
+            type="provider.served_model",
+            data={
+                "requested_model": "gpt-5.5",
+                "served_model": "gpt-5.5-2026-01",
+                "previous_served_model": "gpt-5.4",
+            },
+        )
+    )
+    assert renderer.system_lines == [
+        "model: requested=gpt-5.5 served=gpt-5.5-2026-01 previous=gpt-5.4"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_inline_retry_notice_separates_partial_text_from_retry() -> None:
+    from sake.agent.runtime.events import RuntimeEvent
+    from sake.app.inline.app import InlineApp
+
+    renderer, output = _console()
+    app = InlineApp(runtime=SimpleNamespace(), renderer=renderer)
+    await app._on_stream_event(StreamEvent(type="text", delta="partial response"))
+    await app._on_runtime_event(RuntimeEvent(type="loop.provider_retry"))
+    await app._on_stream_event(StreamEvent(type="text", delta="completed response"))
+    renderer.finish_turn()
+
+    text = output.getvalue()
+    assert text.index("partial response") < text.index("Retrying")
+    assert text.index("Retrying") < text.index("completed response")
+
+
+@pytest.mark.asyncio
+async def test_inline_submit_turn_child_task_cancel_is_interrupt_not_raise() -> None:
+    """Host cancels its own child task: ``wait()`` raises CancelledError
+
+    while the caller task was never cancelled — treated as interrupt.
+    """
+    from sake.app.inline.app import InlineApp
+
+    class _ChildCancelledSubmission:
+        async def wait(self) -> Any:
+            child = asyncio.create_task(asyncio.sleep(10))
+            child.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await child
+            raise asyncio.CancelledError
+
+    class _Host:
+        async def submit(
+            self, session_id: str, text: str, *, on_turn: Any = None
+        ) -> _ChildCancelledSubmission:
+            return _ChildCancelledSubmission()
+
+    renderer = _RecordingRenderer()
+    app = InlineApp(
+        runtime=SimpleNamespace(),
+        host=_Host(),  # type: ignore[arg-type]
+        renderer=renderer,
+        interrupt_factory=lambda cancel, arm: _NoopWatcher(cancel, arm),
+    )
+    app.session_id = "sid-1"
+    await asyncio.wait_for(app._submit_turn("work"), timeout=3)
+    assert renderer.finish_calls == [True]
+
+
+@pytest.mark.asyncio
+async def test_inline_submit_turn_self_cancel_still_raises() -> None:
+    """Cancelling the caller task itself still propagates CancelledError."""
+    from sake.app.inline.app import InlineApp
+
+    entered = asyncio.Event()
+
+    class _BlockingSubmission:
+        async def wait(self) -> Any:
+            entered.set()
+            await asyncio.Event().wait()
+
+    class _Host:
+        async def submit(
+            self, session_id: str, text: str, *, on_turn: Any = None
+        ) -> _BlockingSubmission:
+            return _BlockingSubmission()
+
+    renderer = _RecordingRenderer()
+    app = InlineApp(
+        runtime=SimpleNamespace(),
+        host=_Host(),  # type: ignore[arg-type]
+        renderer=renderer,
+        interrupt_factory=lambda cancel, arm: _NoopWatcher(cancel, arm),
+    )
+    app.session_id = "sid-1"
+    task = asyncio.create_task(app._submit_turn("work"))
+    await asyncio.wait_for(entered.wait(), timeout=3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task

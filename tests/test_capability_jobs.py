@@ -384,3 +384,56 @@ async def test_env_cwd_stderr_failure_timeout_and_error_paths(tmp_path: Path) ->
                 await tools.get(tool_name).handler(payload)
     finally:
         await manager.aclose()
+
+
+async def test_output_ring_caps_spill_log_with_single_truncation_notice(
+    tmp_path: Path,
+) -> None:
+    spill = tmp_path / "job.log"
+    ring = OutputRing(
+        active_limit=64, finished_limit=16, spill_path=spill, max_log_bytes=10
+    )
+
+    await ring.append(b"0123456789abcdef")
+    first = spill.read_bytes()
+    assert first.startswith(b"0123456789")
+    assert first.count(b"[log truncated at 10 bytes]") == 1
+
+    await ring.append(b"more-bytes")
+    assert spill.read_bytes() == first
+    assert ring.total_bytes == len(b"0123456789abcdefmore-bytes")
+
+
+async def test_output_ring_exact_cap_spill_has_no_truncation_notice(
+    tmp_path: Path,
+) -> None:
+    spill = tmp_path / "job.log"
+    ring = OutputRing(
+        active_limit=64, finished_limit=16, spill_path=spill, max_log_bytes=10
+    )
+    await ring.append(b"0123456789")
+    assert spill.read_bytes() == b"0123456789"
+
+
+async def test_job_manager_log_cap_and_artifact_dir_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    artifact_dir = tmp_path / "artifacts"
+    monkeypatch.setenv("SAKE_ARTIFACT_DIR", str(artifact_dir))
+    manager = LocalJobManager(workspace, max_log_bytes=16)
+    try:
+        started = await manager.start("printf '0123456789abcdefghij'")
+        done = await manager.wait(started.job_id, timeout_seconds=5.0)
+        assert done.status is JobStatus.EXITED
+        assert done.spill_path is not None
+        log_path = Path(done.spill_path)
+        assert log_path.is_relative_to(artifact_dir / "jobs")
+        content = log_path.read_text(encoding="utf-8")
+        assert content.startswith("0123456789abcdef")
+        assert content.count("[log truncated at 16 bytes]") == 1
+        assert "ghij" not in content
+        assert not (workspace / ".sake").exists()
+    finally:
+        await manager.aclose()

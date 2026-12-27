@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from rich.cells import cell_len
 from rich.console import RenderableType
 from rich.text import Text
 from textual.widgets import Static
@@ -27,20 +26,17 @@ from sake.app.tui.statusbar_data import (
 from sake.app.tui.statusbar_format import (
     CONTEXT_WINDOW,
     UsageSummary,
-    cwd_leaf,
     format_context_bar,
     format_cost,
     format_cwd,
-    format_pct,
     format_status_elapsed,
     format_tokens,
-    format_tokens_label,
     resolve_context_window,
-    shorten_cwd,
     split_context_bar,
     sum_usage,
     summarize_usage,
 )
+from sake.app.tui.textutil import truncate_plain as _truncate_plain
 from sake.app.tui.theme import SakeTheme, get_theme, theme_for_app
 
 _SEP = " │ "
@@ -95,31 +91,70 @@ def _badge_text(data: StatusBarData, theme: SakeTheme, *, short: bool = False) -
     return Text(f"{glyph} {label}", style=color or "")
 
 
-def _ctx_pct(data: StatusBarData) -> float | None:
+def _perm_badge_parts(
+    permission_mode: str | None,
+    theme: SakeTheme,
+    *,
+    compact: bool = False,
+) -> tuple[str, str] | None:
+    if not permission_mode:
+        return None
+    mode = permission_mode.strip().lower()
+    no_color = theme.no_color
+    if mode == "auto":
+        return "Auto", "" if no_color else (theme.get("teal") or "cyan")
+    if mode == "plan":
+        label = "Plan" if compact else "⏸ Plan"
+        return label, "" if no_color else theme.style("yellow", bold=True)
+    if mode == "ask":
+        label = "Ask" if compact else "? Ask"
+        return label, "" if no_color else (theme.get("blue") or "blue")
+    if mode == "accept_edits":
+        label = "Edits" if compact else "✎ Edits"
+        return label, "" if no_color else (theme.get("cyan") or "cyan")
+    if mode == "ro":
+        return "RO", "" if no_color else theme.style("red", bold=True)
+    return mode.upper(), "" if no_color else (theme.get("teal") or "cyan")
+
+
+def _ctx_text(data: StatusBarData, theme: SakeTheme) -> Text:
+    out = Text()
     if data.ctx_pct is not None:
-        return float(data.ctx_pct)
-    if data.ctx_used is not None and data.ctx_window not in (None, 0):
-        return data.ctx_used / data.ctx_window * 100.0
-    return None
+        warn = data.ctx_pct >= theme.context_warn_threshold * 100.0
+        out.append("ctx ", style=theme.get("muted") or None)
+        out.append(
+            f"{round(data.ctx_pct)}%",
+            style=(theme.get("yellow") or None) if warn else (theme.get("fg2") or None),
+        )
+    elif data.ctx_used is not None:
+        out.append("ctx ", style=theme.get("muted") or None)
+        out.append(format_tokens(data.ctx_used), style=theme.get("fg2") or None)
+    return out
 
 
 def _left_text(
     data: StatusBarData,
     theme: SakeTheme,
-    pwd_text: str,
+    pwd_text: str = "",
     *,
     branch: bool,
     dirty: bool,
     mode: bool,
+    perm: bool = True,
+    branch_limit: int | None = None,
 ) -> Text:
     out = _badge_text(data, theme)
-    if pwd_text:
-        out.append(_SEP, style=theme.get("muted") or None)
-        out.append(pwd_text, style=theme.get("fg2") or None)
     if branch and data.branch:
-        out.append(f" ⎇ {data.branch}", style=theme.get("branch") or None)
+        name = (
+            _truncate_plain(data.branch, branch_limit)
+            if branch_limit is not None
+            else data.branch
+        )
+        out.append(f" ⎇ {name}", style=theme.get("branch") or None)
     if dirty and data.git_dirty:
         out.append(" ● dirty", style=theme.get("yellow") or None)
+    if perm and (perm_parts := _perm_badge_parts(data.permission_mode, theme)):
+        out.append(f" {perm_parts[0]}", style=perm_parts[1] or None)
     if mode and data.mode_badge:
         out.append(f" {data.mode_badge}", style=theme.get("teal") or None)
     if data.bg_jobs > 0:
@@ -131,47 +166,26 @@ def _right_text(
     data: StatusBarData,
     theme: SakeTheme,
     *,
-    tokens: bool,
-    cache: bool = True,
-    bar: bool = True,
+    tokens: bool = False,
+    cache: bool = False,
+    bar: bool = False,
+    cost: bool = False,
+    show_help: bool = True,
+    show_stop: bool = True,
 ) -> Text:
     out = Text()
-    pct = _ctx_pct(data)
-    warn = pct is not None and pct >= theme.context_warn_threshold * 100.0
-    ratio_color = theme.get("yellow") or None if warn else theme.get("fg2") or None
-    if pct is not None:
-        out.append("ctx ", style=theme.get("muted") or None)
-        if bar:
-            filled, empty = split_context_bar(pct)
-            fill_color = (
-                (theme.get("yellow") or None) if warn else (theme.get("blue") or None)
-            )
-            out.append(filled, style=fill_color)
-            empty_color = (
-                (theme.get("yellow") or None)
-                if warn
-                else (theme.get("scroll_thumb") or None)
-            )
-            out.append(empty, style=empty_color)
-            out.append(" ")
-        ratio = format_pct(pct)
-        if data.ctx_used is not None and data.ctx_window is not None:
-            ratio = f"{format_tokens(data.ctx_used)} / {format_tokens(data.ctx_window)}"
-        out.append(ratio, style=ratio_color)
-    elif data.ctx_used is not None:
-        out.append("ctx ", style=theme.get("muted") or None)
-        out.append(format_tokens(data.ctx_used), style=ratio_color)
-    if tokens:
-        label = format_tokens_label(
-            token_in=data.token_in,
-            token_out=data.token_out,
-            cache_hit_pct=data.cache_hit_pct,
-            include_cache=cache,
-        )
-        if label:
-            if out.cell_len:
-                out.append(_SEP, style=theme.get("muted") or None)
-            out.append(label, style=theme.get("muted") or None)
+    segments: list[Text] = []
+    if show_stop and _effective_state(data) in ("thinking", "running"):
+        segments.append(Text("Esc Esc Stop", style=theme.get("fg2") or ""))
+    ctx = _ctx_text(data, theme)
+    if ctx.cell_len:
+        segments.append(ctx)
+    if show_help and _effective_state(data) in ("idle", "done"):
+        segments.append(Text("F1 Help", style=theme.get("muted") or ""))
+    for index, segment in enumerate(segments):
+        if index:
+            out.append(_SEP, style=theme.get("muted") or None)
+        out.append_text(segment)
     return out
 
 
@@ -180,103 +194,105 @@ def _candidate(
     theme: SakeTheme,
     width: int,
     *,
-    branch: bool,
-    dirty: bool,
-    mode: bool,
-    tokens: bool,
-    cache: bool = False,
-    leaf_only: bool = False,
+    branch: bool = True,
+    dirty: bool = True,
+    mode: bool = True,
+    perm: bool = True,
+    branch_limit: int | None = None,
+    show_help: bool = True,
+    show_stop: bool = True,
 ) -> Text | None:
-    right_probe = _right_text(data, theme, tokens=tokens, cache=cache)
-    left_probe = _left_text(data, theme, "", branch=branch, dirty=dirty, mode=mode)
-    gap = 2 if right_probe.cell_len else 0
-    budget = width - left_probe.cell_len - right_probe.cell_len - gap
-    leaf = cwd_leaf(data.pwd) if data.pwd else ""
-    if data.pwd and budget < max(1, cell_len(leaf)) and not leaf_only:
-        return None
-    pwd_text = shorten_cwd(data.pwd, budget) if data.pwd and budget > 0 else ""
-    if leaf_only and data.pwd and budget > 0:
-        pwd_text = leaf if cell_len(leaf) <= budget else _truncate_plain(leaf, budget)
-    left = _left_text(data, theme, pwd_text, branch=branch, dirty=dirty, mode=mode)
-    if not right_probe.cell_len:
+    right = _right_text(data, theme, show_help=show_help, show_stop=show_stop)
+    left = _left_text(
+        data,
+        theme,
+        branch=branch,
+        dirty=dirty,
+        mode=mode,
+        perm=perm,
+        branch_limit=branch_limit,
+    )
+    if not right.cell_len:
         return left if left.cell_len <= width else None
-    total = left.cell_len + gap + right_probe.cell_len
-    if total > width:
+    if left.cell_len + right.cell_len + 2 > width:
         return None
     out = Text()
     out.append_text(left)
-    out.append(" " * (width - left.cell_len - right_probe.cell_len))
-    out.append_text(right_probe)
+    out.append(" " * (width - left.cell_len - right.cell_len))
+    out.append_text(right)
+    return out
+
+
+def _compose_narrow_row(
+    data: StatusBarData,
+    theme: SakeTheme,
+    *,
+    perm_compact: bool,
+    branch_limit: int,
+    show_ctx: bool,
+    show_stop: bool = True,
+    show_extras: bool = True,
+    sep: str,
+) -> Text:
+    glyph, _, glyph_color = _badge_parts(data, theme)
+    out = Text(glyph, style=glyph_color or "")
+    if perm_parts := _perm_badge_parts(
+        data.permission_mode, theme, compact=perm_compact
+    ):
+        out.append(f" {perm_parts[0]}", style=perm_parts[1] or None)
+    if branch_limit > 0 and data.branch:
+        clipped_branch = _truncate_plain(data.branch, branch_limit)
+        out.append(f"{sep}⎇ {clipped_branch}", style=theme.get("branch") or None)
+    if show_extras and branch_limit > 0 and data.branch and data.git_dirty:
+        out.append(f"{sep}● dirty", style=theme.get("yellow") or None)
+    if show_extras and data.mode_badge:
+        out.append(f"{sep}{data.mode_badge}", style=theme.get("teal") or None)
+    if show_extras and data.bg_jobs > 0:
+        out.append(f"{sep}⚙ {data.bg_jobs} bg", style=theme.get("cyan") or None)
+    if show_ctx:
+        ctx = _ctx_text(data, theme)
+        if ctx.cell_len:
+            out.append(sep)
+            out.append_text(ctx)
+    if show_stop and _effective_state(data) in ("thinking", "running"):
+        out.append(sep)
+        out.append("Esc Esc Stop", style=theme.get("fg2") or None)
     return out
 
 
 def _narrow_text(data: StatusBarData, theme: SakeTheme, width: int) -> Text:
-    badge = _badge_text(data, theme, short=True)
-    pct = _ctx_pct(data)
-    threshold_pct = theme.context_warn_threshold * 100.0
-    ctx_color = (
-        (theme.get("yellow") or None)
-        if pct is not None and pct >= threshold_pct
-        else (theme.get("fg2") or None)
+    initial_compact = width < 48
+    attempts = (
+        (initial_compact, 12, True, True, True, "  "),
+        (True, 12, True, True, True, " "),
+        (True, 8, True, True, True, " "),
+        (True, 12, True, True, False, " "),
+        (True, 0, True, True, False, "  "),
+        (True, 0, True, True, False, " "),
+        (True, 0, True, False, False, " "),
+        (True, 0, False, True, False, " "),
+        (True, 0, False, False, False, " "),
     )
-    leaf = cwd_leaf(data.pwd) if data.pwd else ""
-    out = Text()
-    out.append_text(badge)
-    if leaf:
-        out.append("  ")
-        out.append(leaf, style=theme.get("fg2") or None)
-    if pct is not None:
-        out.append("  ")
-        out.append("ctx ", style=theme.get("muted") or None)
-        out.append(format_pct(pct), style=ctx_color)
-    elif data.ctx_used is not None:
-        out.append("  ")
-        out.append("ctx ", style=theme.get("muted") or None)
-        out.append(format_tokens(data.ctx_used), style=theme.get("fg2") or None)
-    if out.cell_len <= width:
-        return out
-    badge_only = Text()
-    badge_only.append_text(badge)
-    if pct is not None:
-        probe = Text()
-        probe.append_text(badge_only)
-        probe.append("  ctx ")
-        probe.append(format_pct(pct))
-        if probe.cell_len <= width:
-            result = Text()
-            result.append_text(badge_only)
-            result.append("  ")
-            result.append("ctx ", style=theme.get("muted") or None)
-            result.append(format_pct(pct), style=ctx_color)
-            return result
-    if badge_only.cell_len <= width:
-        return badge_only
-    glyph = _badge_parts(data, theme)[0]
-    span_style = badge_only.spans[0].style if badge_only.spans else ""
-    return Text(_truncate_plain(glyph, width), style=span_style or "")
-
-
-def _truncate_plain(text: str, max_width: int) -> str:
-    if max_width <= 0:
-        return ""
-    if cell_len(text) <= max_width:
-        return text
-    if max_width == 1:
-        return "…"
-    out: list[str] = []
-    used = 0
-    for ch in text:
-        w = cell_len(ch)
-        if used + w > max_width - 1:
-            break
-        out.append(ch)
-        used += w
-    return "".join(out) + "…"
+    for perm_compact, branch_limit, show_ctx, show_stop, show_extras, sep in attempts:
+        candidate = _compose_narrow_row(
+            data,
+            theme,
+            perm_compact=perm_compact,
+            branch_limit=branch_limit,
+            show_ctx=show_ctx,
+            show_stop=show_stop,
+            show_extras=show_extras,
+            sep=sep,
+        )
+        if candidate.cell_len <= width:
+            return candidate
+    glyph, _, glyph_color = _badge_parts(data, theme)
+    return Text(_truncate_plain(glyph, width), style=glyph_color or "")
 
 
 def _full_text(data: StatusBarData, theme: SakeTheme) -> Text:
-    left = _left_text(data, theme, data.pwd, branch=True, dirty=True, mode=True)
-    right = _right_text(data, theme, tokens=True, cache=True)
+    left = _left_text(data, theme, branch=True, dirty=True, mode=True)
+    right = _right_text(data, theme)
     out = Text()
     out.append_text(left)
     if right.cell_len:
@@ -308,8 +324,9 @@ class StatusBar(Static):
         try:
             theme = theme_for_app(self.app)
         except RuntimeError:
-            theme = get_theme("dark")
-        return self._build_text(self._data, self.size.width, theme=theme)
+            theme = get_theme()
+        width = self.content_size.width or self.size.width
+        return self._build_text(self._data, width, theme=theme)
 
     @staticmethod
     def _build_text(
@@ -319,36 +336,56 @@ class StatusBar(Static):
         theme: SakeTheme | None = None,
     ) -> Text:
         """Build the single-row status text fitting ``width`` when positive."""
-        resolved = theme or get_theme("dark")
+        resolved = theme or get_theme()
         if width <= 0:
             return _full_text(data, resolved)
         if width < 84:
             return _narrow_text(data, resolved, width)
-        tiers: list[dict[str, bool]] = [
+        attempts: tuple[dict[str, object], ...] = (
+            {"branch": True, "dirty": True, "mode": True, "perm": True},
             {
                 "branch": True,
                 "dirty": True,
                 "mode": True,
-                "tokens": True,
-                "cache": True,
+                "perm": True,
+                "show_help": False,
             },
-            {"branch": True, "dirty": True, "mode": True, "tokens": True},
-            {"branch": True, "dirty": True, "mode": True, "tokens": False},
-            {"branch": True, "dirty": False, "mode": True, "tokens": False},
-            {"branch": False, "dirty": False, "mode": False, "tokens": False},
-        ]
-        if width < 100:
-            tiers = tiers[2:]
-        for tier in tiers:
-            candidate = _candidate(data, resolved, width, **tier)
+            {
+                "branch": True,
+                "dirty": True,
+                "mode": True,
+                "perm": True,
+                "branch_limit": 12,
+                "show_help": False,
+            },
+            {
+                "branch": True,
+                "dirty": False,
+                "mode": True,
+                "perm": True,
+                "branch_limit": 8,
+                "show_help": False,
+            },
+            {
+                "branch": False,
+                "dirty": False,
+                "mode": True,
+                "perm": True,
+                "show_help": False,
+            },
+            {
+                "branch": False,
+                "dirty": False,
+                "mode": False,
+                "perm": True,
+                "show_help": False,
+                "show_stop": False,
+            },
+        )
+        for attempt in attempts:
+            candidate = _candidate(data, resolved, width, **attempt)  # type: ignore[arg-type]
             if candidate is not None:
                 return candidate
-        if width >= 100:
-            leaf_candidate = _candidate(
-                data, resolved, width, **tiers[-1], leaf_only=True
-            )
-            if leaf_candidate is not None:
-                return leaf_candidate
         return _narrow_text(data, resolved, width)
 
 

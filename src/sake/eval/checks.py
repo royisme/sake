@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
-from collections.abc import Sequence
+import signal
+from collections.abc import Awaitable, Sequence
 from pathlib import Path
+from typing import TypeVar
 
 from sake.eval.models import DeterministicCheck
+
+_POSIX = os.name == "posix"
+_T = TypeVar("_T")
 
 
 def resolve_within(root: Path, rel: str) -> Path:
@@ -18,21 +24,58 @@ def resolve_within(root: Path, rel: str) -> Path:
     return target
 
 
-async def _run_command(worktree: Path, check: DeterministicCheck) -> bool:
-    proc = await asyncio.create_subprocess_shell(
+async def _kill_group(proc: asyncio.subprocess.Process) -> None:
+    """SIGKILL the whole process group so no descendant outlives the check."""
+    try:
+        if _POSIX:
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        pass
+    await asyncio.shield(proc.wait())
+
+
+async def _spawn_command(
+    worktree: Path, check: DeterministicCheck
+) -> asyncio.subprocess.Process:
+    return await asyncio.create_subprocess_shell(
         check.target,
         cwd=worktree,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        start_new_session=_POSIX,
     )
+
+
+async def _await_uninterruptible(awaitable: Awaitable[_T]) -> _T:
+    task = asyncio.ensure_future(awaitable)
+    while True:
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                return task.result()
+
+
+async def _run_command(worktree: Path, check: DeterministicCheck) -> bool:
+    spawn = asyncio.ensure_future(_spawn_command(worktree, check))
+    try:
+        proc = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        proc = await _await_uninterruptible(spawn)
+        await _await_uninterruptible(_kill_group(proc))
+        raise
     try:
         stdout_b, _ = await asyncio.wait_for(
             proc.communicate(), timeout=check.timeout_seconds
         )
     except TimeoutError:
-        proc.kill()
-        await proc.wait()
+        await _kill_group(proc)
         return False
+    except asyncio.CancelledError:
+        await _await_uninterruptible(_kill_group(proc))
+        raise
     if proc.returncode != 0:
         return False
     if check.expected is None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal, Protocol
@@ -53,6 +54,7 @@ class SwarmMember(BaseModel):
     mentions_only: bool = True
     stop_reason: str | None = None
     pending_seqs: list[int] = Field(default_factory=list)
+    state_changed_at: float = Field(default_factory=time.time)
 
 
 class ParkIntent(BaseModel):
