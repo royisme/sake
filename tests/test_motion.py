@@ -166,6 +166,38 @@ def test_welcome_sequence_degrades_for_no_motion_and_tiny_viewports(
     assert "乾杯 · cheers" in dumb_pour.frames[0].plain
 
 
+@pytest.mark.parametrize("mode", ["open", "pour"])
+def test_pixel_sequences_settle_without_loose_droplets(mode: Any) -> None:
+    from sake.app.tui.motion.pixel_sake import OPEN_FRAMES, POUR_FRAMES, render_grid
+
+    total = OPEN_FRAMES if mode == "open" else POUR_FRAMES
+    final = render_grid(mode, total - 1, total)
+    bottle_cols, cup_cols = range(12, 22), range(34, 46)
+    for row in final:
+        for x, color in enumerate(row):
+            assert not color or x in bottle_cols or x in cup_cols
+    assert all(render_grid(mode, i, total) != final for i in range(total // 2))
+
+
+def test_pour_fills_the_cup_monotonically() -> None:
+    from sake.app.tui.motion.pixel_sake import POUR_FRAMES, render_grid
+
+    empty = [
+        sum(row[34:46].count(7) for row in render_grid("pour", i, POUR_FRAMES)[23:30])
+        for i in range(POUR_FRAMES)
+    ]
+    # The stream crosses the cup mid-pour, so compare resting points only.
+    assert empty[0] > empty[POUR_FRAMES // 2] > empty[-1] == 0
+
+
+def test_light_palette_changes_ink_but_not_shape() -> None:
+    from sake.app.tui.motion.welcome import settled_welcome
+
+    dark, light = settled_welcome("pour"), settled_welcome("pour", dark=False)
+    assert dark.plain == light.plain
+    assert dark.spans != light.spans
+
+
 # --------------------------------------------------------------------------- #
 # WaitLine rendering (mounted — needs theme variables / app console)
 # --------------------------------------------------------------------------- #
@@ -324,3 +356,26 @@ def test_reveal_combining_marks_capped_and_linear() -> None:
         if buffer.backlog_chars == 0:
             break
     assert out + buffer.flush() == text
+
+
+@pytest.mark.asyncio
+async def test_welcome_art_repaints_when_theme_switches(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sake.app.tui import SakeApp
+    from sake.app.tui.blocks import WelcomeBox
+
+    monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("SAKE_NO_MOTION", "1")
+    app = SakeApp(workspace=tmp_path, trusted=True)
+    async with app.run_test(size=(100, 34)) as pilot:
+        await pilot.pause()
+        app.theme = "sake-ink"
+        await pilot.pause()
+        box = app.query_one("#welcome", WelcomeBox)
+        dark: Any = box._Static__content
+        app.theme = "sake-paper"
+        await pilot.pause()
+        light: Any = box._Static__content
+        assert "▀" in light.plain
+        assert dark.spans != light.spans
