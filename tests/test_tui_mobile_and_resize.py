@@ -550,6 +550,8 @@ async def test_first_trust_plays_open_animation_and_typing_settles_immediately(
     monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.delenv("SAKE_NO_MOTION", raising=False)
+    # Long enough that only the keystroke, never the clock, can end it.
+    monkeypatch.setattr("sake.app.tui.motion.welcome.OPEN_DURATION_S", 60.0)
     ws = tmp_path / "fresh_ws"
     ws.mkdir()
     store = FileTapeStore(tmp_path / "sessions")

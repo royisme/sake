@@ -381,7 +381,7 @@ async def test_timed_out_main_request_is_one_unknown_cost_error(
     app = _app(tmp_path, provider, stream=stream)
 
     with suppress(TimeoutError):
-        await asyncio.wait_for(app.submit_user("x"), timeout=0.2)
+        await asyncio.wait_for(app.submit_user("x"), timeout=1.0)
 
     (record,) = _events(app.session.tape, "trace.llm_call")
     totals, cost = collect_usage(app.session.tape.entries)

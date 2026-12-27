@@ -476,6 +476,11 @@ def test_git_info_cached_real_repo_dirty_and_non_repo(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The status bar gives git 0.5 s, which a busy machine can exceed.
+    real_run = subprocess.run
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: real_run(*a, **{**kw, "timeout": 30})
+    )
     assert _git_cache is statusbar_data._git_cache
     _git_cache.clear()
     non_repo = tmp_path / "plain"

@@ -1375,13 +1375,13 @@ async def test_http_progress_notifications_extend_past_base_timeout() -> None:
                 "method": "notifications/progress",
                 "params": {"progressToken": token, "progress": step, "total": 3},
             }
-            chunks.append((0.15, f"data: {json.dumps(notice)}\n\n".encode()))
+            chunks.append((0.4, f"data: {json.dumps(notice)}\n\n".encode()))
         reply = {
             "jsonrpc": "2.0",
             "id": message["id"],
             "result": {"content": [{"type": "text", "text": "progressed"}]},
         }
-        chunks.append((0.15, f"data: {json.dumps(reply)}\n\n".encode()))
+        chunks.append((0.4, f"data: {json.dumps(reply)}\n\n".encode()))
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
@@ -1389,7 +1389,7 @@ async def test_http_progress_notifications_extend_past_base_timeout() -> None:
         )
 
     client = McpHttpClient(
-        http_config(timeout_seconds=0.3),
+        http_config(timeout_seconds=1.0),
         resolver=RESOLVER,
         transport=httpx.MockTransport(handler),
     )

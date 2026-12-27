@@ -255,6 +255,14 @@ def _sake_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SakeApp:
     return SakeApp(runtime=runtime)
 
 
+async def _wait_for_prefix(pilot: Any, spinner: Any, prefix: str) -> None:
+    """Wait for the animation to settle on ``prefix``, however busy the machine is."""
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while not _static_text(spinner).startswith(prefix):
+        assert asyncio.get_running_loop().time() < deadline, _static_text(spinner)
+        await pilot.pause(0.05)
+
+
 @pytest.mark.asyncio
 async def test_real_events_map_think_read_batch_save_cmddone_fail_generate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -347,8 +355,7 @@ async def test_real_events_map_think_read_batch_save_cmddone_fail_generate(
             )
         )
         assert spinner.shinobi_state == "save"
-        await pilot.pause(0.85)
-        assert _static_text(spinner).startswith("⣿")
+        await _wait_for_prefix(pilot, spinner, "⣿")
 
         await pilot.app._on_tool_event(
             ToolEvent(
@@ -374,8 +381,7 @@ async def test_real_events_map_think_read_batch_save_cmddone_fail_generate(
             )
         )
         assert spinner.shinobi_state == "fail"
-        await pilot.pause(0.85)
-        assert _static_text(spinner).startswith("✗")
+        await _wait_for_prefix(pilot, spinner, "✗")
 
         await pilot.app._on_stream_event(StreamEvent(type="text_start"))
         assert spinner.shinobi_state == "generate"

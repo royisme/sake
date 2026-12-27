@@ -48,5 +48,8 @@ jobs:
         run: uv sync --locked
 
       # -rfEs lists failures, errors and every skipped test with its reason.
+      # Coverage slows the run, so one version checks the pyproject.toml minimum.
       - name: Run tests
-        run: uv run --no-sync pytest -rfEs
+        run: >-
+          uv run --no-sync pytest -rfEs
+          ${{ matrix.python-version == '3.14' && '--cov=sake --cov-report=term-missing' || '' }}

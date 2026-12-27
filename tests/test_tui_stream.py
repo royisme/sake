@@ -736,6 +736,36 @@ async def test_replay_tape_consecutive_assistant_and_steering_injected_no_crash(
 
 
 @pytest.mark.asyncio
+async def test_overlapping_replays_do_not_mix_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sake.app.tui import streaming
+    from sake.app.tui.live_sessions import replay_session
+
+    app = _build_app(tmp_path, monkeypatch)
+    tape = app.runtime.record.tape
+    tape.append_user("first")
+    for text in ("seg 1", "seg 2", "seg 3"):
+        tape.append_assistant_response(_response(text))
+    show_text = streaming.show_assistant_text
+
+    async def slow_show_text(*args: Any, **kwargs: Any) -> None:
+        await asyncio.sleep(0.02)
+        await show_text(*args, **kwargs)
+
+    monkeypatch.setattr(streaming, "show_assistant_text", slow_show_text)
+    async with app.run_test(size=(80, 24)) as pilot:
+        controller = pilot.app.controller
+        await asyncio.gather(replay_session(controller), replay_session(controller))
+        await pilot.pause()
+        assert [v.source for v in pilot.app.query(AssistantMessageView)] == [
+            "seg 1",
+            "seg 2",
+            "seg 3",
+        ]
+
+
+@pytest.mark.asyncio
 async def test_tui_shows_served_model_drift_line(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

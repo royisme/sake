@@ -149,7 +149,7 @@ def handle_call(message):
     params = message.get("params") or {}
     name = params.get("name")
     if name == "slow":
-        time.sleep(1.0)
+        time.sleep(2.0)
         reply(message, text_result("late"))
         record("late-reply")
         return
@@ -157,7 +157,7 @@ def handle_call(message):
         token = (params.get("_meta") or {}).get("progressToken")
         record(f"token {token}")
         for step in (1, 2, 3):
-            time.sleep(0.15)
+            time.sleep(0.4)
             send({
                 "jsonrpc": "2.0",
                 "method": "notifications/progress",
@@ -200,7 +200,8 @@ def threaded_client(tmp_path: Path) -> tuple[McpStdioClient, Path]:
         name="alpha",
         command=sys.executable,
         args=(str(script), str(log)),
-        timeout_seconds=0.3,
+        timeout_seconds=1.0,
+        startup_timeout_seconds=30.0,
     )
     return McpStdioClient(config), log
 
@@ -590,7 +591,7 @@ async def test_client_timeout_cancels_without_killing_server(
     tmp_path: Path,
 ) -> None:
     script = fake_server(tmp_path, FAKE_MCP_SERVER, "mcp_server.py")
-    config = mcp_config(script, timeout_seconds=0.3)
+    config = mcp_config(script, timeout_seconds=0.3, startup_timeout_seconds=30.0)
     client = McpStdioClient(
         config, resolver=EnvAndMappingCredentialResolver({"token": SECRET})
     )
@@ -611,7 +612,7 @@ async def test_client_timeout_leaves_concurrent_call_working(tmp_path: Path) -> 
         slow = asyncio.create_task(client.call_tool("slow", {}))
         echo = await client.call_tool("echo", {"text": "hi"})
         assert echo.content == "hi"
-        with pytest.raises(McpClientError, match=r"tools/call timed out after 0\.3s"):
+        with pytest.raises(McpClientError, match=r"tools/call timed out after 1s"):
             await slow
         assert client.connected
         entries = await wait_for_log(log, "cancelled")

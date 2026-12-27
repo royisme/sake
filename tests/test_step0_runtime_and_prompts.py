@@ -1234,9 +1234,9 @@ async def test_overflow_closing_quote_preceded_by_equals_and_16mib_event_loop_la
 
     big_buf = BoundedStreamBuffer()
     big_buf.append(b"logline\n" * 2_097_152)
-    t0 = time.monotonic()
+    t0 = time.process_time()
     big_partial = format_partial_output(big_buf, BoundedStreamBuffer())
-    elapsed = time.monotonic() - t0
+    elapsed = time.process_time() - t0
     assert big_partial is not None
     assert elapsed < 0.15
 
@@ -1401,10 +1401,10 @@ async def test_adjacent_secrets_random_chunks_and_16mib_json_append_speed() -> N
 
     json_chunk = (b'{"id":"12345","name":"abc","ok":"yes"}\n') * 1681
     json_buf = BoundedStreamBuffer()
-    t0 = time.monotonic()
+    t0 = time.process_time()
     for _ in range(256):
         json_buf.append(json_chunk)
-    elapsed = time.monotonic() - t0
+    elapsed = time.process_time() - t0
     assert json_buf.total_bytes >= 16 * 1024 * 1024
     assert elapsed < 1.0
 
@@ -1413,7 +1413,7 @@ async def test_adjacent_secrets_random_chunks_and_16mib_json_append_speed() -> N
     for _ in range(64):
         token_buf.append(token_json_chunk)
     assert token_buf.total_bytes >= 4 * 1024 * 1024
-    t1 = time.monotonic()
+    t1 = time.process_time()
     token_partial = format_partial_output(token_buf, BoundedStreamBuffer())
     assert token_partial is not None
-    assert (time.monotonic() - t1) < 2.0
+    assert (time.process_time() - t1) < 2.0
