@@ -50,13 +50,16 @@ class FileMentionAutocomplete(OptionList):
         height: auto;
         max-height: 10;
         min-height: 1;
-        padding: 0 1;
-        margin-bottom: 0;
-        background: $boost;
-        border: tall $primary 40%;
+        padding: 0 2;
+        background: transparent;
+        border: none;
+    }
+    FileMentionAutocomplete:focus {
+        border: none;
     }
     FileMentionAutocomplete > .option-list--option-highlighted {
         background: $boost;
+        color: $secondary;
     }
     """
 

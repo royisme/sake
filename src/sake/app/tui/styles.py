@@ -340,44 +340,76 @@ ActivityGroupView:focus {
     color: $text-muted;
 }
 
-#input-bar {
+#input-bar, #input-bar.-busy:focus-within {
     height: auto;
-    border: round $border;
-    background: $surface;
-    margin: 0 2;
-    padding: 0 1;
-    align: left middle;
+    border-top: solid $border;
+    border-bottom: solid $border;
+    background: transparent;
+    margin: 0;
+    padding: 0;
+    align: left top;
 }
 
 #input-bar:focus-within {
-    border: round $primary;
+    border-top: solid $scrollbar;
+    border-bottom: solid $scrollbar;
 }
 
-#input-bar.-busy {
-    border: round $border;
+#input-bar.-shell, #input-bar.-shell:focus-within {
+    border-top: solid $warning;
+    border-bottom: solid $warning;
 }
 
-#input-bar.-busy:focus-within {
-    border: round $secondary;
+#input-bar.-recording, #input-bar.-recording:focus-within {
+    border-top: solid $error;
+    border-bottom: solid $error;
+}
+
+#input-bar.-voice-busy, #input-bar.-voice-busy:focus-within {
+    border-top: solid $secondary;
+    border-bottom: solid $secondary;
 }
 
 #prompt-caret {
     width: 2;
     color: $text-muted;
     text-style: bold;
-    content-align: center middle;
 }
 
 #input-bar:focus-within #prompt-caret {
-    color: $primary;
+    color: $secondary;
 }
 
-#input-bar.-busy #prompt-caret {
+#input-bar.-shell #prompt-caret {
+    color: $warning;
+}
+
+#input-bar.-recording #prompt-caret {
+    color: $error;
+}
+
+.shell-command {
+    height: auto;
+    margin: 0 0 0 2;
+    padding: 0 2;
+    background: $surface;
+    border-left: thick $warning;
+    color: $foreground;
+}
+
+.shell-output {
+    height: auto;
+    margin: 0 0 1 2;
+    padding: 0 2;
+    border-left: thick $border;
     color: $text-muted;
 }
 
-#input-bar.-busy:focus-within #prompt-caret {
-    color: $secondary;
+ToastRack {
+    dock: top;
+    align: right top;
+    margin-top: 1;
+    margin-bottom: 0;
 }
 
 #prompt-input {
@@ -414,17 +446,24 @@ ActivityGroupView:focus {
     display: none;
 }
 
-#key-hints {
+#footer {
     height: 1;
     padding: 0 2;
+}
+
+#key-hints {
+    width: 1fr;
+    height: 1;
+    padding: 0;
     color: $text-muted;
 }
 
 #status-line {
+    width: auto;
     height: 1;
-    background: $panel;
+    background: transparent;
     color: $text-muted;
-    padding: 0 2;
+    padding: 0;
 }
 
 Screen.-narrow #session-bar {
@@ -444,16 +483,7 @@ Screen.-narrow #attachment-bar {
     padding: 0 1;
 }
 
-Screen.-narrow #input-bar {
-    margin: 0 1;
-    padding: 0 1;
-}
-
-Screen.-narrow #key-hints {
-    padding: 0 1;
-}
-
-Screen.-narrow #status-line {
+Screen.-narrow #footer {
     padding: 0 1;
 }
 

@@ -18,7 +18,7 @@ from sake.agent.harness import Question, TurnManager
 from sake.agent.harness.queues import BusyMode
 from sake.app.commands import SlashCommandRouter
 from sake.app.commands.picker import PickerRequest
-from sake.app.tui import chrome, command_flow, ui_sync
+from sake.app.tui import chrome, command_flow, ui_sync, voice_binding
 from sake.app.tui.approval_panel import ApprovalPanel, is_approval_question
 from sake.app.tui.ask_queue import AskQueue, PickerInput, deny_default
 from sake.app.tui.blocks import WelcomeBox
@@ -40,6 +40,7 @@ from sake.app.tui.osc_status import (
 from sake.app.tui.routes import Route, SessionRoute, navigate
 from sake.app.tui.session_bar import SessionBar
 from sake.app.tui.session_controller import SessionController
+from sake.app.tui.shell_mode import stop_shell
 from sake.app.tui.swarm_view import SwarmViewAdapter
 from sake.app.tui.theme import DEFAULT_THEME, build_textual_themes
 from sake.app.tui.views import DockView, SidebarView
@@ -62,7 +63,7 @@ class SakeApp(CrashGuard):
 
     BINDINGS: ClassVar[list[BindingType]] = [
         # Ctrl+C never quits: it clears the input, or steers/aborts a running
-        # turn (3-state machine in turns.action_ctrl_c). Quit is on Ctrl+D
+        # turn (3-state machine in gestures.action_ctrl_c). Quit is on Ctrl+D
         # below — the modern CLI convention (ESC interrupts, Ctrl+D quits).
         Binding("ctrl+c", "ctrl_c", "Interrupt / clear", show=False, priority=True),
         Binding(
@@ -99,6 +100,7 @@ class SakeApp(CrashGuard):
             priority=True,
         ),
         Binding("ctrl+p", "cycle_model", "Cycle model", show=False, priority=True),
+        *voice_binding.BINDINGS,
         Binding("ctrl+l", "redraw", "Redraw screen", show=False, priority=True),
         # ponytail: terminal-style copy. Distinct from app-wide ctrl+c, so no
         # conflict. Fires only when the screen has a non-empty selection.
@@ -169,6 +171,9 @@ class SakeApp(CrashGuard):
         self._last_viewport_size: tuple[int, int] | None = None
         self._ask_queue = AskQueue(self._show_picker)
         self._swarm_view = SwarmViewAdapter(self)
+        self.voice = voice_binding.make_voice(self)
+        self.voice_key = voice_binding.configured_key(self)
+        self.set_keymap({"voice": self.voice_key})
 
     def get_driver_class(self) -> type[Driver]:
         """Use the SIGWINCH-safe Linux/macOS driver for real terminal runs."""
@@ -249,10 +254,12 @@ class SakeApp(CrashGuard):
         Only a TUI-owned host is stopped; a caller-injected already-started
         host stays the caller's to stop. No-ops when no host was built.
         """
+        await self.voice.close()
         self._ask_queue.cancel_all()
         self._swarm_view.close()
         clear_terminal_title(self)
         if self.controller is not None:
+            await stop_shell(self.controller)
             await self.controller._detach_runtime()
         host = getattr(self, "host", None)
         if host is not None and self.host_tui_owned:
@@ -358,7 +365,19 @@ class SakeApp(CrashGuard):
         if self.controller is not None:
             await self.controller.action_show_shortcuts()
 
+    def action_toggle_voice(self) -> None:
+        voice_binding.toggle(self)
+
+    def action_cancel_voice(self) -> None:
+        self.cancel_voice()
+
+    def cancel_voice(self) -> bool:
+        """Stop a recording or its processing; ``False`` when voice is idle."""
+        return self.voice.cancel()
+
     async def action_ctrl_c(self) -> None:
+        if self.cancel_voice():
+            return
         if self.controller is not None:
             await self.controller.action_ctrl_c()
 
@@ -426,6 +445,8 @@ class SakeApp(CrashGuard):
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """Yield PageUp/PageDown and shortcuts to modals and active dock overlays."""
+        if action == "cancel_voice":
+            return self.voice.busy
         if action in ("toggle_sidebar", "switch_pane_focus") and (
             self._has_blocking_overlay() or isinstance(self.focused, OptionList)
         ):
@@ -446,7 +467,7 @@ class SakeApp(CrashGuard):
                 if dock.dock_picker.is_open or dock.approval_panel.is_open:
                     return False
         if (
-            action in ("show_shortcuts", "cycle_permission_mode")
+            action in ("show_shortcuts", "cycle_permission_mode", "toggle_voice")
             and self._has_blocking_overlay()
         ):
             return False

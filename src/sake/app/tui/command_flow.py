@@ -18,8 +18,10 @@ from sake.app.commands.effects import (
     NewSessionEffect,
     OpenEditorEffect,
     OpenLoginWizardEffect,
+    OpenVoiceSetupEffect,
     ResumeRunEffect,
     ResumeSessionEffect,
+    RetryVoiceEffect,
     SwitchProfileEffect,
     SwitchThemeEffect,
     SyncTranscriptEffect,
@@ -27,7 +29,7 @@ from sake.app.commands.effects import (
 )
 from sake.app.commands.models_cmd import cycle_next_model
 from sake.app.commands.picker import PickerOption, PickerRequest
-from sake.app.tui import ui_sync
+from sake.app.tui import ui_sync, voice_binding
 from sake.app.tui.dock_picker import (
     SESSION_CANCEL,
     SESSION_NEW,
@@ -103,6 +105,10 @@ async def run_command(app: Any, text: str) -> None:
 async def _apply_effect(app: Any, effect: FrontendEffect) -> None:
     if isinstance(effect, OpenLoginWizardEffect):
         await app._login_wizard()
+    elif isinstance(effect, OpenVoiceSetupEffect):
+        await voice_binding.open_setup(app.app)
+    elif isinstance(effect, RetryVoiceEffect):
+        voice_binding.retry(app.app)
     elif isinstance(effect, SwitchThemeEffect):
         await app._apply_theme([effect.name] if effect.name else [])
     elif isinstance(effect, ToggleSidebarEffect):

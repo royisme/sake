@@ -110,21 +110,8 @@ def test_always_one_physical_row_and_fits_width(width: int) -> None:
         assert cell_len(rows[0]) <= width
 
 
-@pytest.mark.parametrize(
-    ("state", "glyph", "label"),
-    [
-        ("idle", "○", "Ready"),
-        ("thinking", "◐", "Thinking"),
-        ("running", "●", "Running"),
-        ("awaiting", "◆", "Awaiting"),
-        ("done", "○", "Ready"),
-        ("failed", "✗", "Failed"),
-        ("interrupted", "⊘", "Interrupted"),
-    ],
-)
-def test_all_turn_states_show_glyph_label_elapsed_and_errors(
-    state: str, glyph: str, label: str
-) -> None:
+@pytest.mark.parametrize("state", ["idle", "thinking", "running", "failed"])
+def test_row_leaves_turn_state_to_the_waiting_line(state: str) -> None:
     data = StatusBarData(
         pwd="~/proj",
         turn_state=state,
@@ -136,20 +123,7 @@ def test_all_turn_states_show_glyph_label_elapsed_and_errors(
         token_in=1_000,
         token_out=200,
     )
-    row = _lines(data, width=120)[0]
-    assert glyph in row
-    if state == "failed":
-        assert "3 errors" in row
-    else:
-        assert label in row
-    if state in ("thinking", "running"):
-        assert "2.1s" in row
-    assert "ctx 24%" in row
-    assert "↑" not in row and "↓" not in row and "cached" not in row
-    if state in ("thinking", "running"):
-        assert "Esc Esc Stop" in row
-    if state in ("idle", "done"):
-        assert "F1 Help" in row
+    assert _lines(data, width=120) == ["ctx 24%"]
 
 
 def test_pwd_branch_and_git_dirty_indicator(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -226,7 +200,7 @@ def test_drops_model_when_too_narrow() -> None:
 
 
 @pytest.mark.parametrize("width", [5, 10, 20, 40, 60, 72, 80, 100])
-def test_progressive_narrow_degradation_keeps_status_glyph(width: int) -> None:
+def test_progressive_narrow_degradation_keeps_context(width: int) -> None:
     data = StatusBarData(
         pwd="~/software/myproject/python/mybot",
         branch="feat/x",
@@ -241,12 +215,10 @@ def test_progressive_narrow_degradation_keeps_status_glyph(width: int) -> None:
     )
     row = _lines(data, width=width)[0]
     assert cell_len(row) <= width
-    assert "●" in row
-    if width >= 40:
+    assert ("ctx 24%" in row) is (width >= 10)
+    if width >= 20:
         assert "⎇ feat/x" in row
-    if width < 84:
-        assert "Ready" not in row and "Running" not in row
-        assert "▰" not in row
+    assert ("dirty" in row) is (width >= 40)
 
 
 @pytest.mark.parametrize(
@@ -393,11 +365,11 @@ def test_wide_tier_drops_cache_before_tokens() -> None:
     )
     wide_row = _lines(data, width=120)[0]
     assert "↑" not in wide_row and "cached" not in wide_row
-    assert "⎇ main ● dirty PLAN" in wide_row
+    assert "⎇ main ● dirty" in wide_row
     row = _lines(data, width=100)[0]
     assert "↑" not in row
     assert "cached" not in row
-    assert "⎇ main ● dirty PLAN" in row
+    assert "⎇ main ● dirty" in row
     assert cell_len(row) <= 100
 
 
@@ -421,17 +393,10 @@ def test_session_tape_cache_hits_reach_status_bar(tmp_path: Path) -> None:
     assert "↑" not in _lines(data, width=160)[0]
 
 
-def test_mode_badge_and_run_states() -> None:
-    idle_row = _lines(StatusBarData(pwd="~", ctx_used=0), width=120)[0]
-    assert "Ready" in idle_row
-    running_row = _lines(
-        StatusBarData(pwd="~", ctx_used=1_000, run_state="running", mode_badge="PLAN"),
-        width=120,
-    )[0]
-    assert "PLAN" in running_row
-    assert "●" in running_row and "Running" in running_row
-    failed = StatusBarData(pwd="~", ctx_used=1_000, run_state="failed")
-    assert "✗" in _lines(failed, width=120)[0]
+def test_background_jobs_sit_between_branch_and_context() -> None:
+    data = StatusBarData(pwd="~", branch="main", ctx_used=1_000, bg_jobs=2)
+    assert _lines(data, width=60) == ["⎇ main  ⚙ 2 bg  ctx 1.0k"]
+    assert _lines(data, width=18) == ["⚙ 2 bg  ctx 1.0k"]
 
 
 def test_dark_light_and_no_color_themes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -448,7 +413,6 @@ def test_dark_light_and_no_color_themes(monkeypatch: pytest.MonkeyPatch) -> None
     no_color = StatusBar._build_text(data, 120, theme=plain_theme)
     assert no_color.plain == dark.plain
     assert all(not s.style or str(s.style) == "" for s in no_color.spans)
-    assert "○" in no_color.plain and "Ready" in no_color.plain
 
 
 def test_format_helpers_boundaries() -> None:
@@ -682,7 +646,6 @@ def test_build_status_data_fresh_session_never_fabricates_window_or_pct(
     assert "(auto)" not in rendered
     assert "$0.000" not in rendered
     assert "qwen4-sc117-iq2xs" not in rendered
-    assert "Ready" in rendered
     assert "ctx " not in rendered
 
 

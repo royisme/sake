@@ -23,6 +23,7 @@ from sake.app.tui.clipboard import (
     read_clipboard_text,
 )
 from sake.app.tui.context_warn import ContextWarnBanner
+from sake.app.tui.dock_actions import check_vision_gate, recall_pending_message
 from sake.app.tui.dock_picker import DockPicker
 from sake.app.tui.file_complete import (
     FileMentionAutocomplete,
@@ -33,20 +34,25 @@ from sake.app.tui.file_complete import (
 )
 from sake.app.tui.key_hints import KeyHintBar
 from sake.app.tui.pending_queue_bar import PendingQueueBar
+from sake.app.tui.shell_mode import shell_running, submit_shell
 from sake.app.tui.slash_complete import SlashAutocomplete
 from sake.app.tui.statusbar import StatusBar
+from sake.app.tui.voice_state import VoicePhase
 from sake.app.tui.widgets import Composer
 from sake.provider.media import (
     ImageAttachmentError,
     attach_image_file,
     store_image_bytes,
 )
-from sake.provider.model_registry import vision_support
 from sake.provider.types import ImageAttachment
 
 if TYPE_CHECKING:
     from sake.app.tui.app import SakeApp
     from sake.app.tui.session_controller import SessionController
+
+
+PROMPT_CARET = "❯"  # noqa: RUF001
+SHELL_CARET = "!"
 
 
 class DockView(Vertical):
@@ -74,11 +80,12 @@ class DockView(Vertical):
         yield PendingQueueBar(id="pending-queue-bar")
         yield ApprovalPanel(id="approval-panel")
         with Horizontal(id="input-bar"):
-            yield Static("›", id="prompt-caret")  # noqa: RUF001
+            yield Static(PROMPT_CARET, id="prompt-caret")
             yield Composer(show_line_numbers=False, id="prompt-input")
-        yield KeyHintBar(id="key-hints")
         yield Static("", id="goal-bar")
-        yield StatusBar(id="status-line")
+        with Horizontal(id="footer"):
+            yield KeyHintBar(id="key-hints")
+            yield StatusBar(id="status-line")
 
     @property
     def _controller(self) -> SessionController | None:
@@ -160,6 +167,28 @@ class DockView(Vertical):
         with contextlib.suppress(Exception):
             self.key_hints.set_pending(bool(self.pending_queue.items))
 
+    def set_voice_state(
+        self,
+        phase: VoicePhase,
+        *,
+        level: float = 0.0,
+        elapsed: float = 0.0,
+        message: str = "",
+    ) -> None:
+        """Show voice input on the rules and footer; typing stays available."""
+        input_bar = self.query_one("#input-bar", Horizontal)
+        input_bar.set_class(phase == "recording", "-recording")
+        input_bar.set_class(phase in ("transcribing", "revising"), "-voice-busy")
+        self.key_hints.set_voice(phase, level=level, elapsed=elapsed, message=message)
+
+    def on_composer_shell_mode_toggled(self, event: Composer.ShellModeToggled) -> None:
+        """Swap the caret and rule color for shell mode."""
+        self.query_one("#input-bar", Horizontal).set_class(event.active, "-shell")
+        self.query_one("#prompt-caret", Static).update(
+            SHELL_CARET if event.active else PROMPT_CARET
+        )
+        self.key_hints.set_shell_mode(event.active)
+
     def focus_input(self) -> None:
         """Focus the composer when no dock overlay hides or replaces it."""
         if self.dock_picker.is_open or self.approval_panel.is_open:
@@ -220,7 +249,10 @@ class DockView(Vertical):
 
     def update_slash_complete(self, text: str) -> None:
         """Show or hide slash and ``@`` file autocomplete for the composer."""
-        if text.startswith("/") and " " not in text.lstrip("/"):
+        if self.composer.shell_mode:
+            self.hide_slash_complete(refocus=False)
+            sync_file_mention_dropdown(self)
+        elif text.startswith("/") and " " not in text.lstrip("/"):
             hide_file_complete(self, refocus=False)
             autocomplete = self.slash_complete
             autocomplete.update_query(text)
@@ -310,30 +342,6 @@ class DockView(Vertical):
             self.app.notify(f"Removed attachment: {removed.display_name}")
         self.focus_input()
 
-    def _check_vision_gate(
-        self,
-        controller: SessionController,
-        images: tuple[ImageAttachment, ...],
-        text: str,
-    ) -> bool:
-        if not images or text.strip().startswith("/"):
-            return True
-        runtime = controller.runtime
-        model = getattr(runtime, "model", None) if runtime is not None else None
-        support = vision_support(model)
-        if support is False:
-            self.app.notify(
-                f"Model {model} does not support image input. "
-                "Switch model (/model) or remove attachments.",
-                severity="warning",
-            )
-            return False
-        if support is None and model:
-            self.app.notify(
-                f"Model {model} vision support is unverified; sending image(s) anyway."
-            )
-        return True
-
     def submit_composer(
         self, *, busy_mode: BusyMode = "steer", value: str | None = None
     ) -> None:
@@ -341,77 +349,34 @@ class DockView(Vertical):
         controller = self._controller
         if controller is None:
             return
-        text = self.composer.text if value is None else value
+        if self.composer.shell_mode:
+            submit_shell(self)
+            return
+        text = self.composer.pastes.expand(
+            self.composer.text if value is None else value
+        )
         images = self.attachment_bar.attachments
         if not text.strip() and not images:
             return
-        if not self._check_vision_gate(controller, images, text):
+        if not check_vision_gate(self, controller, images, text):
+            return
+        if shell_running(controller) and not text.startswith("/"):
+            self.key_hints.show_notice("Shell command still running · Esc to stop it")
             return
         self.hide_slash_complete(refocus=False)
         hide_file_complete(self, refocus=False)
-        self.composer.reset_input_history()
-        self.composer.text = ""
-        self.composer.suggestion = ""
+        self.composer.clear_after_submit()
         self.attachment_bar.clear()
         controller._start_turn(text, images=images, busy_mode=busy_mode)
 
     def on_composer_submitted(self, event: Composer.Submitted) -> None:
         self.submit_composer(busy_mode=event.busy_mode, value=event.value)
 
-    def _recall_pending_message(
-        self,
-        *,
-        expected_rev: int | None,
-        expected_mode: BusyMode | None,
-        expected_runtime: Any,
-    ) -> None:
-        controller = self._controller
-        if controller is None:
-            return
-        runtime = controller.runtime
-        if runtime is None:
-            return
-        if (
-            self.dock_picker.is_open
-            or self.approval_panel.is_open
-            or self.slash_complete.display
-            or self.file_complete.display
-        ):
-            return
-        if expected_runtime is not runtime or expected_rev is None:
-            self.sync_pending_from_runtime(runtime)
-            self.app.notify("Queue changed — refreshed.")
-            return
-        pop_pending = getattr(runtime, "pop_pending", None)
-        if not callable(pop_pending):
-            return
-        item: Any = pop_pending(expected_rev=expected_rev, expected_mode=expected_mode)
-        self.sync_pending_from_runtime(runtime)
-        if item is None:
-            self.app.notify("Queue changed — refreshed.")
-            return
-        composer = self.composer
-        draft = composer.text
-        if composer.input_history_browsing:
-            draft = getattr(composer._input_history, "_draft", "") or ""
-            composer.reset_input_history()
-        recalled = str(item.text)
-        parts = [part for part in (recalled, draft) if part]
-        composer.text = "\n".join(parts)
-        recalled_images = tuple(getattr(item, "images", ()) or ())
-        if recalled_images:
-            self.attachment_bar.prepend_all(recalled_images)
-        composer.reset_input_history()
-        composer.suggestion = ""
-        self.hide_slash_complete(refocus=False)
-        hide_file_complete(self, refocus=False)
-        composer.move_cursor(composer.document.end)
-        self.focus_input()
-
     def on_composer_recall_pending_requested(
         self, event: Composer.RecallPendingRequested
     ) -> None:
-        self._recall_pending_message(
+        recall_pending_message(
+            self,
             expected_rev=event.revision,
             expected_mode=event.mode,
             expected_runtime=event.runtime,
@@ -420,7 +385,8 @@ class DockView(Vertical):
     def on_pending_queue_bar_recall_requested(
         self, event: PendingQueueBar.RecallRequested
     ) -> None:
-        self._recall_pending_message(
+        recall_pending_message(
+            self,
             expected_rev=event.revision,
             expected_mode=event.mode,
             expected_runtime=event.runtime,

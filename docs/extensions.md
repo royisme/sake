@@ -7,7 +7,7 @@
 | Surface | Location | Trust Required | Use Case |
 |---|---|---|---|
 | Code-module extensions | `<workspace>/.sake/extensions/*.py` | Yes (`trusted=True`) | Custom tools, slash commands, event hooks, side queries, custom providers, custom `Operations` |
-| Built-in extensions | `src/sake/app/extensions/builtins/` | Built into app (self-gated) | First-party optional UX and automation (`prompt_suggest`, `memory_extractor`) |
+| Built-in extensions | `src/sake/app/extensions/builtins/` | Built into app (self-gated) | First-party optional UX and automation (`prompt_suggest`, `memory_extractor`, `speech_services`) |
 | Slash command templates | `<workspace>/.sake/commands/*.md` | No (text expansion only) | Reusable prompt templates with `$ARGUMENTS` and `$1`..`$9` |
 | Agent Skills | `.sake/skills/`, `.claude/skills/`, `.agents/skills/`, `~/.sake/skills/` | No (on-demand Markdown) | Domain playbooks loaded via `/skill:<name>` or the `skill` tool |
 | MCP servers | Workspace or user MCP configuration | Per trust and approval policy | External stdio or HTTP tool servers |
@@ -79,6 +79,7 @@ Defined in `src/sake/app/extensions/models.py`:
 | `register_command` | `register_command(name: str, body: str, *, description: str = "") -> None` | Registers a text-expansion slash command (`$ARGUMENTS`, `$1`..`$9`). |
 | `on` | `on(event_type: type \| None, handler: EventHandler) -> None` | Subscribes to `EventBus` events (`RuntimeEvent` or custom typed UI events). Offload I/O or LLM work with `ctx.spawn()`. |
 | `register_provider` | `register_provider(name: str, provider: type[ProviderClient] \| str) -> None` | Registers a custom `ProviderClient` class or lazy `"module:Class"` path on `ProviderClientFactory`. |
+| `register_speech_service` | `register_speech_service(kind: str, factory: SpeechServiceFactory) -> None` | Adds a speech service for voice input. `factory(service)` receives the saved `VoiceService` and returns an object with `async transcribe(request) -> str`. A kind that is already registered is refused with a diagnostic. |
 | `use_operations` | `use_operations(operations: Operations) -> None` | Replaces the file and shell `Operations` backend. |
 
 ### `ExtensionContext` Reference
@@ -151,3 +152,46 @@ Only `name` and `description` appear in the prompt catalog. The full body loads 
 ## 5. MCP Servers
 
 `sake` connects to stdio and HTTP Model Context Protocol (MCP) servers and registers their tools through `ToolRegistry` and the approval policy pipeline. Configure servers in project or user settings and manage connections with `/mcp`.
+
+## 6. Speech Services for Voice Input
+
+The built-in `speech_services` extension registers three kinds: `openai` (any `/audio/transcriptions` endpoint, including Groq and local servers), `qwen` (Qwen ASR on Alibaba Model Studio), and `command` (a local program that prints the transcript). Another service is one class:
+
+```python
+import httpx
+from sake.app.extensions.models import ExtensionAPI
+from sake.app.voice.services import resolve_key
+from sake.app.voice.types import SpeechRequest, VoiceError
+from sake.voice_config import VoiceService
+
+
+class MySpeech:
+    def __init__(self, service: VoiceService) -> None:
+        self.service = service
+
+    async def transcribe(self, request: SpeechRequest) -> str:
+        # request.wav is 16 kHz mono 16-bit; languages and vocabulary are hints.
+        async with httpx.AsyncClient(timeout=60) as client:
+            response = await client.post(
+                f"{self.service.base_url}/transcribe",
+                headers={"Authorization": f"Bearer {resolve_key(self.service)}"},
+                content=request.wav,
+            )
+        if response.is_error:
+            raise VoiceError(f"My service answered {response.status_code}.")
+        return response.json()["text"]
+
+
+def setup(api: ExtensionAPI) -> None:
+    api.register_speech_service("mine", MySpeech)
+```
+
+Save an entry for it under `voice_services` in `~/.sake/auth.json`, then run `/voice use mine`:
+
+```json
+"voice_services": {
+  "mine": {"kind": "mine", "base_url": "https://speech.example", "api_key_env": "MY_SPEECH_KEY"}
+}
+```
+
+Raise `VoiceError` for anything the person should read. Recording, retries, and the revision pass are handled for every service.

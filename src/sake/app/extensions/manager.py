@@ -19,6 +19,7 @@ from sake.app.extensions.models import (
     ExtensionDiagnostic,
     ExtensionLoadResult,
 )
+from sake.app.voice.types import SpeechServiceFactory
 from sake.provider.client import ProviderClientFactory
 
 SetupFn = Callable[[ExtensionAPI], Any]
@@ -66,6 +67,10 @@ class ExtensionManager:
     @property
     def operations(self) -> Operations | None:
         return self.result.operations
+
+    @property
+    def speech_services(self) -> dict[str, SpeechServiceFactory]:
+        return dict(self.result.speech_services)
 
     @property
     def contexts(self) -> list[ExtensionContext]:
@@ -136,6 +141,9 @@ class ExtensionManager:
                 msg = "extension module must define setup(api)"
                 raise RuntimeError(msg)
             setup(api)
+            if taken := api.speech_services.keys() & self.result.speech_services:
+                msg = f"speech service already registered: {', '.join(sorted(taken))}"
+                raise RuntimeError(msg)
             for provider_name, provider in api.providers:
                 if isinstance(provider, str):
                     ProviderClientFactory.register_lazy(provider_name, provider)
@@ -156,6 +164,7 @@ class ExtensionManager:
         self.result.tools.extend(api.tools)
         self.result.commands.update(api.commands)
         self.result.event_handlers.extend(api.event_handlers)
+        self.result.speech_services.update(api.speech_services)
         if api.operations is not None:
             self.result.operations = api.operations
 

@@ -19,11 +19,15 @@ SHORTCUT_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         (
             ("Enter", "Send / steer"),
             ("Ctrl+Q / Alt+Enter", "Queue follow-up"),
-            ("Ctrl+J", "Insert newline"),
+            ("Shift+Enter / Ctrl+J", "Insert newline"),
+            ("\\ then Enter", "Insert newline"),
+            ("!", "Run a shell command"),
             ("↑ / ↓", "History / queue"),
+            ("Ctrl+R", "Search history"),
             ("Tab", "Complete / accept"),
             ("Ctrl+V", "Paste image"),
-            ("Ctrl+C", "Clear draft"),
+            ("Ctrl+G", "Voice input"),
+            ("Ctrl+C / Esc Esc", "Clear draft (↑ restores)"),
         ),
     ),
     (

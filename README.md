@@ -95,6 +95,14 @@ All memory files live as plain Markdown under `~/.sake/projects/<workspace>/memo
 3. `/memory dream` proposes deduplication and waits for `/memory dream --apply` with optimistic signature verification.
 4. `/memory audit [--fix]` scans existing lessons for hidden characters, forged tags, or secret leaks.
 
+### Talk instead of typing
+
+Run `/voice setup` once to pick a speech service: OpenAI, Groq, Qwen, a server on your machine, or a local command. Then press `Ctrl+G`, speak, and press it again.
+
+The transcript lands at your cursor. A second pass on the `fast` role (or your main model when `fast` is unset) removes filler, applies your spoken corrections, and fixes misheard terms. `Ctrl+Z` brings back the original words, and nothing is sent until you press `Enter`. `/config` sets languages, vocabulary, the key, and whether the second pass runs.
+
+Audio goes only to the service you chose and is never saved by sake. Recording needs `sox`, `ffmpeg`, `alsa-utils`, or PulseAudio's `parec`. It uses the microphone of the machine sake runs on, so it does not work over SSH.
+
 ## Extend it in Python
 
 Drop a `.py` file into `.sake/extensions/`. `sake` loads it in trusted workspaces and reloads it on `/reload`. Built-in ghost suggestions (`prompt_suggest.py`) and candidate extraction (`memory_extractor.py`) run on this exact API.
@@ -122,7 +130,7 @@ Extensions receive `ctx.side_query()` for untaped `fast`-slot calls and `ctx.spa
 
 | Command | Mode |
 |---|---|
-| `sake` | Full-screen Textual TUI with continuous transcript, tape-backed `Up`/`Down` history, and `Ctrl+B` background jobs |
+| `sake` | Full-screen Textual TUI with continuous transcript, tape-backed `Up`/`Down` history, `Ctrl+R` prompt search, `!` shell commands, and `Ctrl+B` background jobs |
 | `sake --inline` | Zero-Textual primary-buffer inline CLI (`SAKE_UI=inline`) |
 | `sake serve --channel acp` | Agent Client Protocol over stdio for editor integration |
 | `sake serve --channel telegram` | Telegram bot bridge (`sake telegram setup`) |
@@ -150,6 +158,7 @@ Full layer rules, tape projection invariants, and trust boundaries are documente
 | `/login`, `/model`, `/roles` | Configure provider profiles, switch active model, and assign role slots |
 | `/sessions`, `/fork`, `/rewind` | Switch, branch, or rewind append-only session tapes |
 | `/memory`, `/memory review`, `/memory dream` | Inspect `MEMORY.md`, adopt staged candidates, or preview lesson merges |
+| `/config`, `/voice` | See and change settings, or set up voice input |
 | `/context`, `/compact`, `/clear` | View token breakdown, compact history, or start a clean session |
 | `/skills`, `/task`, `/goal` | Invoke Agent Skills and manage session tasks or structured goals |
 | `/reload`, `/doctor`, `/help` | Reload extensions, inspect local setup health, or list all commands |
@@ -178,6 +187,8 @@ Full layer rules, tape projection invariants, and trust boundaries are documente
 | `/login`, `/provider`, `/model`, `/roles` | Manage profiles, active model, and role slots |
 | `/context`, `/compact`, `/clear` | Inspect token breakdown, compact history, or start a new session |
 | `/sessions`, `/fork`, `/rewind`, `/undo` | Switch, branch, and rewind append-only session tapes |
+| `/config [list \| get \| set \| unset]` | Browse, change, or reset settings globally or with `--project` |
+| `/voice [setup \| use \| remove \| on \| off \| retry \| status]` | Manage voice input and its speech services |
 | `/memory` | Show project and global `MEMORY.md` indexes and index status |
 | `/memory search <query>` | Search durable lessons and short-term run journals |
 | `/memory add [--global] <slug> <fact>` | Save a durable lesson through the write gate |
