@@ -29,6 +29,23 @@ from sake.app.tui.views.sidebar.state import (
 )
 
 
+class TaskRows(Vertical):
+    """Task row container that re-fits its rows whenever its width changes.
+
+    The scrollbar can appear after the sidebar's own layout passes settled; that
+    narrows this container without resizing the sidebar.
+    """
+
+    _fitted_width = 0
+
+    def on_resize(self, event: events.Resize) -> None:
+        if event.size.width == self._fitted_width:
+            return
+        self._fitted_width = event.size.width
+        with contextlib.suppress(NoMatches):
+            _ov.render_task_rows(self.app.query_one("#sidebar"))
+
+
 class SidebarDetail(Vertical):
     can_focus = True
 
@@ -101,7 +118,7 @@ class WorkspaceSidebar(Vertical):
                 yield _ov.GroupHeader("Tasks", "Tasks", id="group-header-tasks")
                 yield TaskTree("", id="task-tree")
                 yield Static("", id="task-count", markup=False)
-                yield Vertical(id="sidebar-task-rows")
+                yield TaskRows(id="sidebar-task-rows")
                 yield Vertical(id="sidebar-groups")
                 yield Static("", id="sidebar-groups-error", markup=False)
                 yield Static("No tasks yet", id="sidebar-empty", markup=False)

@@ -4,6 +4,9 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+- Run the test suite in GitHub Actions on Python 3.11 to 3.14.
+- Fix sidebar task rows wrapping when a scrollbar appears late.
+
 - Fix `SpillStore` session ID provider recursing into its own store during guarded tool execution.
 
 - Add 125KiB image re-encoding and stepped context image budget eviction.
