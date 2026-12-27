@@ -7,7 +7,7 @@ import contextlib
 import shutil
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -19,6 +19,7 @@ from prompt_toolkit.key_binding import KeyBindings
 
 from sake import auth, config
 from sake.agent.harness import AdmissionDecision, Choice, Question
+from sake.agent.runtime.events import RuntimeEvent
 from sake.app.commands import SlashCommandRouter
 from sake.app.commands.models_cmd import cycle_next_model
 from sake.app.commands.picker import PickerRequest
@@ -62,6 +63,7 @@ class InlineApp:
         store: FileTapeStore | None = None,
         session_id: str | None = None,
         continue_latest: bool = False,
+        add_dirs: Sequence[Path] = (),
         provider: Any | None = None,
         trusted: bool | None = None,
         host: AgentHost | None = None,
@@ -79,6 +81,7 @@ class InlineApp:
         self.workspace = Path(workspace or Path.cwd())
         self.runtime, self.store = runtime, store
         self.session_id, self.continue_latest = session_id, continue_latest
+        self._add_dirs = tuple(add_dirs)
         self.provider, self.trusted, self.host = provider, trusted, host
         self.host_owned, self.console, self.renderer = host is None, console, renderer
         self._session = prompt_session
@@ -111,6 +114,7 @@ class InlineApp:
             self.runtime = self._build(self.trusted)
         else:
             self._attach(self.runtime)
+        self._subscribe_bus(self.runtime)
         host = self._ensure_host()
         self.session_id = host.adopt(self.runtime)
         self.router = self._router()
@@ -141,7 +145,9 @@ class InlineApp:
                     if not exit_request.confirm or await self._confirm_exit():
                         break
                     continue
-                if text and await self.handle_submission(text):
+                if text and await actions.contain_errors(
+                    self.handle_submission(text), self._renderer()
+                ):
                     break
         finally:
             self._renderer().print_goodbye(None, self.session_id)
@@ -237,17 +243,19 @@ class InlineApp:
                     submission = await host.submit(session_id, text, on_turn=on_turn)
                     turn_result = await submission.wait()
                 except asyncio.CancelledError:
-                    if not interrupted:
+                    cur = asyncio.current_task()
+                    if cur is not None and cur.cancelling() > 0:
                         raise
+                    interrupted = True
         finally:
-            if cancelling:
-                await asyncio.gather(*tuple(cancelling), return_exceptions=True)
             self._active_watcher = None
             renderer.set_interrupt_hint(None)
             status = str(
                 getattr(getattr(turn_result, "loop_result", None), "status", "")
             )
             renderer.finish_turn(interrupted=interrupted or status == "cancelled")
+            if cancelling:
+                await asyncio.gather(*tuple(cancelling), return_exceptions=True)
         actions.report_turn_result(renderer, turn_result)
 
     def _sync_session_id(self) -> None:
@@ -379,15 +387,31 @@ class InlineApp:
         sys.stdout.write("\x1b[2J\x1b[3J\x1b[H" if scrollback else "\x1b[2J\x1b[H")
         sys.stdout.flush()
 
+    def _subscribe_bus(self, runtime: AgentSession) -> None:
+        bus = getattr(runtime.session, "bus", None)
+        if bus is None or getattr(self, "_runtime_bus_unsub", None) is not None:
+            return
+        self._runtime_bus_unsub = bus.subscribe(
+            self._on_runtime_event, event_type=RuntimeEvent
+        )
+
     def _attach(self, runtime: AgentSession) -> None:
         runtime.session.stream_sinks.append(self._on_stream_event)
         runtime.session.tool_event_sinks.append(self._on_tool_event)
+        self._subscribe_bus(runtime)
 
     def _detach(self, runtime: AgentSession) -> None:
         if self._on_stream_event in runtime.session.stream_sinks:
             runtime.session.stream_sinks.remove(self._on_stream_event)
         if self._on_tool_event in runtime.session.tool_event_sinks:
             runtime.session.tool_event_sinks.remove(self._on_tool_event)
+        unsub = getattr(self, "_runtime_bus_unsub", None)
+        if unsub is not None:
+            unsub()
+            self._runtime_bus_unsub = None
+
+    async def _on_runtime_event(self, event: RuntimeEvent) -> None:
+        actions.render_runtime_event(self._renderer(), event)
 
     async def _on_stream_event(self, event: StreamEvent) -> None:
         self._renderer().on_stream_event(event)
@@ -437,6 +461,7 @@ class InlineApp:
             trusted=trusted,
             profile=profile,
             fresh=fresh,
+            add_dirs=() if fresh else self._add_dirs,
         )
 
     def _ensure_host(self) -> AgentHost:
@@ -455,10 +480,14 @@ def run_inline_app(
     workspace: Path | str,
     session_id: str | None = None,
     continue_latest: bool = False,
+    add_dirs: Sequence[Path] = (),
 ) -> None:
     """Launch the primary-buffer inline UI (the default ``sake`` entry point)."""
     asyncio.run(
         InlineApp(
-            workspace=workspace, session_id=session_id, continue_latest=continue_latest
+            workspace=workspace,
+            session_id=session_id,
+            continue_latest=continue_latest,
+            add_dirs=add_dirs,
         ).run_async()
     )

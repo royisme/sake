@@ -13,6 +13,7 @@ from sake.agent.loop import LoopStatus
 from sake.agent.runtime.types import ToolPolicyCallback, ToolPolicyRequest
 from sake.agent.tools.operations import Operations
 from sake.agent.tools.policy import PolicyDecision
+from sake.capability.modes import close_modes
 from sake.capability.policy import policy_for_phase
 from sake.capability.runtime_factory import CodingRuntimeSpec, build_coding_runtime
 from sake.capability.workflow import (
@@ -70,7 +71,12 @@ class AgentSessionHarnessAdapter:
         self.max_steps = max_steps
 
     async def _ask(
-        self, workspace: Path, policy: ToolPolicyCallback, prompt: str
+        self,
+        workspace: Path,
+        policy: ToolPolicyCallback,
+        prompt: str,
+        *,
+        persist_artifacts: bool = True,
     ) -> str:
         session = build_coding_runtime(
             CodingRuntimeSpec(
@@ -81,10 +87,14 @@ class AgentSessionHarnessAdapter:
                 policy=policy,
                 store=self.store,
                 max_steps=self.max_steps,
+                persist_artifacts=persist_artifacts,
             )
         )
         session.loop_config = session.loop_config.model_copy(update={"stream": False})
-        result = await session.submit_user(prompt)
+        try:
+            result = await session.submit_user(prompt)
+        finally:
+            await close_modes(session)
         if result.status not in (LoopStatus.COMPLETED, LoopStatus.MAX_STEPS):
             raise HarnessAgentError(
                 f"agent loop ended with status {result.status.value}"
@@ -98,7 +108,10 @@ class AgentSessionHarnessAdapter:
         policy: ToolPolicyCallback,
     ) -> HarnessPlan:
         text = await self._ask(
-            config.repo_root, policy, f"Goal: {config.goal}\n\n{PLAN_INSTRUCTION}"
+            config.repo_root,
+            policy,
+            f"Goal: {config.goal}\n\n{PLAN_INSTRUCTION}",
+            persist_artifacts=False,
         )
         payload = extract_json_object(text)
         summary = text.strip() or "no plan produced"

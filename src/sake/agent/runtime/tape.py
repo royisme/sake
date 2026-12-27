@@ -1,76 +1,25 @@
 """Append-only in-memory runtime tape."""
 
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import UTC, datetime
-from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
-
+from sake.agent.runtime.tape_models import (
+    _PRUNE_PLACEHOLDER,
+    ReplayEntryKind,
+    TapeEntry,
+    TapeEntryKind,
+)
+from sake.agent.runtime.tape_models import (
+    coerce_kind as _coerce_kind,
+)
+from sake.agent.runtime.tape_models import (
+    entry_kind as _entry_kind,
+)
+from sake.agent.runtime.tape_models import (
+    is_replay_kind as _is_replay_kind,
+)
 from sake.agent.tools import ToolResult
 from sake.provider.types import CompletionResponse, ImageAttachment, Message
-
-
-class TapeEntryKind(StrEnum):
-    """Kinds of entries stored in the runtime tape."""
-
-    SYSTEM = "system"
-    USER = "user"
-    ASSISTANT = "assistant"
-    TOOL_RESULT = "tool_result"
-    COMPACTION = "compaction"
-    BRANCH_SUMMARY = "branch_summary"
-    MODEL_CHANGE = "model_change"
-    LABEL = "label"
-    LEAF = "leaf"
-    PRUNE = "prune"
-    META_UPDATE = "meta_update"
-    CUSTOM = "custom"
-    EVENT = "event"
-    USAGE = "usage"
-
-
-ReplayEntryKind = {
-    TapeEntryKind.SYSTEM,
-    TapeEntryKind.USER,
-    TapeEntryKind.ASSISTANT,
-    TapeEntryKind.TOOL_RESULT,
-    TapeEntryKind.COMPACTION,
-}
-
-# Placeholder substituted for pruned tool-result bodies. Short, so the saving is
-# the original body size minus this; the tool call + envelope are kept so the
-# provider message sequence stays valid.
-_PRUNE_PLACEHOLDER = "[output pruned to reclaim context]"
-
-
-class TapeEntry(BaseModel):
-    """One immutable tape entry."""
-
-    id: int
-    kind: TapeEntryKind | str
-    payload: dict[str, Any]
-    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    parent_id: int | None = None
-
-    @field_validator("kind", mode="before")
-    @classmethod
-    def _coerce_known_kind(cls, value: object) -> TapeEntryKind | str:
-        if isinstance(value, TapeEntryKind):
-            return value
-        if isinstance(value, str):
-            try:
-                return TapeEntryKind(value)
-            except ValueError:
-                return value
-        return str(value)
-
-    @property
-    def kind_value(self) -> str:
-        """Return the persisted string value for known or future entry kinds."""
-        if isinstance(self.kind, TapeEntryKind):
-            return self.kind.value
-        return self.kind
 
 
 class InMemoryTape:
@@ -155,6 +104,7 @@ class InMemoryTape:
         response: CompletionResponse,
         *,
         model: str | None = None,
+        served_model: str | None = None,
     ) -> TapeEntry:
         """Append the assistant message and token usage from a provider response."""
         choice = response.choices[0]
@@ -166,11 +116,13 @@ class InMemoryTape:
             },
         )
         if response.usage is not None:
+            served = served_model or response.served_model
             self.append(
                 TapeEntryKind.USAGE,
                 {
                     "usage": response.usage.model_dump(mode="json", exclude_none=True),
                     **({"model": model} if model is not None else {}),
+                    **({"served_model": served} if served and served != model else {}),
                 },
             )
         return entry
@@ -258,8 +210,11 @@ class InMemoryTape:
         summary: str,
         compacted: int | None = None,
         source_entry_ids: list[int] | None = None,
+        bare_summary: str | None = None,
+        origin: str | None = None,
+        label: str | None = None,
     ) -> TapeEntry:
-        """Append a provider-visible summary while preserving raw history."""
+        """Append a provider-visible summary; ``bare_summary`` is the text alone."""
         resolved_ids = (
             list(source_entry_ids)
             if source_entry_ids is not None
@@ -280,6 +235,9 @@ class InMemoryTape:
                 "keep_from_id": keep_from_id,
                 "compacted": len(resolved_ids) if compacted is None else compacted,
                 "source_entry_ids": resolved_ids,
+                **({"summary": bare_summary} if bare_summary is not None else {}),
+                **({"origin": origin} if origin is not None else {}),
+                **({"label": label} if label is not None else {}),
             },
         )
 
@@ -311,7 +269,7 @@ class InMemoryTape:
                 and entry.payload.get("label") == label
             ):
                 target = entry.payload.get("target_id")
-                return int(target) if isinstance(target, int) else None
+                return int(target) if isinstance(target, int) else 0
             if _entry_kind(entry) == TapeEntryKind.EVENT:
                 if entry.payload.get("type") != "checkpoint":
                     continue
@@ -405,6 +363,7 @@ class InMemoryTape:
             elif entry_kind == TapeEntryKind.LEAF:
                 target = entry.payload.get("target_id")
                 self._active_leaf_id = int(target) if isinstance(target, int) else None
+                last_replay_id = self._active_leaf_id
         self._pruned_before_id, self._prune_protected_tools = hydrate_prune_state(
             self._entries
         )
@@ -422,21 +381,23 @@ class InMemoryTape:
             return self._active_leaf_id
         if target_id <= 0:
             return None
-        return target_id
+        active: int | None = None
+        for entry in self._entries:
+            if entry.id > target_id:
+                break
+            entry_kind = _entry_kind(entry)
+            if _is_replay_kind(entry.kind):
+                active = entry.id
+            elif entry_kind == TapeEntryKind.LEAF:
+                leaf_target = entry.payload.get("target_id")
+                active = int(leaf_target) if isinstance(leaf_target, int) else None
+        return active
 
 
-def _coerce_kind(kind: TapeEntryKind | str) -> TapeEntryKind | str:
-    if isinstance(kind, TapeEntryKind):
-        return kind
-    try:
-        return TapeEntryKind(kind)
-    except ValueError:
-        return kind
-
-
-def _entry_kind(entry: TapeEntry) -> TapeEntryKind | str:
-    return _coerce_kind(entry.kind)
-
-
-def _is_replay_kind(kind: TapeEntryKind | str) -> bool:
-    return _coerce_kind(kind) in ReplayEntryKind
+__all__ = [
+    "_PRUNE_PLACEHOLDER",
+    "InMemoryTape",
+    "ReplayEntryKind",
+    "TapeEntry",
+    "TapeEntryKind",
+]

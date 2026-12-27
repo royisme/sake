@@ -47,6 +47,10 @@ class GatePolicy(BaseModel):
     max_artifact_chars: int = 8_000
 
 
+def _fmt_ratio(value: float | None) -> str:
+    return "unavailable" if value is None else f"{value:.2f}"
+
+
 def normalize_repo_path(path: str) -> str | None:
     """Return the canonical relative POSIX form of ``path``, or ``None`` if escaping."""
     text = path.strip().replace("\\", "/")
@@ -171,9 +175,11 @@ class ImmutableGate:
             ("avg_steps_ratio", diff.avg_steps_ratio, policy.max_steps_ratio),
         )
         efficiency_failures = [
+            f"{name} unavailable" for name, value, _ in budget_limits if value is None
+        ] + [
             f"{name} {value:.2f} > {limit}"
             for name, value, limit in budget_limits
-            if value > limit
+            if value is not None and value > limit
         ]
         golden = [
             *diff.golden_regressions,
@@ -217,8 +223,8 @@ class ImmutableGate:
                 "efficiency_budget",
                 not efficiency_failures,
                 "; ".join(efficiency_failures)
-                or f"cost_ratio {diff.cost_ratio:.2f}, "
-                f"avg_steps_ratio {diff.avg_steps_ratio:.2f}",
+                or f"cost_ratio {_fmt_ratio(diff.cost_ratio)}, "
+                f"avg_steps_ratio {_fmt_ratio(diff.avg_steps_ratio)}",
             ),
             _check(
                 "repo_gates_and_size",

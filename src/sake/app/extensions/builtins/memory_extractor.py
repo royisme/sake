@@ -12,7 +12,7 @@ from sake.agent.harness.memory_flow import auto_memory_eligible
 from sake.agent.memory.candidates import CandidateStore
 from sake.agent.memory.gate import sanitize_read_text
 from sake.agent.runtime.events import RuntimeEvent
-from sake.agent.runtime.surface import injected_user_sources
+from sake.agent.runtime.surface import AUTO_INJECTED_SOURCES, injected_user_sources
 from sake.agent.runtime.tape import TapeEntryKind
 from sake.app.extensions.models import ExtensionAPI, ExtensionContext
 
@@ -50,7 +50,7 @@ def _extract_turn_snapshot(tape: Any) -> tuple[int, str, str] | None:
         entry = lineage[idx]
         if (
             entry.kind_value != TapeEntryKind.USER
-            or injected.get(entry.id) == "pre_stop"
+            or injected.get(entry.id) in AUTO_INJECTED_SOURCES
         ):
             continue
         content = entry.payload.get("content")

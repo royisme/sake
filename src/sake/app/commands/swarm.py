@@ -199,12 +199,12 @@ def _mount_coordinator(
     coordinator = next(
         member for member in service.roster.members() if member.role == "coordinator"
     )
+    service.member_ready = _worker_ready(host, service)
     context = SwarmToolContext(
         service=service,
         member_name=coordinator.name,
         role="coordinator",
         models_report=models_report,
-        worker_ready=_worker_ready(host, service),
         title_setter=_title_setter(runtime),
     )
     tools = [
@@ -227,13 +227,17 @@ def _mount_coordinator(
     for tool in tools:
         if tool.name not in registered:
             runtime.session.tools.register(tool)
-    runtime.session.config = runtime.session.config.model_copy(
-        update={"system_prompt": f"{runtime.session.config.system_prompt}\n\n{section}"}
+    runtime.session.set_config(
+        runtime.session.config.model_copy(
+            update={
+                "system_prompt": f"{runtime.session.config.system_prompt}\n\n{section}"
+            }
+        )
     )
 
 
 def _worker_ready(host: AgentHost, service: SwarmService) -> Callable[[str, str], None]:
-    """Finalize a freshly added worker session before its wake runs."""
+    """Finalize a freshly added worker session before its brief is posted."""
 
     def hook(member_name: str, session_id: str) -> None:
         session = host.get_session(session_id)

@@ -204,9 +204,9 @@ async def test_tab_completes_without_executing(
         started: list[str] = []
         original_start = pilot.app.controller._start_turn
 
-        def _capture(text: str) -> None:
+        def _capture(text: str, **_kw) -> None:
             started.append(text)
-            return original_start(text)
+            return original_start(text, **_kw)
 
         pilot.app.controller._start_turn = _capture  # type: ignore[method-assign]
 

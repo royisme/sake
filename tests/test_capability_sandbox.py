@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import getpass
 import os
+import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -41,6 +44,7 @@ from sake.capability.sandbox.diagnostics import bwrap_denial, seatbelt_denial
 from sake.capability.tools import LocalOperations
 from sake.capability.tools import local as local_module
 from sake.capability.tools.schemas import BashInput
+from sake.capability.tools.shell import resolve_shell
 
 needs_seatbelt = pytest.mark.skipif(
     sys.platform != "darwin", reason="seatbelt (sandbox-exec) is macOS-only"
@@ -82,7 +86,12 @@ class FakeBackend:
         return [self.name, *argv]
 
     async def diagnose(
-        self, output: str, *, returncode: int | None, policy: SandboxPolicy
+        self,
+        output: str,
+        *,
+        returncode: int | None,
+        policy: SandboxPolicy,
+        cwd: Path | None = None,
     ) -> SandboxDenial | None:
         return None
 
@@ -101,6 +110,11 @@ def operations(
         sandbox_backend=backend,
         elevation_hook=hook,
     )
+
+
+async def seatbelt_exec(policy: SandboxPolicy, *argv: str) -> tuple[int | None, str]:
+    backend = SeatbeltBackend()
+    return await run_probe(await backend.wrap(list(argv), policy))
 
 
 async def seatbelt_run(
@@ -297,6 +311,18 @@ def test_seatbelt_profile_opens_only_what_the_policy_names(
     denied = f'(subpath "{real(secret)}")'
     assert profile.count(f"(deny file-read* {denied})") == 1
     assert profile.count(f"(deny file-write* {denied})") == 1
+    assert "(deny file-write-unlink" not in profile
+    assert "(deny file-clone (vnode-type DIRECTORY))" in profile
+    assert profile.index("(allow file-write*") < profile.index(
+        "(deny file-clone (vnode-type DIRECTORY))"
+    )
+    assert "(deny appleevent-send)" in profile
+    assert profile.index("(deny mach-lookup)") < profile.index("(allow mach-lookup")
+    assert "com.apple.mDNSResponder" in profile
+    assert profile.index("(deny signal)") < profile.index(
+        "(allow signal (target same-sandbox))"
+    )
+    assert "(deny signal (target others))" not in profile
 
     read_only = build_seatbelt_profile(
         policy.model_copy(
@@ -308,6 +334,57 @@ def test_seatbelt_profile_opens_only_what_the_policy_names(
     assert f'(subpath "{real(sandbox_dirs.scratch)}")' not in read_only
     for device in ("/dev/null", "/dev/fd", "/dev/stdout", "/dev/stderr"):
         assert device in read_only
+    assert "com.apple.mDNSResponder" not in read_only
+    assert "com.apple.system.opendirectoryd.libinfo" in read_only
+
+
+def test_seatbelt_profile_pins_denied_paths_below_a_writable_root(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    nested = dirs.workspace / "pkg" / "secrets"
+    direct = dirs.workspace / "token.txt"
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        deny_read_paths=(nested, direct, dirs.secret),
+    )
+
+    profile = build_seatbelt_profile(policy)
+
+    assert profile.count("(deny file-write-unlink") == 2
+    pinned = f'(deny file-write-unlink (literal "{real(nested.parent)}"))'
+    assert pinned in profile
+    root_pinned = f'(deny file-write-unlink (literal "{real(dirs.workspace)}"))'
+    assert root_pinned in profile
+    read_only = SandboxPolicy(workspace_root=dirs.workspace, deny_read_paths=(nested,))
+    assert "(deny file-write-unlink" not in build_seatbelt_profile(read_only)
+
+
+def test_seatbelt_denied_rules_follow_the_read_allowlist(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    secret = dirs.workspace / "pkg" / "secrets"
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        allow_read_paths=(dirs.workspace,),
+        deny_read_paths=(secret,),
+        allow_subprocess=False,
+    )
+
+    profile = build_seatbelt_profile(policy)
+
+    # A later rule wins, so the denied-path rules must come after the
+    # read allowlist or it would reopen the denied paths.
+    denied = f'(deny file-read* (subpath "{real(secret)}"))'
+    assert profile.index(denied) > profile.index("(allow file-read-data")
+    assert profile.index("(deny file-write-unlink") > profile.index(
+        "(allow file-write*"
+    )
+    assert "(deny mach-lookup)" in profile
+    assert "(deny signal)" in profile
 
 
 # --- seatbelt, real isolation --------------------------------------------
@@ -407,6 +484,67 @@ async def test_seatbelt_denied_read_paths_cannot_be_read_or_moved(
 
 
 @needs_seatbelt
+async def test_seatbelt_denied_path_cannot_be_relocated_by_moving_an_ancestor(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    pkg = dirs.workspace / "pkg"
+    secret = pkg / "secrets"
+    secret.mkdir(parents=True)
+    (secret / "token").write_text("s3cret", encoding="utf-8")
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        deny_read_paths=(secret,),
+    )
+
+    for moved in (
+        f"mv {quote(str(pkg))} {quote(str(dirs.workspace / 'moved'))}",
+        f"mv {quote(str(pkg))} {quote(str(dirs.scratch / 'pkg'))}",
+    ):
+        returncode, denial = await seatbelt_run(policy, moved)
+        assert returncode not in (0, None), moved
+        assert denial is not None, moved
+        assert (denial.kind, denial.path) == (SandboxDenialKind.WRITE_DENIED, real(pkg))
+
+    assert not (dirs.workspace / "moved").exists()
+    returncode, denial = await seatbelt_run(policy, f"rm -rf {quote(str(pkg))}")
+    assert returncode not in (0, None)
+    assert denial is not None
+    kept = f"mkdir {quote(str(pkg / 'new'))} && echo x > {quote(str(pkg / 'f.txt'))}"
+    assert await seatbelt_run(policy, kept) == (0, None)
+    assert (secret / "token").read_text() == "s3cret"
+
+
+@needs_seatbelt
+async def test_seatbelt_workspace_root_cannot_be_moved_away_from_denied_paths(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    env_file = dirs.workspace / ".env"
+    env_file.write_text("TOP_SECRET", encoding="utf-8")
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        deny_read_paths=(env_file,),
+    )
+    escaped = dirs.scratch / "pwn"
+
+    returncode, denial = await seatbelt_run(
+        policy, f"mv {quote(str(dirs.workspace))} {quote(str(escaped))}"
+    )
+
+    assert returncode not in (0, None)
+    assert denial is not None
+    assert (denial.kind, denial.path) == (
+        SandboxDenialKind.WRITE_DENIED,
+        real(dirs.workspace),
+    )
+    assert not escaped.exists()
+    assert (dirs.workspace / ".env").read_text() == "TOP_SECRET"
+
+
+@needs_seatbelt
 async def test_seatbelt_blocks_network_unless_the_policy_allows_it(
     sandbox_dirs: SimpleNamespace,
 ) -> None:
@@ -450,6 +588,65 @@ async def test_seatbelt_keeps_device_redirects_and_child_processes_working(
     )
 
     assert (returncode, denial) == (0, None)
+
+
+@needs_seatbelt
+async def test_seatbelt_cannot_launch_apps_or_write_preferences(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    def calculator_running() -> bool:
+        found = subprocess.run(["pgrep", "-x", "Calculator"], capture_output=True)
+        return found.returncode == 0
+
+    if calculator_running():
+        pytest.skip("Calculator is already running")
+    policy = SandboxPolicy(workspace_root=sandbox_dirs.workspace)
+    domain = "com.sake.test.capability-sandbox"
+    plist = Path.home() / "Library/Preferences" / f"{domain}.plist"
+    plist.unlink(missing_ok=True)
+    try:
+        launched = await seatbelt_run(
+            policy, "/usr/bin/open -g -j /System/Applications/Calculator.app"
+        )
+        await asyncio.sleep(1)
+        assert launched[0] not in (0, None)
+        assert not calculator_running()
+        written = await seatbelt_run(
+            policy, f"/usr/bin/defaults write {domain} key value"
+        )
+        assert written[0] not in (0, None)
+        assert not plist.exists()
+    finally:
+        plist.unlink(missing_ok=True)
+        if calculator_running():
+            subprocess.run(["pkill", "-x", "Calculator"], capture_output=True)
+
+
+@needs_seatbelt
+async def test_seatbelt_spares_outside_processes_but_keeps_account_lookups(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    policy = SandboxPolicy(workspace_root=sandbox_dirs.workspace)
+    victim = await asyncio.create_subprocess_exec("/bin/sleep", "60")
+    await asyncio.sleep(0.2)
+    try:
+        refused = await seatbelt_run(policy, f"/bin/kill -0 {victim.pid}")
+        assert refused[0] not in (0, None)
+        assert victim.returncode is None
+    finally:
+        victim.kill()
+        await victim.wait()
+
+    probe = (
+        "import getpass, os, subprocess; "
+        "child = subprocess.Popen(['/bin/sleep', '30'], start_new_session=True); "
+        "child.kill(); child.wait(); "
+        "print(getpass.getuser(), os.getuid())"
+    )
+
+    returncode, output = await seatbelt_exec(policy, sys.executable, "-c", probe)
+
+    assert (returncode, output.strip()) == (0, f"{getpass.getuser()} {os.getuid()}")
 
 
 @needs_seatbelt
@@ -502,8 +699,12 @@ def test_bwrap_args_mirror_the_policy(sandbox_dirs: SimpleNamespace) -> None:
         "/dev",
         "--proc",
         "/proc",
+        "--unshare-pid",
+        "--die-with-parent",
         "--unshare-net",
         "--tmpfs",
+        real(dirs.secret),
+        "--remount-ro",
         real(dirs.secret),
         "--ro-bind",
         "/dev/null",
@@ -524,18 +725,20 @@ def test_bwrap_args_mirror_the_policy(sandbox_dirs: SimpleNamespace) -> None:
         "/dev",
         "--proc",
         "/proc",
+        "--unshare-pid",
+        "--die-with-parent",
         "--bind",
         real(dirs.scratch),
         real(dirs.scratch),
-        "--bind",
-        "/tmp",
-        "/tmp",
         "--bind",
         real(dirs.workspace),
         real(dirs.workspace),
         "--bind",
         real(dirs.extra),
         real(dirs.extra),
+        "--bind",
+        "/tmp",
+        "/tmp",
     ]
 
 
@@ -616,6 +819,18 @@ SEATBELT_CASES = [
     ("{sh}: {outside}/x.txt: Operation not permitted", None, None),
     ("make: *** [Makefile:3: build] Error 1", 2, None),
     ("", 1, None),
+    ("{sh}: {workspace}/owned.txt: Operation not permitted", 1, None),
+    (
+        "mv: rename {workspace}/g to {outside}/g: Operation not permitted",
+        1,
+        "write_denied",
+    ),
+    (
+        "rg: failed to open {outside}/y: Permission denied (os error 1)",
+        1,
+        "write_denied",
+    ),
+    ("kill: (4242) - Operation not permitted", 1, "permission_denied"),
 ]
 
 
@@ -639,7 +854,7 @@ async def test_seatbelt_dialect_maps_output_to_a_denial_kind(
 
     assert (denial.kind if denial else None) == (kind and SandboxDenialKind(kind))
     if kind == "write_denied" and "{outside}" in line:
-        assert denial.path == real(dirs.outside / "x.txt")
+        assert denial.path.startswith(real(dirs.outside))
     if kind == "read_denied":
         assert denial.path == real(dirs.secret / "token")
     if denial is not None:
@@ -963,7 +1178,7 @@ async def test_bash_uses_an_injected_backend_without_probing_platform_ones(
     ).bash(BashInput(cmd="echo hi"))
 
     assert output.metadata["sandbox"]["backend"] == backend.name
-    assert backend.wrapped == [["/bin/sh", "-c", "echo hi"]]
+    assert backend.wrapped == [[resolve_shell(), "-c", "echo hi"]]
 
 
 async def test_bash_fail_open_policy_runs_bare_and_says_so(
@@ -1007,4 +1222,881 @@ async def test_bash_resolves_the_platform_backend_once_per_operations(
 
     assert resolved == 1
     assert [output.content for output in outputs] == ["hi\n", "hi\n"]
-    assert backend.wrapped == [["/bin/sh", "-c", "echo hi"]] * 2
+    assert backend.wrapped == [[resolve_shell(), "-c", "echo hi"]] * 2
+
+
+def test_scratch_root_refuses_a_filesystem_root_tmpdir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TMPDIR", "/")
+
+    assert base.scratch_root() == os.path.realpath("/tmp")
+
+
+async def test_rename_refusal_is_named_after_its_destination(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE, workspace_root=dirs.workspace
+    )
+    line = f"mv: rename {dirs.workspace}/g to {dirs.outside}/g: Operation not permitted"
+
+    denial = await seatbelt_denial(line, returncode=1, policy=policy)
+
+    assert denial is not None
+    assert (denial.kind, denial.path) == (
+        SandboxDenialKind.WRITE_DENIED,
+        real(dirs.outside / "g"),
+    )
+
+
+async def test_pinned_ancestor_refusal_is_a_write_denial(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    secret = dirs.workspace / "pkg" / "secrets"
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        deny_read_paths=(secret,),
+    )
+    line = (
+        f"mv: rename {dirs.workspace}/pkg to {dirs.workspace}/moved: "
+        "Operation not permitted"
+    )
+
+    denial = await seatbelt_denial(line, returncode=1, policy=policy)
+
+    assert denial is not None
+    assert (denial.kind, denial.path) == (
+        SandboxDenialKind.WRITE_DENIED,
+        real(dirs.workspace / "pkg"),
+    )
+
+
+async def test_read_allowlist_refusal_is_a_read_denial(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        allow_read_paths=(dirs.extra,),
+    )
+    line = f"cat: {dirs.outside}/token: Operation not permitted"
+
+    denial = await seatbelt_denial(line, returncode=1, policy=policy)
+
+    assert denial is not None
+    assert (denial.kind, denial.path) == (
+        SandboxDenialKind.READ_DENIED,
+        real(dirs.outside / "token"),
+    )
+
+
+async def test_exec_refusal_under_no_subprocess_policy_is_not_swallowed(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    tool = dirs.workspace / "tool"
+    tool.write_text("#!/bin/sh\n", encoding="utf-8")
+    tool.chmod(0o755)
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        allow_subprocess=False,
+        allowed_exec_paths=(Path("/bin/sh"),),
+    )
+    line = f"/bin/sh: {tool}: Operation not permitted"
+
+    denial = await seatbelt_denial(line, returncode=1, policy=policy)
+
+    assert denial is not None
+    assert (denial.kind, denial.path) == (
+        SandboxDenialKind.PERMISSION_DENIED,
+        real(tool),
+    )
+
+
+@needs_seatbelt
+async def test_bash_ordinary_permission_failure_never_asks_to_escalate(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    asked: list[ElevationRequest] = []
+
+    async def approve(request: ElevationRequest) -> bool:
+        asked.append(request)
+        return True
+
+    ops = operations(sandbox_dirs, mode=SandboxMode.WORKSPACE_WRITE, hook=approve)
+    target = sandbox_dirs.workspace / "owned.txt"
+    target.write_text("x", encoding="utf-8")
+
+    output = await ops.bash(
+        BashInput(cmd=f"/usr/sbin/chown root:wheel {quote(str(target))}")
+    )
+
+    assert output.metadata["exit_code"] not in (0, None)
+    assert output.metadata["sandbox"]["status"] == "sandboxed"
+    assert asked == []
+
+
+def _clonefile_probe(source: Path, target: Path) -> str:
+    return (
+        "import ctypes, errno; "
+        "libc = ctypes.CDLL(None, use_errno=True); "
+        f"r = libc.clonefile({str(source)!r}.encode(), {str(target)!r}.encode(), 0); "
+        "print(r, errno.errorcode.get(ctypes.get_errno()))"
+    )
+
+
+@needs_seatbelt
+async def test_seatbelt_clonefile_cannot_bypass_denied_reads(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    env_file = dirs.workspace / ".env"
+    env_file.write_text("TOP_SECRET", encoding="utf-8")
+    pkg = dirs.workspace / "pkg"
+    secrets = pkg / "secrets"
+    secrets.mkdir(parents=True)
+    (secrets / "token.txt").write_text("s3cret", encoding="utf-8")
+    fake_home = dirs.root / "fakehome"
+    ssh = fake_home / ".ssh"
+    ssh.mkdir(parents=True)
+    (ssh / "id_rsa").write_text("KEY", encoding="utf-8")
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        deny_read_paths=(env_file, secrets, ssh),
+    )
+
+    for source, target in (
+        (dirs.workspace, dirs.scratch / "c2"),
+        (pkg, dirs.workspace / "c1"),
+        (fake_home, dirs.scratch / "stolen"),
+    ):
+        returncode, output = await seatbelt_exec(
+            policy, sys.executable, "-c", _clonefile_probe(source, target)
+        )
+        assert returncode == 0, output
+        assert output.strip() == "-1 EPERM", (source, target, output)
+        assert not target.exists()
+
+    plain = dirs.workspace / "plain.txt"
+    copy = dirs.workspace / "copy.txt"
+    plain.write_text("plain", encoding="utf-8")
+    returncode, denial = await seatbelt_run(
+        policy, f"cp {quote(str(plain))} {quote(str(copy))}"
+    )
+    assert (returncode, denial) == (0, None)
+    assert copy.read_text() == "plain"
+
+
+async def test_read_only_write_refusal_is_not_misreported_as_allowlist_read(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    policy = SandboxPolicy(
+        mode=SandboxMode.READ_ONLY,
+        workspace_root=dirs.workspace,
+        allow_read_paths=(dirs.extra,),
+    )
+    line = f"/bin/sh: {dirs.workspace}/out.txt: Operation not permitted"
+
+    denial = await seatbelt_denial(line, returncode=1, policy=policy)
+
+    assert denial is not None
+    assert (denial.kind, denial.path) == (
+        SandboxDenialKind.WRITE_DENIED,
+        real(dirs.workspace / "out.txt"),
+    )
+
+
+async def test_write_operations_with_allowlist_are_write_denials(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        allow_read_paths=(dirs.workspace,),
+    )
+    for line, target in (
+        (
+            f"mv: rename {dirs.workspace}/owned.txt to {dirs.outside}/x: "
+            "Operation not permitted",
+            dirs.outside / "x",
+        ),
+        (
+            f"touch: {dirs.outside}/x.txt: Operation not permitted",
+            dirs.outside / "x.txt",
+        ),
+    ):
+        denial = await seatbelt_denial(line, returncode=1, policy=policy)
+        assert denial is not None
+        assert (denial.kind, denial.path) == (
+            SandboxDenialKind.WRITE_DENIED,
+            real(target),
+        )
+
+
+async def test_ordinary_eperm_inside_writable_root_is_not_a_read_denial(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    line = f"chown: {dirs.workspace}/owned.txt: Operation not permitted"
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        allow_read_paths=(dirs.extra,),
+    )
+
+    assert await seatbelt_denial(line, returncode=1, policy=policy) is None
+
+    pinned = policy.model_copy(update={"deny_read_paths": (dirs.workspace / ".env",)})
+    move = f"mv: rename {dirs.workspace} to {dirs.scratch}/pwn: Operation not permitted"
+    denial = await seatbelt_denial(move, returncode=1, policy=pinned)
+
+    assert denial is not None
+    assert (denial.kind, denial.path) == (
+        SandboxDenialKind.WRITE_DENIED,
+        real(dirs.workspace),
+    )
+
+
+async def test_allow_read_files_matches_exact_paths_only(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        allow_read_files=(dirs.outside,),
+    )
+    line = f"cat: {dirs.outside}/x.txt: Operation not permitted"
+
+    denial = await seatbelt_denial(line, returncode=1, policy=policy)
+
+    assert denial is not None
+    assert (denial.kind, denial.path) == (
+        SandboxDenialKind.READ_DENIED,
+        real(dirs.outside / "x.txt"),
+    )
+    assert "allow_read_paths" in denial.message
+
+
+async def test_read_allowlist_exempts_filesystem_root(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        allow_read_paths=(dirs.extra,),
+    )
+
+    denial = await seatbelt_denial(
+        "cat: /: Operation not permitted", returncode=1, policy=policy
+    )
+
+    assert denial is not None
+    assert denial.kind is SandboxDenialKind.WRITE_DENIED
+    assert denial.path == "/"
+
+
+async def test_read_denied_wording_distinguishes_policy_sources(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    secret = dirs.secret / "token"
+    line = f"cat: {dirs.secret}/token: Operation not permitted"
+    denied = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        deny_read_paths=(dirs.secret,),
+    )
+    allowlisted = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        allow_read_paths=(dirs.extra,),
+    )
+
+    from_deny = await seatbelt_denial(line, returncode=1, policy=denied)
+    from_allowlist = await seatbelt_denial(line, returncode=1, policy=allowlisted)
+
+    assert from_deny is not None and from_allowlist is not None
+    assert (from_deny.kind, from_deny.path) == (
+        SandboxDenialKind.READ_DENIED,
+        real(secret),
+    )
+    assert (from_allowlist.kind, from_allowlist.path) == (
+        SandboxDenialKind.READ_DENIED,
+        real(secret),
+    )
+    assert "deny_read_paths" in from_deny.message
+    assert "deny_read_paths" not in from_allowlist.message
+    assert "allow_read_paths" in from_allowlist.message
+
+
+async def test_no_subprocess_without_exec_allowlist_ignores_metadata_eperm(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    line = f"chown: {dirs.workspace}/owned.txt: Operation not permitted"
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        allow_subprocess=False,
+    )
+
+    assert await seatbelt_denial(line, returncode=1, policy=policy) is None
+
+
+async def test_no_subprocess_with_exec_allowlist_excludes_metadata_tools(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    line = f"chown: {dirs.workspace}/owned.txt: Operation not permitted"
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        allow_subprocess=False,
+        allowed_exec_paths=(Path("/bin/sh"),),
+    )
+
+    assert await seatbelt_denial(line, returncode=1, policy=policy) is None
+
+
+@needs_seatbelt
+async def test_no_subprocess_metadata_eperm_never_asks_to_escalate(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    asked: list[ElevationRequest] = []
+
+    async def approve(request: ElevationRequest) -> bool:
+        asked.append(request)
+        return True
+
+    dirs = sandbox_dirs
+    target = dirs.workspace / "owned.txt"
+    target.write_text("x", encoding="utf-8")
+    ops = operations(
+        dirs,
+        mode=SandboxMode.WORKSPACE_WRITE,
+        allow_subprocess=False,
+        hook=approve,
+    )
+
+    output = await ops.bash(
+        BashInput(cmd=f"exec /usr/sbin/chown root:wheel {quote(str(target))}")
+    )
+
+    assert output.metadata["exit_code"] not in (0, None)
+    assert output.metadata["sandbox"]["status"] == "sandboxed"
+    assert asked == []
+
+
+@needs_seatbelt
+async def test_chown_on_denied_ancestor_never_asks_to_escalate(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    asked: list[ElevationRequest] = []
+
+    async def approve(request: ElevationRequest) -> bool:
+        asked.append(request)
+        return True
+
+    dirs = sandbox_dirs
+    env_file = dirs.workspace / ".env"
+    env_file.write_text("TOP_SECRET", encoding="utf-8")
+    ops = operations(
+        dirs,
+        mode=SandboxMode.WORKSPACE_WRITE,
+        deny_read_paths=(env_file,),
+        hook=approve,
+    )
+
+    output = await ops.bash(
+        BashInput(cmd=f"/usr/sbin/chown root:wheel {quote(str(dirs.workspace))}")
+    )
+
+    assert output.metadata["exit_code"] not in (0, None)
+    assert output.metadata["sandbox"]["status"] == "sandboxed"
+    assert asked == []
+
+
+async def test_multi_path_eperm_finds_unreadable_path_behind_pinned(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    env_file = dirs.workspace / ".env"
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        deny_read_paths=(env_file,),
+    )
+    line = f"tar: {dirs.workspace}: Cannot open {env_file}: Operation not permitted"
+
+    denial = await seatbelt_denial(line, returncode=1, policy=policy)
+
+    assert denial is not None
+    assert (denial.kind, denial.path) == (
+        SandboxDenialKind.READ_DENIED,
+        real(env_file),
+    )
+    assert "deny_read_paths" in denial.message
+
+
+@needs_seatbelt
+async def test_chown_relative_path_eperm_never_asks_to_escalate(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    asked: list[ElevationRequest] = []
+
+    async def approve(request: ElevationRequest) -> bool:
+        asked.append(request)
+        return True
+
+    dirs = sandbox_dirs
+    sub = dirs.workspace / "sub"
+    sub.mkdir()
+    (sub / "owned.txt").write_text("x", encoding="utf-8")
+    ops = operations(dirs, mode=SandboxMode.WORKSPACE_WRITE, hook=approve)
+
+    output = await ops.bash(BashInput(cmd="/usr/sbin/chown root:wheel sub/owned.txt"))
+
+    assert output.metadata["exit_code"] not in (0, None)
+    assert output.metadata["sandbox"]["status"] == "sandboxed"
+    assert asked == []
+
+
+async def test_slash_words_do_not_yield_bogus_paths(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+    )
+    for line in (
+        "git: origin/main: Operation not permitted",
+        "tool: http://example.com/x: Operation not permitted",
+        "tool: r/w: Operation not permitted",
+        "kill: (4242) - Operation not permitted",
+        "fork: Operation not permitted",
+    ):
+        denial = await seatbelt_denial(line, returncode=1, policy=policy)
+        assert denial is not None, line
+        assert (denial.kind, denial.path) == (
+            SandboxDenialKind.PERMISSION_DENIED,
+            None,
+        ), line
+
+
+async def test_path_hints_strip_trailing_punctuation(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+    )
+    for line in (
+        f"tool: failed on ({dirs.outside}/x): Operation not permitted",
+        f"tool: failed on {dirs.outside}/x.: Operation not permitted",
+    ):
+        denial = await seatbelt_denial(line, returncode=1, policy=policy)
+        assert denial is not None
+        assert (denial.kind, denial.path) == (
+            SandboxDenialKind.WRITE_DENIED,
+            real(dirs.outside / "x"),
+        )
+
+
+async def test_erofs_prefers_unwritable_destination_path(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+    )
+    line = (
+        f"mv: cannot move '{dirs.workspace}/g' to '{dirs.outside}/g': "
+        "Read-only file system"
+    )
+
+    denial = await bwrap_denial(line, returncode=1, policy=policy)
+
+    assert denial is not None
+    assert (denial.kind, denial.path) == (
+        SandboxDenialKind.WRITE_DENIED,
+        real(dirs.outside / "g"),
+    )
+
+
+def test_bwrap_nested_denied_paths_skip_covered_children(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    parent = dirs.workspace / "a"
+    child = parent / "b"
+    child.mkdir(parents=True)
+    policy = SandboxPolicy(
+        workspace_root=dirs.workspace,
+        deny_read_paths=(child, parent),
+    )
+
+    args = build_bwrap_args(policy)
+
+    assert args.count(real(parent)) == 2
+    assert real(child) not in args
+
+
+@needs_seatbelt
+async def test_seatbelt_clonefile_allows_files_but_blocks_directories(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    env_file = dirs.workspace / ".env"
+    env_file.write_text("TOP_SECRET", encoding="utf-8")
+    source = dirs.workspace / "src.txt"
+    source.write_text("payload", encoding="utf-8")
+    target = dirs.workspace / "dst.txt"
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        deny_read_paths=(env_file,),
+    )
+
+    returncode, output = await seatbelt_exec(
+        policy, sys.executable, "-c", _clonefile_probe(source, target)
+    )
+    assert returncode == 0, output
+    assert output.strip() == "0 None", output
+    assert target.read_text() == "payload"
+
+    cloned_dir = dirs.workspace / "cloned"
+    returncode, output = await seatbelt_exec(
+        policy, sys.executable, "-c", _clonefile_probe(dirs.workspace, cloned_dir)
+    )
+    assert returncode == 0, output
+    assert output.strip() == "-1 EPERM", output
+    assert not cloned_dir.exists()
+
+
+@needs_seatbelt
+@pytest.mark.parametrize(
+    ("command", "cwd_outside"),
+    [
+        ("mkdir sub/d", True),
+        ("touch README.md", True),
+        ("cd {outside} && touch sub/new", False),
+        ("cd {outside} && mkdir sub/d", False),
+        ("cd {outside} && touch README.md", False),
+    ],
+)
+async def test_relative_path_refusals_are_not_dropped(
+    sandbox_dirs: SimpleNamespace, command: str, cwd_outside: bool
+) -> None:
+    dirs = sandbox_dirs
+    (dirs.workspace / "README.md").write_text("keep", encoding="utf-8")
+    (dirs.outside / "sub").mkdir()
+    cmd = command.format(outside=dirs.outside)
+    ops = operations(dirs, mode=SandboxMode.WORKSPACE_WRITE)
+
+    with pytest.raises(ToolExecutionError) as raised:
+        await ops.bash(
+            BashInput(cmd=cmd, cwd=str(dirs.outside) if cwd_outside else None)
+        )
+
+    sandbox = raised.value.metadata["sandbox"]
+    assert sandbox["status"] == "denied", (cmd, sandbox)
+    assert sandbox["denial"] is not None, cmd
+
+
+@needs_seatbelt
+async def test_metadata_relative_refusal_under_cwd_never_asks_to_escalate(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    asked: list[ElevationRequest] = []
+
+    async def approve(request: ElevationRequest) -> bool:
+        asked.append(request)
+        return True
+
+    dirs = sandbox_dirs
+    sub = dirs.workspace / "sub"
+    sub.mkdir()
+    (dirs.workspace / "owned.txt").write_text("o", encoding="utf-8")
+    (sub / "x.txt").write_text("x", encoding="utf-8")
+    ops = operations(dirs, mode=SandboxMode.WORKSPACE_WRITE, hook=approve)
+
+    for command in (
+        "/usr/sbin/chown root:wheel ../owned.txt",
+        "/usr/sbin/chown root:wheel x.txt",
+    ):
+        output = await ops.bash(BashInput(cmd=command, cwd=str(sub)))
+        assert output.metadata["exit_code"] not in (0, None), command
+        assert output.metadata["sandbox"]["status"] == "sandboxed", command
+
+    assert asked == []
+
+
+async def test_context_words_inside_paths_do_not_trigger_false_matches(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    for name in ("remove-me", "move-app", "rm"):
+        workspace = dirs.root / name
+        workspace.mkdir()
+        policy = SandboxPolicy(
+            mode=SandboxMode.WORKSPACE_WRITE,
+            workspace_root=workspace,
+            deny_read_paths=(workspace / ".env",),
+        )
+        line = f"chown: {workspace}: Operation not permitted"
+        assert await seatbelt_denial(line, returncode=1, policy=policy) is None, name
+
+    head = dirs.workspace / "head.txt"
+    head.write_text("x", encoding="utf-8")
+    read_only = SandboxPolicy(
+        mode=SandboxMode.READ_ONLY,
+        workspace_root=dirs.workspace,
+        allow_read_paths=(dirs.extra,),
+    )
+    denial = await seatbelt_denial(
+        f"/bin/sh: {head}: Operation not permitted", returncode=1, policy=read_only
+    )
+    assert denial is not None
+    assert (denial.kind, denial.path) == (
+        SandboxDenialKind.WRITE_DENIED,
+        real(head),
+    )
+
+    install_dir = dirs.workspace / "install"
+    install_dir.mkdir()
+    install_file = install_dir / "x.txt"
+    install_file.write_text("x", encoding="utf-8")
+    allowlisted = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        allow_read_paths=(dirs.extra,),
+    )
+    denial = await seatbelt_denial(
+        f"cat: {install_file}: Operation not permitted",
+        returncode=1,
+        policy=allowlisted,
+    )
+    assert denial is not None
+    assert (denial.kind, denial.path) == (
+        SandboxDenialKind.READ_DENIED,
+        real(install_file),
+    )
+
+
+async def test_refused_exec_excludes_write_context_and_non_executable_paths(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    executable = dirs.workspace / "prog"
+    executable.write_text("#!/bin/sh\n", encoding="utf-8")
+    executable.chmod(0o755)
+    directory = dirs.workspace / "dir"
+    directory.mkdir()
+    data = dirs.workspace / "data.txt"
+    data.write_text("data", encoding="utf-8")
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        allow_subprocess=False,
+        allowed_exec_paths=(
+            Path("/bin/sh"),
+            Path("/bin/rm"),
+            Path("/usr/bin/touch"),
+        ),
+    )
+    for line in (
+        f"rm: {executable}: Operation not permitted",
+        f"touch: {directory}: Operation not permitted",
+        f"/bin/sh: {data}: Operation not permitted",
+        f"/bin/sh: {directory}: Operation not permitted",
+    ):
+        assert await seatbelt_denial(line, returncode=1, policy=policy) is None, line
+
+
+@needs_seatbelt
+async def test_uchg_failures_under_no_subprocess_never_ask_to_escalate(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    asked: list[ElevationRequest] = []
+
+    async def approve(request: ElevationRequest) -> bool:
+        asked.append(request)
+        return True
+
+    dirs = sandbox_dirs
+    executable = dirs.workspace / "prog"
+    executable.write_text("#!/bin/sh\n", encoding="utf-8")
+    executable.chmod(0o755)
+    directory = dirs.workspace / "locked"
+    directory.mkdir()
+    data = dirs.workspace / "data.txt"
+    data.write_text("data", encoding="utf-8")
+
+    def chflags(flag: str, path: Path) -> None:
+        subprocess.run(["/usr/bin/chflags", flag, str(path)], check=True)
+
+    paths = (executable, directory, data)
+    for path in paths:
+        chflags("uchg", path)
+    try:
+        for command, allowed in (
+            (f"exec /bin/rm {quote(str(executable))}", ("/bin/rm",)),
+            (f"exec /usr/bin/touch {quote(str(directory))}", ("/usr/bin/touch",)),
+            (f"echo hi > {quote(str(data))}", ()),
+        ):
+            ops = operations(
+                dirs,
+                mode=SandboxMode.WORKSPACE_WRITE,
+                allow_subprocess=False,
+                allowed_exec_paths=tuple(
+                    Path(path) for path in ("/bin/sh", "/bin/bash", *allowed)
+                ),
+                hook=approve,
+            )
+            output = await ops.bash(BashInput(cmd=command))
+            assert output.metadata["exit_code"] not in (0, None), command
+            assert output.metadata["sandbox"]["status"] == "sandboxed", command
+        assert asked == []
+    finally:
+        for path in paths:
+            chflags("nouchg", path)
+
+
+async def test_backtick_and_unicode_quoted_paths_are_parsed(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    policy = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+    )
+    target = dirs.outside / "cache"
+    for line in (
+        f"uv: failed to copy `{target}`: Operation not permitted",
+        f"uv: failed to copy `{target}`.: Operation not permitted",
+        f"uv: failed to copy \u2018{target}\u2019: Operation not permitted",
+        f"cargo: failed to write \u201c{target}\u201d: Operation not permitted",
+        f"cargo: failed to write \u2018{target}\u2019: Operation not permitted",
+    ):
+        denial = await seatbelt_denial(line, returncode=1, policy=policy)
+        assert denial is not None, line
+        assert (denial.kind, denial.path) == (
+            SandboxDenialKind.WRITE_DENIED,
+            real(target),
+        ), line
+
+    owned = dirs.workspace / "owned.txt"
+    owned.write_text("x", encoding="utf-8")
+    assert (
+        await seatbelt_denial(
+            f"tool: failed on `{owned}`: Operation not permitted",
+            returncode=1,
+            policy=policy,
+        )
+        is None
+    )
+
+
+def test_seatbelt_directory_clone_deny_is_emitted_only_when_hiding_paths(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    plain = build_seatbelt_profile(
+        SandboxPolicy(mode=SandboxMode.WORKSPACE_WRITE, workspace_root=dirs.workspace)
+    )
+    assert "(deny file-clone" not in plain
+
+    allow_paths_only = build_seatbelt_profile(
+        SandboxPolicy(
+            mode=SandboxMode.WORKSPACE_WRITE,
+            workspace_root=dirs.workspace,
+            allow_read_paths=(dirs.extra,),
+        )
+    )
+    assert "(deny file-clone" not in allow_paths_only
+
+    with_deny = build_seatbelt_profile(
+        SandboxPolicy(
+            mode=SandboxMode.WORKSPACE_WRITE,
+            workspace_root=dirs.workspace,
+            deny_read_paths=(dirs.secret,),
+        )
+    )
+    assert "(deny file-clone (vnode-type DIRECTORY))" in with_deny
+
+    with_read_file = build_seatbelt_profile(
+        SandboxPolicy(
+            mode=SandboxMode.WORKSPACE_WRITE,
+            workspace_root=dirs.workspace,
+            allow_read_files=(dirs.outside / "note.txt",),
+        )
+    )
+    assert "(deny file-clone (vnode-type DIRECTORY))" in with_read_file
+
+
+async def test_absolute_tool_prefix_is_preserved_for_context_matching(
+    sandbox_dirs: SimpleNamespace,
+) -> None:
+    dirs = sandbox_dirs
+    sub = dirs.workspace / "sub"
+    sub.mkdir()
+    (sub / "owned.txt").write_text("x", encoding="utf-8")
+
+    plain = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE, workspace_root=dirs.workspace
+    )
+    assert (
+        await seatbelt_denial(
+            "/bin/chown: sub/owned.txt: Operation not permitted",
+            returncode=1,
+            policy=plain,
+            cwd=dirs.workspace,
+        )
+        is None
+    )
+
+    allowlist = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        allow_read_paths=(dirs.extra,),
+    )
+    read_denial = await seatbelt_denial(
+        f"/bin/cat: {dirs.outside}/x.txt: Operation not permitted",
+        returncode=1,
+        policy=allowlist,
+    )
+    assert read_denial is not None
+    assert (read_denial.kind, read_denial.path) == (
+        SandboxDenialKind.READ_DENIED,
+        real(dirs.outside / "x.txt"),
+    )
+
+    pinned = SandboxPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=dirs.workspace,
+        deny_read_paths=(dirs.workspace / ".env",),
+    )
+    move_denial = await seatbelt_denial(
+        f"/bin/mv: {dirs.workspace}: Operation not permitted",
+        returncode=1,
+        policy=pinned,
+    )
+    assert move_denial is not None
+    assert (move_denial.kind, move_denial.path) == (
+        SandboxDenialKind.WRITE_DENIED,
+        real(dirs.workspace),
+    )

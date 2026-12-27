@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import tempfile
 import time
@@ -11,13 +12,17 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from uuid import uuid4
 
+from sake import config
+from sake.agent.harness import AgentSession
 from sake.agent.judge import JudgeService
 from sake.agent.loop import LoopResult, LoopStatus
 from sake.agent.runtime.tape import TapeEntry, TapeEntryKind
 from sake.agent.runtime.types import ToolPolicyCallback
 from sake.capability.git_worktree import GitWorktreeCreation, GitWorktreeManager
 from sake.capability.runtime_factory import CodingRuntimeSpec, build_coding_runtime
+from sake.capability.runtime_hooks import try_current_client
 from sake.eval.checks import evaluate_checks, resolve_within
+from sake.eval.isolation import activate_modes, isolated_config, verify_modes
 from sake.eval.metrics import build_eval_report
 from sake.eval.models import (
     CaseTrialResult,
@@ -27,14 +32,19 @@ from sake.eval.models import (
     EvalSuite,
     FailureKind,
     FailureTag,
+    recorded_served_models,
 )
+from sake.eval.stats import collect_usage
 from sake.eval.suite import filter_eval_cases
 from sake.eval.taxonomy import FailureTaxonomy
 from sake.provider.client import ProviderClient
 from sake.provider.types import Message, Role
 from sake.session import FileTapeStore
 
+_log = logging.getLogger(__name__)
+
 ProviderFactory = Callable[[EvalCase, int], ProviderClient | None]
+SessionSetup = Callable[[AgentSession, EvalCase], None]
 
 
 def _write_fixtures_sync(worktree: Path, files: dict[str, str]) -> None:
@@ -44,29 +54,15 @@ def _write_fixtures_sync(worktree: Path, files: dict[str, str]) -> None:
         target.write_text(content, encoding="utf-8")
 
 
-def _extract_stats(entries: Sequence[TapeEntry]) -> tuple[int, int, float, int, int]:
-    p_tok = c_tok = calls = errors = 0
-    cost, saw_usage = 0.0, False
-    for e in entries:
-        k = e.kind_value
-        if k == TapeEntryKind.USAGE and isinstance(u := e.payload.get("usage"), dict):
-            saw_usage = True
-            p_tok += int(u.get("prompt_tokens") or 0)
-            c_tok += int(u.get("completion_tokens") or 0)
-            cost += float(u.get("cost") or 0.0)
-        elif k == TapeEntryKind.TOOL_RESULT:
-            calls += 1
-            errors += int(e.payload.get("status") != "ok")
-        elif (
-            k == TapeEntryKind.EVENT
-            and not saw_usage
-            and e.payload.get("type") == "trace.llm_call"
-        ):
-            d = e.payload.get("data") or {}
-            p_tok += int(d.get("prompt_tokens") or 0)
-            c_tok += int(d.get("completion_tokens") or 0)
-            cost += float(d.get("cost_usd") or 0.0)
-    return p_tok, c_tok, cost, calls, errors
+async def _close_modes(session: AgentSession) -> None:
+    for attr in ("codemode", "context_mode"):
+        closer = getattr(getattr(session, attr, None), "aclose", None)
+        if closer is None:
+            continue
+        try:
+            await closer()
+        except Exception:
+            _log.warning("failed to close %s controller", attr, exc_info=True)
 
 
 def _judge_transcript(entries: Sequence[TapeEntry]) -> list[Message]:
@@ -107,6 +103,7 @@ class EvalRunner:
         policy: ToolPolicyCallback | None = None,
         taxonomy: FailureTaxonomy | None = None,
         config_root: Path | None = None,
+        session_setup: SessionSetup | None = None,
     ) -> None:
         self._project_root = Path(project_root)
         self._worktrees_root = (
@@ -120,6 +117,20 @@ class EvalRunner:
         self._model, self._profile, self._policy = model, profile, policy
         self._taxonomy = taxonomy or FailureTaxonomy()
         self._config_root = Path(config_root) if config_root is not None else None
+        self._session_setup = session_setup
+
+    def _client_for(
+        self, case: EvalCase, idx: int
+    ) -> tuple[ProviderClient | None, str | None]:
+        """Return the trial's client and model, else the user's saved selection."""
+        client = (
+            self._provider_factory(case, idx)
+            if self._provider_factory
+            else self._provider
+        )
+        if client is not None:
+            return client, self._model
+        return try_current_client(), self._model or config.load_prefs().model
 
     async def run_suite(
         self,
@@ -167,12 +178,9 @@ class EvalRunner:
         checks: dict[str, bool] = {}
         error: str | None = None
         sid: str | None = None
+        backend: str | None = None
         judge_rej = False
-        prov = (
-            self._provider_factory(case, idx)
-            if self._provider_factory
-            else self._provider
-        )
+        prov, model = self._client_for(case, idx)
         try:
             creation = await mgr.create(
                 f"{slug}-t{idx}-{uuid4().hex[:8]}",
@@ -182,33 +190,45 @@ class EvalRunner:
             wt = Path(creation.record.worktree_path)
             if case.fixture_files:
                 await asyncio.to_thread(_write_fixtures_sync, wt, case.fixture_files)
-            with tempfile.TemporaryDirectory(prefix="sake-eval-") as sess_dir:
+            with tempfile.TemporaryDirectory(prefix="sake-eval-") as tmp:
+                root = Path(tmp).resolve()
                 spec = CodingRuntimeSpec(
                     workspace=wt,
                     config_root=self._config_root or wt,
-                    store=FileTapeStore(Path(sess_dir)),
+                    store=FileTapeStore(root / "sessions"),
                     provider=prov,
                     policy=self._policy,
                     max_steps=case.budget.max_steps,
-                    model=self._model,
+                    model=model,
+                    trusted=True,
                 )
-                session = build_coding_runtime(spec)
-                sid = session.record.meta.id
-                loop_res = await asyncio.wait_for(
-                    session.submit_user(case.prompt),
-                    timeout=case.budget.timeout_seconds,
-                )
-                entries = session.session.tape.entries
-                checks = await evaluate_checks(wt, case.checks)
-                if case.judge_rubric and self._judge_service is not None:
-                    v = await self._judge_service.evaluate(
-                        condition=case.judge_rubric,
-                        transcript=_judge_transcript(
-                            session.session.tape.provider_entries()
-                        ),
+                session: AgentSession | None = None
+                try:
+                    async with isolated_config(root / "home"):
+                        session = build_coding_runtime(spec)
+                        sid = session.record.meta.id
+                        if self._session_setup is not None:
+                            self._session_setup(session, case)
+                        backend = await activate_modes(session, case)
+                    loop_res = await asyncio.wait_for(
+                        session.submit_user(case.prompt),
+                        timeout=case.budget.timeout_seconds,
                     )
-                    if not v.ok and not v.judge_failed:
-                        judge_rej, error = True, v.reason
+                    verify_modes(session, case)
+                    checks = await evaluate_checks(wt, case.checks)
+                    if case.judge_rubric and self._judge_service is not None:
+                        v = await self._judge_service.evaluate(
+                            condition=case.judge_rubric,
+                            transcript=_judge_transcript(
+                                session.session.tape.provider_entries()
+                            ),
+                        )
+                        if not v.ok and not v.judge_failed:
+                            judge_rej, error = True, v.reason
+                finally:
+                    if session is not None:
+                        entries = session.session.tape.entries
+                        await _close_modes(session)
         except TimeoutError:
             error = f"trial exceeded {case.budget.timeout_seconds}s timeout"
         except Exception as exc:
@@ -218,7 +238,16 @@ class EvalRunner:
                 await mgr.force_remove(creation.record)
 
         return self._finish_trial(
-            case, idx, started, entries, loop_res, checks, error, sid, judge_rej
+            case,
+            idx,
+            started,
+            entries,
+            loop_res,
+            checks,
+            error,
+            sid,
+            judge_rej,
+            backend,
         )
 
     def _finish_trial(
@@ -232,13 +261,24 @@ class EvalRunner:
         error: str | None,
         sid: str | None,
         judge_rej: bool,
+        backend: str | None = None,
     ) -> CaseTrialResult:
-        p_tok, c_tok, cost, t_calls, t_errs = _extract_stats(entries)
+        usage, cost = collect_usage(entries)
+        p_tok, c_tok = usage.input_tokens or 0, usage.output_tokens or 0
         if (
             case.budget.max_tokens is not None
             and (p_tok + c_tok) > case.budget.max_tokens
         ):
             error = f"token budget exceeded: {p_tok + c_tok} > {case.budget.max_tokens}"
+        drift_msg: str | None = None
+        if case.expected_canonical_model is not None:
+            actual = recorded_served_models(entries)
+            if not actual or any(a != case.expected_canonical_model for a in actual):
+                drift_msg = (
+                    f"model drift: served_model={actual or 'missing'} "
+                    f"!= expected_canonical_model={case.expected_canonical_model}"
+                )
+                error = f"{error}; {drift_msg}" if error else drift_msg
         tags: list[FailureTag] = self._taxonomy.classify_tape(entries, session_id=sid)
         checks_ok = all(checks.values()) if checks else True
         if not checks_ok and not any(
@@ -264,6 +304,16 @@ class EvalRunner:
                     detail=error or "",
                 )
             )
+        if drift_msg and not any(t.rule == "eval.model_drift" for t in tags):
+            tags.append(
+                FailureTag(
+                    kind=FailureKind.VERIFICATION_FAILED,
+                    confidence=1.0,
+                    rule="eval.model_drift",
+                    session_id=sid,
+                    detail=drift_msg,
+                )
+            )
         steps = len(loop_res.steps) if loop_res is not None else 0
         completed = loop_res is not None and loop_res.status == LoopStatus.COMPLETED
         if loop_res is not None and loop_res.error and error is None:
@@ -277,9 +327,11 @@ class EvalRunner:
             completion_tokens=c_tok,
             cost_usd=cost,
             latency_ms=(time.perf_counter() - started) * 1000.0,
-            tool_calls=t_calls,
-            tool_errors=t_errs,
+            codemode=case.codemode,
+            context_mode=case.context_mode,
+            sandbox_backend=backend,
             check_results=checks,
             failure_tags=tags,
             error=error,
+            **usage.model_dump(),
         )

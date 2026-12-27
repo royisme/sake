@@ -25,11 +25,18 @@ from sake.capability.sandbox import (
     resolve_sandbox_backend,
 )
 from sake.capability.tools.bash import BashDetach, bash_tool
-from sake.capability.tools.io import edit_tool, read_tool, write_tool
+from sake.capability.tools.io import (
+    ActiveModelFn,
+    ImageQuestionFn,
+    edit_tool,
+    read_tool,
+    write_tool,
+)
+from sake.capability.tools.read_query import strip_read_selector
 from sake.capability.tools.schemas import BashInput, EditInput, ReadInput, WriteInput
+from sake.capability.tools.shell import resolve_shell
 from sake.capability.tools.utils import coerce_input, resolve_path
 
-_SHELL = ("/bin/sh", "-c")
 _OUTPUT_STREAMS = ("stdout", "stderr")
 
 
@@ -42,7 +49,7 @@ class LocalOperations:
     ``metadata["sandbox"]`` is a :class:`~sake.capability.sandbox.SandboxOutcome`.
     When ``elevation_hook`` approves, the refused command instead runs
     unsandboxed exactly once, and the outcome records the refusal it answered.
-    ``sandbox_backend`` replaces platform resolution with the caller's backend.
+    An injected ``sandbox_backend`` is used as given and is never probed.
     """
 
     def __init__(
@@ -54,6 +61,8 @@ class LocalOperations:
         elevation_hook: ElevationHook | None = None,
         job_manager: LocalJobManager | None = None,
         job_owner_id: str = "default",
+        image_question_fn: ImageQuestionFn | None = None,
+        active_model_fn: ActiveModelFn | None = None,
     ) -> None:
         self.root = Path(workspace) if workspace is not None else Path.cwd()
         self._sandbox_policy = sandbox_policy
@@ -62,7 +71,19 @@ class LocalOperations:
         self._resolved_backend: SandboxBackend | None = None
         self._job_manager = job_manager
         self._job_owner_id = job_owner_id
+        self._image_question_fn = image_question_fn
+        self._active_model_fn = active_model_fn
         self._active_detach_events: list[asyncio.Event] = []
+
+    def bind_vision_delegate(
+        self,
+        *,
+        image_question_fn: ImageQuestionFn | None = None,
+        active_model_fn: ActiveModelFn | None = None,
+    ) -> None:
+        """Attach runtime vision callbacks after the owning AgentSession exists."""
+        self._image_question_fn = image_question_fn
+        self._active_model_fn = active_model_fn
 
     def background_active_bash(self) -> bool:
         """Signal the latest running foreground bash command to detach to jobs."""
@@ -109,8 +130,14 @@ class LocalOperations:
 
     async def read(self, input_data: BaseModel) -> ToolOutput:
         data = coerce_input(input_data, ReadInput)
+        raw = data.path
+        base = strip_read_selector(raw, root=self.root)
+        suffix = raw[len(base) :]
+        resolved = f"{resolve_path(self.root, base)}{suffix}"
         return await read_tool(
-            data.model_copy(update={"path": resolve_path(self.root, data.path)})
+            data.model_copy(update={"path": resolved}),
+            image_question_fn=self._image_question_fn,
+            active_model_fn=self._active_model_fn,
         )
 
     async def write(self, input_data: BaseModel) -> ToolOutput:
@@ -167,12 +194,14 @@ class LocalOperations:
         backend: SandboxBackend,
         context: ToolContext | None,
     ) -> ToolOutput:
-        wrapped = await backend.wrap([*_SHELL, data.cmd], policy)
+        wrapped = await backend.wrap([resolve_shell(), "-c", data.cmd], policy)
         isolated = data.model_copy(update={"cmd": shlex.join(wrapped)})
         output = await self._run_bash(isolated, context, display_cmd=data.cmd)
         if output.metadata.get("background"):
             return _tagged(output, data, policy, backend, "sandboxed", None)
-        denial = await _diagnose(backend, output, policy)
+        denial = await _diagnose(
+            backend, output, policy, cwd=Path(data.cwd) if data.cwd else None
+        )
         if denial is not None:
             raise SandboxDeniedError(denial)
         return _tagged(output, data, policy, backend, "sandboxed", None)
@@ -214,7 +243,11 @@ class LocalOperations:
 
 
 async def _diagnose(
-    backend: SandboxBackend, output: ToolOutput, policy: SandboxPolicy
+    backend: SandboxBackend,
+    output: ToolOutput,
+    policy: SandboxPolicy,
+    *,
+    cwd: Path | None = None,
 ) -> SandboxDenial | None:
     exit_code = output.metadata.get("exit_code")
     if exit_code in (0, None):
@@ -222,7 +255,9 @@ async def _diagnose(
     transcript = "\n".join(
         str(output.metadata.get(stream, "")) for stream in _OUTPUT_STREAMS
     )
-    return await backend.diagnose(transcript, returncode=exit_code, policy=policy)
+    return await backend.diagnose(
+        transcript, returncode=exit_code, policy=policy, cwd=cwd
+    )
 
 
 def _outcome(

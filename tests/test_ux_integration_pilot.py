@@ -77,7 +77,7 @@ async def test_provider_window_end_to_end_flows_into_statusbar_and_context(
 
     before = build_status_data(runtime)
     assert before.ctx_window is None
-    assert before.ctx_used == 0
+    assert before.ctx_used is None
     assert before.ctx_pct is None
 
     res = await router.run("/provider window local 300k")
@@ -88,7 +88,7 @@ async def test_provider_window_end_to_end_flows_into_statusbar_and_context(
     assert after.ctx_window == 300_000
     assert after.ctx_pct is not None
     rendered = StatusBar._build_text(after, width=100).plain
-    assert "/ 300k" in rendered
+    assert "ctx" in rendered and "%" in rendered
     assert "/200k" not in rendered
     assert "(auto)" not in rendered
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import gc
 import json
 import time
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +15,7 @@ from pydantic import BaseModel
 
 from sake.agent.runtime.engine import RuntimeSession
 from sake.agent.runtime.events import RuntimeEvent
-from sake.agent.runtime.tape import TapeEntryKind
+from sake.agent.runtime.tape import InMemoryTape, TapeEntryKind
 from sake.agent.runtime.telemetry import (
     REDACTED,
     attach_telemetry,
@@ -21,6 +23,7 @@ from sake.agent.runtime.telemetry import (
     redact_secrets,
 )
 from sake.agent.runtime.tool_events import ToolEvent
+from sake.agent.runtime.types import RuntimeConfig
 from sake.agent.tools import (
     ToolDefinition,
     ToolOutput,
@@ -79,6 +82,7 @@ def _resp(
     tool_calls: list[ChatCompletionMessageToolCall] | None = None,
     prompt_tokens: int = 120,
     cached_tokens: int = 20,
+    cache_write_tokens: int = 15,
     completion_tokens: int = 30,
     cost: float | None = 0.0025,
 ) -> CompletionResponse:
@@ -98,7 +102,10 @@ def _resp(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
-            prompt_tokens_details=PromptTokensDetails(cached_tokens=cached_tokens),
+            prompt_tokens_details=PromptTokensDetails(
+                cached_tokens=cached_tokens,
+                cache_write_tokens=cache_write_tokens,
+            ),
             cost=cost,
         ),
     )
@@ -188,6 +195,7 @@ async def test_telemetry_emits_all_five_trace_events_end_to_end(
     assert len(by_type["trace.llm_call"]) == 2
     assert by_type["trace.llm_call"][0]["prompt_tokens"] == 120
     assert by_type["trace.llm_call"][0]["cached_tokens"] == 20
+    assert by_type["trace.llm_call"][0]["cache_write_tokens"] == 15
     assert by_type["trace.llm_call"][0]["cost_usd"] == 0.0025
 
     assert len(by_type["trace.tool_call"]) == 1
@@ -205,6 +213,8 @@ async def test_telemetry_emits_all_five_trace_events_end_to_end(
     assert len(by_type["trace.turn_outcome"]) == 1
     assert by_type["trace.turn_outcome"][0]["outcome"] == "completed"
     assert by_type["trace.turn_outcome"][0]["steps"] == 2
+    assert by_type["trace.turn_outcome"][0]["cached_tokens"] == 40
+    assert by_type["trace.turn_outcome"][0]["cache_write_tokens"] == 30
 
 
 @pytest.mark.asyncio
@@ -311,6 +321,46 @@ async def test_telemetry_failure_branches_and_detach(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_telemetry_reattach_same_tape_detaches_old_and_frees_sessions(
+    tmp_path: Path,
+) -> None:
+    tape = InMemoryTape()
+    refs: list[weakref.ReferenceType[RuntimeSession]] = []
+    for _ in range(3):
+        session = RuntimeSession(RuntimeConfig(workspace=tmp_path), tape=tape)
+        observer = attach_telemetry(session)
+        refs.append(weakref.ref(session))
+        del session, observer
+    gc.collect()
+
+    assert [ref() is None for ref in refs] == [True, True, False]
+
+    tape.mark_pruned(1)
+    traces = [
+        entry
+        for entry in tape.entries
+        if entry.kind == TapeEntryKind.EVENT
+        and entry.payload.get("type") == "trace.prune"
+    ]
+    assert len(traces) == 1
+
+
+@pytest.mark.asyncio
+async def test_telemetry_dropping_last_session_and_tape_frees_it(
+    tmp_path: Path,
+) -> None:
+    session = RuntimeSession(RuntimeConfig(workspace=tmp_path))
+    ref = weakref.ref(session)
+    tape = session.tape
+    attach_telemetry(session)
+    del session
+    del tape
+    gc.collect()
+    gc.collect()
+    assert ref() is None
+
+
+@pytest.mark.asyncio
 async def test_rebuild_50_sessions_under_2s_and_incremental_sync(
     tmp_path: Path,
 ) -> None:
@@ -333,6 +383,7 @@ async def test_rebuild_50_sessions_under_2s_and_incremental_sync(
                 "provider": "openai",
                 "prompt_tokens": 100,
                 "cached_tokens": 10,
+                "cache_write_tokens": 5,
                 "completion_tokens": 25,
                 "cost_usd": 0.001,
                 "latency_ms": 50.0,
@@ -384,6 +435,8 @@ async def test_rebuild_50_sessions_under_2s_and_incremental_sync(
     assert before_stats.llm_calls == 50
     assert before_stats.tool_calls == 50
     assert before_stats.tool_errors == 10
+    assert before_stats.cached_tokens == 500
+    assert before_stats.cache_write_tokens == 250
 
     db_file = store.sessions_dir / "index.sqlite"
     assert db_file.exists()
@@ -413,6 +466,77 @@ async def test_rebuild_50_sessions_under_2s_and_incremental_sync(
     assert await query.sync() == 1
     assert (await query.search("unique_sync_token")).total == 0
     assert (await query.search("bad:query-with/symbols?")).total == 0
+
+
+def test_session_index_adds_cache_write_column_to_legacy_db(tmp_path: Path) -> None:
+    """An older index.sqlite gets the new column; historical rows read as 0."""
+    import sqlite3
+
+    from sake.session.index import SessionIndex
+
+    db = tmp_path / "index.sqlite"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "CREATE TABLE session_llm_calls ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, "
+        "entry_id INTEGER NOT NULL, created_at TEXT NOT NULL, "
+        "step INTEGER NOT NULL, model TEXT, provider TEXT, "
+        "prompt_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, "
+        "completion_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, "
+        "latency_ms REAL NOT NULL, finish_reason TEXT, is_error INTEGER NOT NULL, "
+        "error_code TEXT, retry_attempt INTEGER NOT NULL, "
+        "retries_exhausted INTEGER NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO session_llm_calls VALUES"
+        " (NULL,'old',1,'2026-01-01T00:00:00+00:00',1,'m','p',100,10,5,0.5,1.0,"
+        " 'stop',0,NULL,0,0)"
+    )
+    conn.commit()
+    conn.close()
+
+    index = SessionIndex(tmp_path / "sessions", db_path=db)
+    conn2 = index._connect()
+    try:
+        cols = {
+            r["name"] for r in conn2.execute("PRAGMA table_info(session_llm_calls)")
+        }
+        assert "cache_write_tokens" in cols
+        # ALTER appends the column last, unlike the new CREATE order; the
+        # named-column INSERT must still land every value in its own column.
+        from sake.session.index import _EVENT_SPEC, _build_row
+
+        sql, spec = _EVENT_SPEC["trace.llm_call"]
+        row = _build_row(
+            "s1",
+            7,
+            "2026-01-01T00:00:00+00:00",
+            {
+                "step": 1,
+                "model": "m",
+                "prompt_tokens": 1000,
+                "cached_tokens": 400,
+                "cache_write_tokens": 50,
+                "completion_tokens": 25,
+                "cost_usd": 1.5,
+            },
+            spec,
+        )
+        conn2.execute(sql, row)
+        conn2.commit()
+        got = conn2.execute(
+            "SELECT prompt_tokens, cached_tokens, cache_write_tokens,"
+            " completion_tokens, cost_usd FROM session_llm_calls"
+            " WHERE session_id='s1'"
+        ).fetchone()
+        historical = conn2.execute(
+            "SELECT cache_write_tokens, completion_tokens FROM session_llm_calls"
+            " WHERE session_id='old'"
+        ).fetchone()
+    finally:
+        conn2.close()
+    assert tuple(got) == (1000, 400, 50, 25, 1.5)
+    assert tuple(historical) == (0, 5)
 
 
 @pytest.mark.asyncio

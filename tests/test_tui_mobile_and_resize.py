@@ -13,6 +13,7 @@ import subprocess
 import sys
 import termios
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,37 @@ from sake.provider.types.message import Message
 from sake.session import FileTapeStore, SessionMeta
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_STANDARD_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "VIRTUAL_ENV",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "DYLD_LIBRARY_PATH",
+    "LD_LIBRARY_PATH",
+)
+
+
+def _clean_pty_env(home: Path, *, cols: int = 120, lines: int = 30) -> dict[str, str]:
+    env = {key: os.environ[key] for key in _STANDARD_ENV_KEYS if key in os.environ}
+    env.update(
+        {
+            "TERM": "xterm-256color",
+            "SAKE_HOME": str(home),
+            "COLUMNS": str(cols),
+            "LINES": str(lines),
+        }
+    )
+    return env
 
 
 class _StubProvider(ProviderClient):
@@ -80,6 +112,82 @@ def _set_pty_size(fd: int, rows: int, cols: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
+def _pty_failure(
+    stage: str, elapsed: float, timeout: float, proc: subprocess.Popen, buf: bytes
+) -> AssertionError:
+    exit_code = proc.poll()
+    decoded_tail = _strip_ansi(buf[-2000:])[-500:]
+    return AssertionError(
+        f"PTY stage {stage!r} failed after {elapsed:.2f}s "
+        f"(timeout={timeout:.1f}s, exit_code={exit_code}, captured={len(buf)}B): "
+        f"decoded_tail={decoded_tail!r}, raw_tail={buf[-2000:]!r}"
+    )
+
+
+def _read_until(
+    fd: int,
+    predicate: Callable[[bytes], bool],
+    *,
+    timeout: float,
+    proc: subprocess.Popen,
+    stage: str,
+) -> bytes:
+    start = time.monotonic()
+    buf = bytearray()
+    while True:
+        if predicate(bytes(buf)):
+            return bytes(buf)
+        elapsed = time.monotonic() - start
+        if elapsed >= timeout:
+            raise _pty_failure(stage, elapsed, timeout, proc, bytes(buf))
+        ready, _, _ = select.select([fd], [], [], min(0.05, timeout - elapsed))
+        if not ready:
+            if proc.poll() is not None:
+                raise _pty_failure(stage, elapsed, timeout, proc, bytes(buf))
+            continue
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError as exc:
+            raise _pty_failure(stage, elapsed, timeout, proc, bytes(buf)) from exc
+        if not chunk:
+            raise _pty_failure(stage, elapsed, timeout, proc, bytes(buf))
+        buf.extend(chunk)
+
+
+def _drain_until_quiet(
+    fd: int,
+    proc: subprocess.Popen,
+    *,
+    stage: str,
+    quiet: float = 0.5,
+    timeout: float = 5.0,
+) -> bytes:
+    start = time.monotonic()
+    quiet_deadline = start + quiet
+    buf = bytearray()
+    while time.monotonic() < quiet_deadline:
+        now = time.monotonic()
+        elapsed = now - start
+        if elapsed >= timeout:
+            raise _pty_failure(stage, elapsed, timeout, proc, bytes(buf))
+        ready, _, _ = select.select(
+            [fd], [], [], min(0.05, quiet_deadline - now, timeout - elapsed)
+        )
+        if not ready:
+            if proc.poll() is not None:
+                raise _pty_failure(stage, elapsed, timeout, proc, bytes(buf))
+            continue
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError as exc:
+            raise _pty_failure(stage, elapsed, timeout, proc, bytes(buf)) from exc
+        if not chunk:
+            raise _pty_failure(stage, elapsed, timeout, proc, bytes(buf))
+        buf.extend(chunk)
+        quiet_deadline = time.monotonic() + quiet
+    return bytes(buf)
+
+
 def _drain_pty(fd: int, duration: float) -> bytes:
     deadline = time.monotonic() + duration
     chunks: list[bytes] = []
@@ -114,6 +222,7 @@ def test_sake_linux_driver_never_disables_sigwinch_and_reads_ioctl_size(
     flushed: list[bool] = []
     driver = SakeLinuxDriver.__new__(SakeLinuxDriver)
     driver._in_band_window_resize = False
+    driver._mouse = True
     driver.fileno = 1
     driver.write = written.append  # type: ignore[method-assign]
     driver.flush = lambda: flushed.append(True)  # type: ignore[method-assign]
@@ -135,8 +244,30 @@ def test_sake_linux_driver_never_disables_sigwinch_and_reads_ioctl_size(
     assert driver._get_terminal_size() == (62, 24)
 
     driver.clear_viewport()
-    assert written == ["\x1b[2J\x1b[H"]
-    assert flushed == [True]
+    assert written[0] == "\x1b[2J\x1b[H"
+    assert "\x1b[?1000h" in written
+    assert "\x1b[?2004h" in written
+    assert flushed
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX LinuxDriver only")
+def test_sake_linux_driver_reasserts_input_modes_on_focus(monkeypatch) -> None:
+    from textual.drivers.linux_driver import LinuxDriver
+    from textual.events import AppFocus
+
+    monkeypatch.setattr(LinuxDriver, "process_message", lambda _self, _msg: None)
+
+    written: list[str] = []
+    driver = SakeLinuxDriver.__new__(SakeLinuxDriver)
+    driver._mouse = True
+    driver.write = written.append  # type: ignore[method-assign]
+    driver.flush = lambda: None  # type: ignore[method-assign]
+
+    driver.process_message(AppFocus())
+
+    assert "\x1b[?1000h" in written
+    assert "\x1b[?1006h" in written
+    assert "\x1b[?2004h" in written
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX LinuxDriver only")
@@ -190,10 +321,11 @@ async def test_narrow_viewport_adapts_welcome_placeholder_cursor_and_modals(
         assert "乾杯 · cheers" in welcome_text
 
         status_text = str(app.query_one("#status-line", StatusBar).render())
+        session_text = str(app.query_one(SessionBar).render())
         assert "○" in status_text
-        assert "workspace" in status_text
-        assert "ctx" in status_text
-        assert app.query_one(SessionBar) is not None
+        assert "ctx" not in status_text
+        assert "workspace" in session_text
+        assert "claude-opus-5-5" in session_text
 
         app.push_screen(LoginScreen())
         await pilot.pause()
@@ -209,6 +341,21 @@ async def test_narrow_viewport_adapts_welcome_placeholder_cursor_and_modals(
         assert sessions_box.size.width <= 54
         await pilot.press("escape")
         await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_session_bar_fits_its_content_width_after_resize(tmp_path: Path) -> None:
+    ws = tmp_path / ("long-project-name-" * 4)
+    ws.mkdir()
+    runtime, store = _build_runtime(ws, tmp_path / "sessions")
+    app = SakeApp(runtime=runtime, workspace=ws, store=store, trusted=True)
+
+    async with app.run_test(size=(120, 24)) as pilot:
+        await pilot.pause()
+        await pilot.resize_terminal(50, 24)
+        await pilot.pause()
+        bar = app.query_one(SessionBar)
+        assert bar._applied_text.cell_len <= bar.content_size.width
 
 
 @pytest.mark.asyncio
@@ -273,15 +420,7 @@ SakeApp(runtime=rt, workspace=ws, store=store, trusted=True).run()
 """
     master_fd, slave_fd = pty.openpty()
     _set_pty_size(master_fd, 30, 120)
-    env = os.environ.copy()
-    env.update(
-        {
-            "TERM": "xterm-256color",
-            "SAKE_HOME": str(home),
-            "COLUMNS": "120",
-            "LINES": "30",
-        }
-    )
+    env = _clean_pty_env(home, cols=120, lines=30)
     proc = subprocess.Popen(
         [sys.executable, "-c", script],
         cwd=str(Path.cwd()),
@@ -293,20 +432,66 @@ SakeApp(runtime=rt, workspace=ws, store=store, trusted=True).run()
         start_new_session=True,
     )
     os.close(slave_fd)
+    seen = b""
+    clear = b"\x1b[2J\x1b[H"
+
+    def _after_clear(buf: bytes) -> bytes:
+        return buf.split(clear, 1)[-1] if clear in buf else b""
+
     try:
-        initial = _drain_pty(master_fd, 1.4)
-        assert b"\x1b[?2048$p" not in initial
-        assert b"\x1b[?2048h" not in initial
-        assert b"\x1b[?1049h" in initial
+        initial = _read_until(
+            master_fd,
+            lambda buf: b"\x1b[?1049h" in buf,
+            timeout=25.0,
+            proc=proc,
+            stage="initial-startup",
+        )
+        seen += initial
+        assert b"\x1b[?2048$p" not in seen
+        assert b"\x1b[?2048h" not in seen
+        seen += _read_until(
+            master_fd,
+            lambda buf: (
+                "s a k e" in (plain := _strip_ansi(seen + buf))
+                and "乾杯 · cheers" in plain
+            ),
+            timeout=25.0,
+            proc=proc,
+            stage="initial-welcome",
+        )
+        seen += _drain_until_quiet(
+            master_fd, proc, stage="initial-settle", timeout=10.0
+        )
+        assert b"\x1b[?2048$p" not in seen
+        assert b"\x1b[?2048h" not in seen
 
         os.write(master_fd, b"\x1b[?2048;2$y")
-        _drain_pty(master_fd, 0.2)
+        seen += _drain_until_quiet(
+            master_fd, proc, stage="mode-2048-reply", quiet=0.3, timeout=10.0
+        )
+        assert b"\x1b[?2048$p" not in seen
+        assert b"\x1b[?2048h" not in seen
 
         _set_pty_size(master_fd, 30, 60)
         os.kill(proc.pid, signal.SIGWINCH)
-        narrow_out = _drain_pty(master_fd, 0.8)
-        assert b"\x1b[2J\x1b[H" in narrow_out
-        narrow_plain = _strip_ansi(narrow_out)
+        narrow_out = _read_until(
+            master_fd,
+            lambda buf: (
+                clear in buf
+                and "s a k e" in (plain := _strip_ansi(_after_clear(buf)))
+                and "乾杯 · cheers" in plain
+            ),
+            timeout=10.0,
+            proc=proc,
+            stage="resize-narrow",
+        )
+        narrow_out += _drain_until_quiet(
+            master_fd, proc, stage="resize-narrow-settle", timeout=10.0
+        )
+        seen += narrow_out
+        assert b"\x1b[?2048$p" not in seen
+        assert b"\x1b[?2048h" not in seen
+        narrow_plain = _strip_ansi(_after_clear(narrow_out))
         assert "Ask sake" not in narrow_plain
         assert "sake" in narrow_plain or "ctx" in narrow_plain
         assert "Esc\u00d72 int" not in narrow_plain
@@ -316,15 +501,38 @@ SakeApp(runtime=rt, workspace=ws, store=store, trusted=True).run()
 
         _set_pty_size(master_fd, 20, 60)
         os.kill(proc.pid, signal.SIGWINCH)
-        short_out = _drain_pty(master_fd, 0.6)
-        assert b"\x1b[2J\x1b[H" in short_out
+        short_out = _read_until(
+            master_fd,
+            lambda buf: clear in buf and "sake" in _strip_ansi(_after_clear(buf)),
+            timeout=10.0,
+            proc=proc,
+            stage="resize-short",
+        )
+        short_out += _drain_until_quiet(
+            master_fd, proc, stage="resize-short-settle", timeout=10.0
+        )
+        seen += short_out
+        assert b"\x1b[?2048$p" not in seen
+        assert b"\x1b[?2048h" not in seen
 
         _set_pty_size(master_fd, 30, 60)
         os.kill(proc.pid, signal.SIGWINCH)
-        _drain_pty(master_fd, 0.6)
+        tall_out = _read_until(
+            master_fd,
+            lambda buf: clear in buf and "sake" in _strip_ansi(_after_clear(buf)),
+            timeout=10.0,
+            proc=proc,
+            stage="resize-tall",
+        )
+        seen += tall_out
+        seen += _drain_until_quiet(master_fd, proc, stage="tall-settle", timeout=10.0)
+        assert b"\x1b[?2048$p" not in seen
+        assert b"\x1b[?2048h" not in seen
 
         idle_out = _drain_pty(master_fd, 1.1)
         assert idle_out == b"", f"Unexpected idle redraw bytes: {idle_out[:120]!r}"
+        assert b"\x1b[?2048$p" not in seen
+        assert b"\x1b[?2048h" not in seen
 
         os.write(master_fd, b"\x04")
         proc.wait(timeout=5)

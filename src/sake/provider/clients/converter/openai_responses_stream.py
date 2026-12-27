@@ -7,10 +7,16 @@ from sake.provider.clients.converter.openai_responses_items import (
     ToolCallAccumulator,
     completion_response_from_stream_parts,
     get_response_field,
+    incomplete_finish,
     stream_partial_message,
 )
-from sake.provider.exceptions import APIStatusError
-from sake.provider.types.completion_response import CompletionResponse, FinishReason
+from sake.provider.exceptions import (
+    APIConnectionError,
+    APIStatusError,
+    ErrorClass,
+    classify_vendor_error,
+)
+from sake.provider.types.completion_response import CompletionResponse
 from sake.provider.types.stream import StreamEvent
 
 
@@ -33,7 +39,7 @@ class OpenAIResponsesStreamAccumulator:
         tool_call_acc: ToolCallAccumulator = {}
         content_indexes: dict[int, int] = {}
         next_content_index = 0
-        done_response: CompletionResponse | None = None
+        served_model: str | None = None
 
         yield StreamEvent(
             type="stream_start",
@@ -41,6 +47,11 @@ class OpenAIResponsesStreamAccumulator:
         )
 
         async for event in vendor_stream:
+            if served_model is None:
+                served_model = (
+                    get_response_field(get_response_field(event, "response"), "model")
+                    or None
+                )
             event_type = get_response_field(event, "type")
             output_index = get_response_field(event, "output_index")
 
@@ -190,51 +201,54 @@ class OpenAIResponsesStreamAccumulator:
             elif event_type in {"response.failed", "error"}:
                 # Terminal failure: a normalized error reaches the caller as an
                 # ``error`` stream event instead of a fabricated successful done.
-                raise APIStatusError(_failure_message(event))
+                message = _failure_message(event)
+                raise APIStatusError(
+                    message,
+                    error_class=classify_vendor_error(message, *_failure_codes(event)),
+                )
 
             elif event_type == "response.incomplete":
-                # Truncated response: keep the partial output but mark it LENGTH
-                # so it is not taped as a normal stop (mirrors the non-streaming
-                # ``status == "incomplete"`` mapping).
                 response = get_response_field(event, "response")
                 if response is not None:
                     done_response = self._convert_response(response)
+                    if done_response.served_model is None and served_model:
+                        done_response.served_model = served_model
                 else:
                     done_response = completion_response_from_stream_parts(
                         text_parts,
                         reasoning_parts,
                         tool_call_acc,
                         tool_type_function=self._tool_type_function,
+                        served_model=served_model,
                     )
-                done_response.choices[0].finish_reason = FinishReason.LENGTH
+                choice = done_response.choices[0]
+                choice.finish_reason, choice.finish_reason_detail = incomplete_finish(
+                    response
+                )
                 yield StreamEvent(
                     type="done",
                     response=done_response,
                     partial=done_response.choices[0].message,
                 )
+                return
 
             elif event_type == "response.completed":
                 done_response = self._convert_response(
                     get_response_field(event, "response")
                 )
+                if done_response.served_model is None and served_model:
+                    done_response.served_model = served_model
                 yield StreamEvent(
                     type="done",
                     response=done_response,
                     partial=done_response.choices[0].message,
                 )
+                return
 
-        if done_response is None:
-            response = completion_response_from_stream_parts(
-                text_parts,
-                reasoning_parts,
-                tool_call_acc,
-                tool_type_function=self._tool_type_function,
-            )
-            yield StreamEvent(
-                type="done",
-                response=response,
-                partial=response.choices[0].message,
-            )
+        raise APIConnectionError(
+            "OpenAI Responses stream ended without terminal response event",
+            error_class=ErrorClass.TRANSIENT,
+        )
 
     def _partial(
         self,
@@ -250,15 +264,31 @@ class OpenAIResponsesStreamAccumulator:
         )
 
 
-def _failure_message(event: Any) -> str:
-    """Extract a human-readable reason from a failed Responses stream event."""
+def _failure_error(event: Any) -> Any:
     response = get_response_field(event, "response")
     error = get_response_field(response, "error") if response is not None else None
     if error is None:
         error = get_response_field(event, "error")
+    return error
+
+
+def _failure_message(event: Any) -> str:
+    """Extract a human-readable reason from a failed Responses stream event."""
+    error = _failure_error(event)
     source = error if error is not None else event
     message = get_response_field(source, "message")
     code = get_response_field(source, "code")
     if code and message:
         return f"{code}: {message}"
     return message or code or "provider stream failed"
+
+
+def _failure_codes(event: Any) -> list[str]:
+    error = _failure_error(event)
+    candidates = [
+        get_response_field(error, "code") if error is not None else None,
+        get_response_field(error, "type") if error is not None else None,
+        get_response_field(event, "code"),
+        get_response_field(event, "type"),
+    ]
+    return [code for code in candidates if isinstance(code, str)]

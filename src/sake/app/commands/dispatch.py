@@ -66,11 +66,18 @@ COMMANDS: dict[str, CommandEntry] = {
         group="core",
     ),
     "reasoning": CommandEntry(
-        "/reasoning [none|low|medium|high]",
+        "/reasoning [none|low|medium|high|xhigh|max]",
         "_cmd_reasoning",
         "Show or set the thinking effort",
         group="advanced",
-        subcommands=("none", "low", "medium", "high"),
+        subcommands=("none", "low", "medium", "high", "xhigh", "max"),
+    ),
+    "mode": CommandEntry(
+        "/mode [auto|plan|accept_edits|ask|bypass]",
+        "_cmd_mode",
+        "Show or switch the permission mode",
+        group="core",
+        subcommands=("auto", "plan", "accept_edits", "ask", "bypass"),
     ),
     "new": CommandEntry(
         "/new",
@@ -148,10 +155,17 @@ COMMANDS: dict[str, CommandEntry] = {
         group="workflow",
     ),
     "compact": CommandEntry(
-        "/compact",
+        "/compact [focus]",
         "_cmd_compact",
         "Manually compact the session context",
         group="core",
+    ),
+    "handoff": CommandEntry(
+        "/handoff <name> [summary] | /handoff list",
+        "_cmd_handoff",
+        "Mark a named phase handoff boundary on the tape",
+        group="workflow",
+        subcommands=("list",),
     ),
     "doctor": CommandEntry(
         "/doctor",
@@ -170,6 +184,13 @@ COMMANDS: dict[str, CommandEntry] = {
         "_cmd_context",
         "Show context-window usage breakdown",
         group="core",
+    ),
+    "add-dir": CommandEntry(
+        "/add-dir [<path> | --clear]",
+        "_cmd_add_dir",
+        "Grant read-only access to an external file or directory",
+        group="advanced",
+        subcommands=("--clear",),
     ),
     "memory": CommandEntry(
         "/memory [search <query> | add [--global] <slug> <fact...> | "
@@ -251,11 +272,20 @@ COMMANDS: dict[str, CommandEntry] = {
         group="workflow",
     ),
     "mcp": CommandEntry(
-        "/mcp [tools [server] | connect|reconnect <name> | disconnect <name> | reload]",
+        "/mcp [tools [server] | connect|reconnect|disconnect <name> "
+        "| enable|disable <server> | reload]",
         "_cmd_mcp",
-        "List, connect, disconnect, or reload MCP servers",
+        "List and manage MCP servers",
         group="workflow",
-        subcommands=("tools", "connect", "reconnect", "disconnect", "reload"),
+        subcommands=(
+            "tools",
+            "connect",
+            "reconnect",
+            "disconnect",
+            "enable",
+            "disable",
+            "reload",
+        ),
     ),
     "feedback": CommandEntry(
         "/feedback <good|bad> [note] [--hint <h>] [--entry <id>]",
@@ -270,6 +300,13 @@ COMMANDS: dict[str, CommandEntry] = {
         "_cmd_stats",
         "Show trace, token, cost, and tool statistics",
         group="advanced",
+    ),
+    "cache": CommandEntry(
+        "/cache [--all]",
+        "_cmd_cache",
+        "Show prompt-cache hit ratio, coverage, and estimated savings",
+        group="advanced",
+        subcommands=("--all",),
     ),
     "evolve": CommandEntry(
         "/evolve <diagnose|list|monitor|run|approve|reject|rollback>",
@@ -307,11 +344,33 @@ COMMANDS: dict[str, CommandEntry] = {
         "Show recent changes",
         group="advanced",
     ),
+    "codemode": CommandEntry(
+        "/codemode [off|on|only|status]",
+        "_cmd_codemode",
+        "Toggle Code Mode (run_code orchestration)",
+        group="advanced",
+        subcommands=("off", "on", "only", "status"),
+    ),
+    "context-mode": CommandEntry(
+        "/context-mode [off|on|stats|purge]",
+        "_cmd_context_mode",
+        "Toggle Context Mode (FTS5 tool-output index)",
+        group="advanced",
+        subcommands=("off", "on", "stats", "purge"),
+    ),
     "help": CommandEntry(
         "/help [all | <command>]",
         "_cmd_help",
         "Show available commands",
         group="core",
+    ),
+    "sidebar": CommandEntry(
+        "/sidebar [open|close]",
+        "_cmd_sidebar",
+        "Toggle workspace sidebar",
+        group="core",
+        tui_only=True,
+        subcommands=("open", "close"),
     ),
     "quit": CommandEntry(
         "/quit",

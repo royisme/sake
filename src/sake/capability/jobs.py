@@ -6,7 +6,7 @@ import asyncio
 import os
 import signal
 import uuid
-from asyncio.subprocess import PIPE, STDOUT
+from asyncio.subprocess import DEVNULL, PIPE, STDOUT
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -15,6 +15,11 @@ from enum import StrEnum
 from pathlib import Path
 
 from pydantic import BaseModel
+
+from sake.agent.runtime.spill import artifacts_root
+from sake.capability.tools.shell import resolve_shell
+
+DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024
 
 
 class JobLimitError(Exception):
@@ -62,12 +67,16 @@ class OutputRing:
         active_limit: int = 256 * 1024,
         finished_limit: int = 16 * 1024,
         spill_path: Path | None = None,
+        max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
     ) -> None:
-        if min(active_limit, finished_limit) < 1:
+        if min(active_limit, finished_limit, max_log_bytes) < 1:
             raise ValueError("ring limits must be >= 1")
         self.limit, self._finished_limit = active_limit, finished_limit
         self._spill_file = spill_path
         self.spill_path = str(spill_path) if spill_path else None
+        self._max_log_bytes = max_log_bytes
+        self._spill_bytes = 0
+        self._spill_closed = False
         self._buf, self._lock = bytearray(), asyncio.Lock()
         self.total_bytes = self.start_offset = self.model_cursor = 0
 
@@ -78,11 +87,27 @@ class OutputRing:
             self.total_bytes += len(data)
             self._buf.extend(data[-self.limit :] if len(data) > self.limit else data)
             self._trim()
-            if self._spill_file is not None:
-                try:
-                    await asyncio.to_thread(_append_spill, self._spill_file, data)
-                except OSError:
-                    self._spill_file = self.spill_path = None
+            await self._append_to_spill(data)
+
+    async def _append_to_spill(self, data: bytes) -> None:
+        if self._spill_file is None or self._spill_closed:
+            return
+        remaining = self._max_log_bytes - self._spill_bytes
+        chunk = data[:remaining] if len(data) > remaining else data
+        reached_cap = len(data) > remaining
+        notice = (
+            f"\n[log truncated at {self._max_log_bytes} bytes]\n".encode()
+            if reached_cap
+            else b""
+        )
+        if reached_cap:
+            self._spill_closed = True
+        try:
+            await asyncio.to_thread(_append_spill, self._spill_file, chunk + notice)
+        except OSError:
+            self._spill_file = self.spill_path = None
+            return
+        self._spill_bytes += len(chunk)
 
     def shrink(self) -> None:
         self.limit = min(self.limit, self._finished_limit)
@@ -142,12 +167,22 @@ class LocalJobManager:
         max_concurrent_per_owner: int = 10,
         active_ring_bytes: int = 256 * 1024,
         finished_ring_bytes: int = 16 * 1024,
+        max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
     ) -> None:
-        if min(max_concurrent_per_owner, active_ring_bytes, finished_ring_bytes) < 1:
+        if (
+            min(
+                max_concurrent_per_owner,
+                active_ring_bytes,
+                finished_ring_bytes,
+                max_log_bytes,
+            )
+            < 1
+        ):
             raise ValueError("concurrency and ring byte limits must be >= 1")
         self._workspace = Path(workspace).resolve()
         self._max_concurrent = max_concurrent_per_owner
         self._ring_limits = (active_ring_bytes, finished_ring_bytes)
+        self._max_log_bytes = max_log_bytes
         self._jobs: dict[str, _Job] = {}
         self._starting: dict[str, int] = {}
         self._listeners: list[Callable[[], None]] = []
@@ -193,20 +228,25 @@ class LocalJobManager:
             raise ValueError("command must not be blank")
         self._check_quota(owner_id)
         job_id = f"job-{uuid.uuid4().hex[:12]}"
-        spill = self._workspace / ".sake/artifacts/jobs" / f"{job_id}.log"
+        spill = artifacts_root(self._workspace) / "jobs" / f"{job_id}.log"
         self._starting[owner_id] = self._starting.get(owner_id, 0) + 1
         try:
             proc = await asyncio.create_subprocess_exec(
-                "/bin/sh",
+                resolve_shell(),
                 "-c",
                 command,
                 cwd=str(self._workspace / cwd if cwd else self._workspace),
                 env=None if env is None else {**os.environ, **env},
+                stdin=DEVNULL,
                 stdout=PIPE,
                 stderr=STDOUT,
                 start_new_session=True,
             )
-            ring = OutputRing(*self._ring_limits, spill_path=spill)
+            ring = OutputRing(
+                *self._ring_limits,
+                spill_path=spill,
+                max_log_bytes=self._max_log_bytes,
+            )
             info = JobSummary(
                 job_id=job_id,
                 owner_id=owner_id,
@@ -234,8 +274,10 @@ class LocalJobManager:
         """Adopt an already-running subprocess detached from a foreground tool."""
         self._check_quota(owner_id)
         job_id = f"job-{uuid.uuid4().hex[:12]}"
-        spill = self._workspace / ".sake/artifacts/jobs" / f"{job_id}.log"
-        ring = OutputRing(*self._ring_limits, spill_path=spill)
+        spill = artifacts_root(self._workspace) / "jobs" / f"{job_id}.log"
+        ring = OutputRing(
+            *self._ring_limits, spill_path=spill, max_log_bytes=self._max_log_bytes
+        )
         if initial_output:
             await ring.append(initial_output)
         info = JobSummary(

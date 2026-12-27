@@ -16,6 +16,20 @@ class GoalOutcome(StrEnum):
 
 
 @dataclass
+class MidTurnState:
+    """Mid-turn compaction bookkeeping for one user submission.
+
+    ``step`` counts provider steps across loop re-runs: the loop's own turn restarts
+    at 1 when the overflow ladder re-runs it.
+    """
+
+    off: bool = False
+    step: int = 0
+    last_compact_step: int | None = None
+    rapid_refills: int = 0
+
+
+@dataclass
 class RunState:
     """Turn-scoped mutable flags the flow modules read and write.
 
@@ -30,3 +44,5 @@ class RunState:
     compose_active: bool = False
     goal_outcome: GoalOutcome | None = None
     side_query_ledger: SideQueryLedger = field(default_factory=SideQueryLedger)
+    mid_turn: MidTurnState = field(default_factory=MidTurnState)
+    skip_idle_compact: bool = False

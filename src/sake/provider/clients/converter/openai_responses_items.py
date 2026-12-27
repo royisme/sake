@@ -142,8 +142,9 @@ def completion_response_from_responses(
 
     finish_reason = FinishReason.TOOL_CALLS if tool_calls else FinishReason.STOP
     status = get_response_field(response, "status")
+    finish_reason_detail = None
     if status == "incomplete":
-        finish_reason = FinishReason.LENGTH
+        finish_reason, finish_reason_detail = incomplete_finish(response)
     elif status in {"failed", "cancelled"}:
         finish_reason = FinishReason.ERROR
 
@@ -155,9 +156,28 @@ def completion_response_from_responses(
         tool_calls=tool_calls or None,
     )
     return CompletionResponse(
-        choices=[Choice(finish_reason=finish_reason, message=message)],
+        choices=[
+            Choice(
+                finish_reason=finish_reason,
+                finish_reason_detail=finish_reason_detail,
+                message=message,
+            )
+        ],
         usage=_completion_usage(get_response_field(response, "usage")),
+        served_model=get_response_field(response, "model") or None,
     )
+
+
+def incomplete_finish(response: Any) -> tuple[FinishReason, str]:
+    """Normalize an incomplete finish and retain its provider reason."""
+    detail = get_response_field(
+        get_response_field(response, "incomplete_details"), "reason"
+    )
+    if detail == "max_output_tokens":
+        return FinishReason.LENGTH, detail
+    if detail == "content_filter":
+        return FinishReason.CONTENT_FILTER, detail
+    return FinishReason.ERROR, detail or "incomplete"
 
 
 def stream_partial_message(
@@ -190,6 +210,7 @@ def completion_response_from_stream_parts(
     tool_call_acc: ToolCallAccumulator,
     *,
     tool_type_function: str,
+    served_model: str | None = None,
 ) -> CompletionResponse:
     """Build a final response when a stream closes without response.completed."""
     message = stream_partial_message(
@@ -200,7 +221,8 @@ def completion_response_from_stream_parts(
     )
     finish_reason = FinishReason.TOOL_CALLS if message.tool_calls else FinishReason.STOP
     return CompletionResponse(
-        choices=[Choice(finish_reason=finish_reason, message=message)]
+        choices=[Choice(finish_reason=finish_reason, message=message)],
+        served_model=served_model or None,
     )
 
 
@@ -225,6 +247,9 @@ def _completion_usage(usage: Any) -> CompletionUsage | None:
         prompt_tokens_details=(
             PromptTokensDetails(
                 cached_tokens=get_response_field(input_details, "cached_tokens"),
+                cache_write_tokens=get_response_field(
+                    input_details, "cache_write_tokens"
+                ),
             )
             if input_details is not None
             else None

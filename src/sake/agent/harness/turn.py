@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Generic, TypeVar
 
+from sake.agent.harness.queues import BusyMode
 from sake.agent.harness.session import AgentSession
 from sake.agent.runtime.stream import StreamSink
 from sake.provider.types import ImageAttachment
@@ -81,6 +82,8 @@ class TurnManager(Generic[T]):
         images: Sequence[ImageAttachment] | None = None,
         on_turn: Callable[[TurnAdmission], Awaitable[T]],
         stream_sink: StreamSink | None = None,
+        busy_mode: BusyMode | None = None,
+        wait_when_busy: bool = False,
     ) -> T:
         """Admit ``text``/``images``, then run the front-end ``on_turn`` body.
 
@@ -88,10 +91,15 @@ class TurnManager(Generic[T]):
         attached for the turn). Busy → route onto the session's
         steer/follow-up queue and call ``on_turn`` with the non-PROCESS
         admission so the front-end can acknowledge without starting a second
-        loop.
+        loop, unless ``wait_when_busy`` is True (wait for the lock and run as
+        an independent ``PROCESS`` turn). ``busy_mode`` overrides
+        ``steer_when_busy`` for this submission.
         """
-        if self._lock.locked():
-            if self.steer_when_busy:
+        if not wait_when_busy and self._lock.locked():
+            use_steer = (
+                busy_mode == "steer" if busy_mode is not None else self.steer_when_busy
+            )
+            if use_steer:
                 if images:
                     self.session.steer(text, images=images)
                 else:

@@ -31,15 +31,19 @@ async def test_turn_does_not_shift_slot_or_transcript_viewport(
         slot = pilot.app.query_one("#turn-status")
         transcript = pilot.app.query_one("#transcript", VerticalScroll)
         before = (slot.size.height, transcript.size.height)
-        assert slot.display is True
+        assert slot.display is False
+        assert slot.size.height == 0
 
         await pilot.app._mount_spinner()
         await pilot.pause()
-        assert (slot.size.height, transcript.size.height) == before
+        assert slot.display is True
+        assert slot.size.height == 1
+        assert transcript.size.height == before[1] - 1
 
         pilot.app._stop_spinner()
         await pilot.pause()
         assert (slot.size.height, transcript.size.height) == before
+        assert slot.display is False
         assert not slot.children
 
         await pilot.app.submit_text("hello")
@@ -108,5 +112,8 @@ async def test_turn_end_settles_chrome_and_keeps_sidebar_on_demand(
         assert sidebar.display is False
 
         await pilot.app.submit_text("/task add wire the feature")
+        await pilot.pause()
+        assert sidebar.display is False
+        await pilot.press("f2")
         await pilot.pause()
         assert sidebar.display is True

@@ -9,8 +9,9 @@ lightweight toast). Killing a worker fails closed its queued approvals.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sake.swarm.notifications import NotificationKind, SwarmNotification
 from sake.swarm.service import SwarmService
@@ -25,6 +26,7 @@ class SwarmViewAdapter:
     def __init__(self, app: SakeApp) -> None:
         self._app = app
         self._attached: set[int] = set()
+        self._services: list[SwarmService] = []
         self._unsubscribe: list[Callable[[], None]] = []
 
     def sync(self) -> None:
@@ -35,15 +37,35 @@ class SwarmViewAdapter:
         for service in getattr(host, "services", ()):
             if isinstance(service, SwarmService) and id(service) not in self._attached:
                 self._attached.add(id(service))
+                self._services.append(service)
                 self._unsubscribe.append(
                     service.notifier.subscribe(self._on_notification)
                 )
+                service.state_change_sink = self._on_state_change
+
+    def _on_state_change(self, _member: Any) -> None:
+        app = self._app
+
+        def refresh() -> None:
+            from sake.app.tui import ui_sync
+
+            controller = getattr(app, "controller", None)
+            if controller is not None:
+                controller._refresh_task_tree()
+                ui_sync.sync_chrome(controller)
+
+        with contextlib.suppress(Exception):
+            app.call_after_refresh(refresh)
 
     def close(self) -> None:
         """Unsubscribe from every service and drop all adapter state."""
         for unsubscribe in self._unsubscribe:
             unsubscribe()
         self._unsubscribe.clear()
+        for service in self._services:
+            if service.state_change_sink == self._on_state_change:
+                service.state_change_sink = None
+        self._services.clear()
         self._attached.clear()
 
     async def _on_notification(self, notification: SwarmNotification) -> None:

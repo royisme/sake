@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -88,6 +90,8 @@ for line in sys.stdin:
     if method == "notifications/initialized":
         continue
     if method == "initialize":
+        if mode == "slow_initialize":
+            time.sleep(1.2)
         result = {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {}}
     elif method == "tools/list":
         result = {"tools": TOOLS}
@@ -111,6 +115,103 @@ for line in sys.stdin:
         result = {}
     send({"jsonrpc": "2.0", "id": message["id"], "result": result})
 """
+
+THREADED_MCP_SERVER = """
+import json
+import sys
+import threading
+import time
+
+log = sys.argv[1]
+lock = threading.Lock()
+
+
+def record(entry):
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(entry + "\\n")
+
+
+def send(message):
+    with lock:
+        sys.stdout.write(json.dumps(message) + "\\n")
+        sys.stdout.flush()
+
+
+def text_result(text):
+    return {"content": [{"type": "text", "text": text}]}
+
+
+def reply(message, result):
+    send({"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+
+def handle_call(message):
+    params = message.get("params") or {}
+    name = params.get("name")
+    if name == "slow":
+        time.sleep(1.0)
+        reply(message, text_result("late"))
+        record("late-reply")
+        return
+    if name == "progressing":
+        token = (params.get("_meta") or {}).get("progressToken")
+        record(f"token {token}")
+        for step in (1, 2, 3):
+            time.sleep(0.15)
+            send({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {"progressToken": token, "progress": step},
+            })
+        reply(message, text_result("progressed"))
+        return
+    text = str((params.get("arguments") or {}).get("text", ""))
+    reply(message, text_result(text))
+
+
+TOOLS = [
+    {"name": "echo", "inputSchema": {}},
+    {"name": "slow", "inputSchema": {}},
+    {"name": "progressing", "inputSchema": {}},
+]
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get("method")
+    if method == "notifications/cancelled":
+        params = message.get("params") or {}
+        record(f"cancelled {params.get('requestId')} {params.get('reason')}")
+        continue
+    if "id" not in message:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": "2024-11-05", "capabilities": {}}
+        reply(message, result)
+    elif method == "tools/list":
+        reply(message, {"tools": TOOLS})
+    elif method == "tools/call":
+        threading.Thread(target=handle_call, args=(message,), daemon=True).start()
+"""
+
+
+def threaded_client(tmp_path: Path) -> tuple[McpStdioClient, Path]:
+    script = fake_server(tmp_path, THREADED_MCP_SERVER, "threaded_server.py")
+    log = tmp_path / "server.log"
+    config = McpServerConfig(
+        name="alpha",
+        command=sys.executable,
+        args=(str(script), str(log)),
+        timeout_seconds=0.3,
+    )
+    return McpStdioClient(config), log
+
+
+async def wait_for_log(log: Path, needle: str) -> str:
+    for _ in range(100):
+        if log.exists() and needle in log.read_text(encoding="utf-8"):
+            return log.read_text(encoding="utf-8")
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"{needle!r} never appeared in {log}")
+
 
 FAKE_LSP_SERVER = """
 import json
@@ -227,6 +328,7 @@ def mcp_config(
     marker: Path | None = None,
     mode: str | None = None,
     timeout_seconds: float = 30.0,
+    startup_timeout_seconds: float | None = None,
     token: str | None = "${credential:token}",
 ) -> McpServerConfig:
     args = [str(script)]
@@ -242,6 +344,7 @@ def mcp_config(
         env=env,
         loading=loading,
         timeout_seconds=timeout_seconds,
+        startup_timeout_seconds=startup_timeout_seconds,
     )
 
 
@@ -283,6 +386,31 @@ def test_scrub_resolved_secrets_redacts_longest_first_and_ignores_empty() -> Non
 
 def test_registered_tool_name_sanitizes_and_prefixes() -> None:
     assert registered_tool_name("my server!", "do/thing") == "mcp__my_server___do_thing"
+
+
+def test_registered_tool_name_hashes_full_names_with_the_same_truncated_prefix() -> (
+    None
+):
+    tool = "x" * 100
+    name = registered_tool_name("server", tool)
+    assert re.fullmatch(r"mcp__server__x{42}_[0-9a-f]{8}", name)
+    assert len(name) == 64
+    assert registered_tool_name("server", tool) == name
+    assert registered_tool_name("server", tool + "y") != name
+    assert registered_tool_name("server", tool + "/") != registered_tool_name(
+        "server", tool + "?"
+    )
+
+
+def test_lazy_mcp_names_remain_bounded_when_sanitized_names_collide() -> None:
+    prefix = "x" * 48
+    manager = McpManager()
+    names = manager.prepare_on_demand(
+        [McpServerConfig(name=prefix + char, command="fake") for char in "/?"]
+    )
+
+    assert len(names) == len(set(names)) == 4
+    assert max(map(len, names)) == 64
 
 
 async def test_reconcile_registers_eager_and_keeps_on_demand_dark(
@@ -458,7 +586,7 @@ async def test_colliding_sanitized_names_are_disambiguated(tmp_path: Path) -> No
         await manager.close_all()
 
 
-async def test_client_timeout_kills_server_and_reports_late_answer(
+async def test_client_timeout_cancels_without_killing_server(
     tmp_path: Path,
 ) -> None:
     script = fake_server(tmp_path, FAKE_MCP_SERVER, "mcp_server.py")
@@ -468,8 +596,69 @@ async def test_client_timeout_kills_server_and_reports_late_answer(
     )
     try:
         await client.start()
-        with pytest.raises(McpClientError, match="timed out"):
+        with pytest.raises(McpClientError, match="timed out") as excinfo:
             await client.call_tool("slow", {})
+        assert "will restart on next use" not in str(excinfo.value)
+        assert client.connected
+    finally:
+        await client.close()
+
+
+async def test_client_timeout_leaves_concurrent_call_working(tmp_path: Path) -> None:
+    client, log = threaded_client(tmp_path)
+    try:
+        await client.start()
+        slow = asyncio.create_task(client.call_tool("slow", {}))
+        echo = await client.call_tool("echo", {"text": "hi"})
+        assert echo.content == "hi"
+        with pytest.raises(McpClientError, match=r"tools/call timed out after 0\.3s"):
+            await slow
+        assert client.connected
+        entries = await wait_for_log(log, "cancelled")
+        cancelled = next(e for e in entries.splitlines() if e.startswith("cancelled"))
+        request_id = cancelled.split()[1]
+        assert request_id.isdigit() and "Request timed out" in cancelled
+        await wait_for_log(log, "late-reply")
+        assert (await client.call_tool("echo", {"text": "again"})).content == "again"
+        assert client.connected
+    finally:
+        await client.close()
+
+
+async def test_client_progress_notifications_extend_past_base_timeout(
+    tmp_path: Path,
+) -> None:
+    client, log = threaded_client(tmp_path)
+    try:
+        await client.start()
+        result = await client.call_tool("progressing", {})
+        assert result.content == "progressed"
+        assert client.connected
+        entries = await wait_for_log(log, "token")
+        token = next(
+            e.split()[1] for e in entries.splitlines() if e.startswith("token")
+        )
+        assert token.isdigit()
+    finally:
+        await client.close()
+
+
+async def test_client_startup_timeout_bounds_initialize_separately(
+    tmp_path: Path,
+) -> None:
+    script = fake_server(tmp_path, FAKE_MCP_SERVER, "mcp_server.py")
+    config = mcp_config(
+        script,
+        timeout_seconds=30.0,
+        startup_timeout_seconds=0.3,
+        mode="slow_initialize",
+    )
+    client = McpStdioClient(
+        config, resolver=EnvAndMappingCredentialResolver({"token": SECRET})
+    )
+    try:
+        with pytest.raises(McpClientError, match=r"initialize timed out after 0\.3s"):
+            await client.start()
         assert not client.connected
     finally:
         await client.close()

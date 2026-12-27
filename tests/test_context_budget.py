@@ -5,7 +5,9 @@ See docs/design/mimo-context-tasks-subagents.md §1.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -270,3 +272,82 @@ async def test_anchor_without_prior_entry_keeps_tail_out_of_sent_half() -> None:
     assert breakdown["user"] == estimate_text_tokens(tail, _FALLBACK_MODEL)
     assert breakdown["system"] == 50
     assert sum(breakdown.values()) == 50 + breakdown["user"]
+
+
+async def _anchored_tape() -> tuple[Any, InMemoryTape, Any]:
+    tape = InMemoryTape()
+    config = _config()
+    context_builder = ContextBuilder(config, tape, ToolRegistry())
+
+    class Runtime:
+        pass
+
+    runtime = Runtime()
+    runtime.config = config
+    runtime.tools = context_builder.tools
+    runtime.context_builder = context_builder
+    runtime.tape = tape
+    await context_builder.build()
+    tape.append_user("sent prompt")
+    tool = tape.append(
+        TapeEntryKind.TOOL_RESULT,
+        {"content": "x" * 4_000, "tool_name": "bash", "tool_call_id": "tc1"},
+    )
+    tape.append(
+        TapeEntryKind.ASSISTANT,
+        {"message": {"role": "assistant", "content": "reply"}},
+    )
+    usage = tape.append(
+        TapeEntryKind.USAGE,
+        {"usage": {"prompt_tokens": 777}, "model": _FALLBACK_MODEL},
+    )
+    context_builder.record_usage_attachments(usage.id)
+    return runtime, tape, tool
+
+
+@pytest.mark.asyncio
+async def test_anchor_predating_a_prune_falls_back_to_the_estimate() -> None:
+    runtime, tape, tool = await _anchored_tape()
+    assert sum(context_token_breakdown(runtime, _FALLBACK_MODEL).values()) > 777
+
+    tape.mark_pruned(tool.id + 1)
+    breakdown = context_token_breakdown(runtime, _FALLBACK_MODEL)
+
+    visible_tool = next(
+        e for e in tape.provider_entries() if e.kind == TapeEntryKind.TOOL_RESULT
+    )
+    assert breakdown["tool"] == estimate_text_tokens(
+        str(visible_tool.payload["content"]), _FALLBACK_MODEL
+    )
+    assert sum(breakdown.values()) < 777
+
+
+@pytest.mark.asyncio
+async def test_anchor_predating_a_compaction_falls_back_to_the_estimate() -> None:
+    runtime, tape, tool = await _anchored_tape()
+
+    tape.append_compaction(keep_from_id=tool.id - 1, summary="short")
+
+    breakdown = context_token_breakdown(runtime, _FALLBACK_MODEL)
+    assert breakdown["user"] == estimate_text_tokens("sent prompt", _FALLBACK_MODEL)
+
+
+@pytest.mark.asyncio
+async def test_anchor_newer_than_a_prune_is_still_used() -> None:
+    runtime, tape, tool = await _anchored_tape()
+    tape.mark_pruned(tool.id + 1)
+    tape.append_user("next prompt")
+    message = {"role": "assistant", "content": "second reply"}
+    tape.append(TapeEntryKind.ASSISTANT, {"message": message})
+    usage = tape.append(
+        TapeEntryKind.USAGE,
+        {"usage": {"prompt_tokens": 555}, "model": _FALLBACK_MODEL},
+    )
+    runtime.context_builder.record_usage_attachments(usage.id)
+
+    breakdown = context_token_breakdown(runtime, _FALLBACK_MODEL)
+
+    tail = estimate_text_tokens(
+        json.dumps(message, sort_keys=True, default=str), _FALLBACK_MODEL
+    )
+    assert sum(breakdown.values()) == 555 + tail

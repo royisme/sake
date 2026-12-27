@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
 
 from sake import auth
 from sake.agent.harness import AgentSession, AskUser, auto_deny
 from sake.agent.harness import memory_maintenance as _mm
+from sake.app.commands.add_dir import handle_add_dir
+from sake.app.commands.cache import cache_view
 from sake.app.commands.catalog import FrontendKind
 from sake.app.commands.compose import handle_compose
 from sake.app.commands.context import context_view
@@ -15,7 +16,6 @@ from sake.app.commands.dispatch import COMMANDS
 from sake.app.commands.effects import (
     ClearSessionEffect,
     ExpandToolEffect,
-    ForkSessionEffect,
     NewSessionEffect,
     OpenEditorEffect,
     OpenLoginWizardEffect,
@@ -28,6 +28,7 @@ from sake.app.commands.evolve import handle_evolve
 from sake.app.commands.export import export_markdown
 from sake.app.commands.feedback import handle_feedback, handle_stats
 from sake.app.commands.goal import handle_goal
+from sake.app.commands.handoff import handle_handoff
 from sake.app.commands.help_cmd import format_help
 from sake.app.commands.interactive_cmds import (
     handle_reasoning,
@@ -35,21 +36,30 @@ from sake.app.commands.interactive_cmds import (
     handle_skill,
 )
 from sake.app.commands.mcp_cmd import handle_mcp
+from sake.app.commands.mode_cmd import handle_mode
 from sake.app.commands.models_cmd import (
     available_models,
     handle_model,
     handle_models,
     pick_model_for_profile,
 )
+from sake.app.commands.modes import handle_codemode, handle_context_mode
 from sake.app.commands.picker import ChoicePicker
 from sake.app.commands.provider_cmd import handle_provider, handle_switch
 from sake.app.commands.roles_cmd import handle_roles
 from sake.app.commands.run import handle_run
+from sake.app.commands.session_cmds import (
+    handle_checkpoint,
+    handle_fork,
+    handle_rename,
+)
+from sake.app.commands.sidebar_cmd import handle_sidebar
 from sake.app.commands.subagent import handle_subagent
 from sake.app.commands.swarm import handle_swarm, swarm_gate
 from sake.app.commands.task import handle_task
 from sake.app.commands.types import CommandResult
 from sake.app.extensions.skills import find_skill, load_skill_prompt
+from sake.app.welcome import format_changelog_view
 from sake.provider.exceptions import LlmError
 from sake.session import SessionRecord
 
@@ -94,15 +104,17 @@ class SlashCommandRouter:
             )
         entry = COMMANDS.get(command)
         if entry is not None:
-            handler = getattr(self, entry.method)
-            return await handler(args)
+            return await getattr(self, entry.method)(args)
         template = self.runtime.commands.get(command)
         if template is not None:
             return CommandResult("", prompt=template.expand(args))
         return CommandResult(f"Unknown command: /{command}. Run /help.")
 
     async def _cmd_help(self, args: list[str]) -> CommandResult:
-        return CommandResult(self._help_text(args))
+        text = format_help(
+            args, frontend=self.frontend, custom_commands=self.runtime.commands
+        )
+        return CommandResult(text)
 
     async def _cmd_quit(self, _args: list[str]) -> CommandResult:
         return CommandResult("bye", should_quit=True)
@@ -128,6 +140,9 @@ class SlashCommandRouter:
             except ValueError:
                 return CommandResult("Usage: /expand [index]")
         return CommandResult("", effect=ExpandToolEffect(index=idx))
+
+    async def _cmd_sidebar(self, args: list[str]) -> CommandResult:
+        return handle_sidebar(self, args)
 
     async def _cmd_provider(self, args: list[str]) -> CommandResult:
         return await handle_provider(self, args)
@@ -268,22 +283,7 @@ class SlashCommandRouter:
         return CommandResult(f"Resumed session: {record.meta.id}")
 
     async def _cmd_checkpoint(self, args: list[str]) -> CommandResult:
-        label = args[0] if args else "checkpoint"
-        entry_id = (
-            self.runtime.session.tape.entries[-1].id
-            if self.runtime.session.tape.entries
-            else 0
-        )
-        self.runtime.session.tape.append_event(
-            "checkpoint",
-            {
-                "label": label,
-                "entry_id": entry_id,
-                "ts": datetime.now(UTC).isoformat(),
-            },
-        )
-        self.runtime.session.tape.append_label(label, entry_id)
-        return CommandResult(f"Checkpoint {label}: {entry_id}")
+        return handle_checkpoint(self, args)
 
     async def _cmd_rewind(self, args: list[str]) -> CommandResult:
         return await handle_rewind(self, args)
@@ -294,41 +294,19 @@ class SlashCommandRouter:
         return self.runtime.session.tape.resolve_label(value)
 
     async def _cmd_rename(self, args: list[str]) -> CommandResult:
-        title = " ".join(args).strip()
-        if len(title) >= 2 and title[0] == title[-1] and title[0] in {"'", '"'}:
-            title = title[1:-1].strip()
-        if not title:
-            return CommandResult("Usage: /rename <title>")
-        self.runtime.record.meta.title = title
-        self.runtime.record.meta.updated = datetime.now(UTC)
-        self.runtime.record.tape.rewrite()
-        return CommandResult(f"Renamed session to: {title}")
+        return handle_rename(self, args)
 
     async def _cmd_export(self, _args: list[str]) -> CommandResult:
         return CommandResult(export_markdown(self.runtime))
 
     async def _cmd_fork(self, _args: list[str]) -> CommandResult:
-        forked = self.runtime.session.tape.fork().entries
-        if not forked:
-            return CommandResult("Nothing to fork — the session is empty.")
-        if self._has_interactive_frontend():
-            return CommandResult("", effect=ForkSessionEffect())
-        if self.host is not None:
-            return self._apply_headless(CommandResult("", effect=ForkSessionEffect()))
-        old_title = self.runtime.record.meta.title or "session"
-        record = self.runtime.store.create(
-            cwd=self.runtime.workspace,
-            profile=self.runtime.profile,
-            model=self.runtime.model,
-            title=f"Fork of {old_title}",
-            entries=forked,
-        )
-        self.runtime.replace_record(record)
-        self.active_session_id = record.meta.id
-        return CommandResult(f"Forked into new session: {record.meta.id}")
+        return handle_fork(self)
 
-    async def _cmd_compact(self, _args: list[str]) -> CommandResult:
-        return CommandResult(await self.runtime.compact())
+    async def _cmd_compact(self, args: list[str]) -> CommandResult:
+        return CommandResult(await self.runtime.compact(focus=" ".join(args)))
+
+    async def _cmd_handoff(self, args: list[str]) -> CommandResult:
+        return await handle_handoff(self, args)
 
     async def _cmd_doctor(self, _args: list[str]) -> CommandResult:
         return CommandResult(self.runtime.doctor())
@@ -431,6 +409,12 @@ class SlashCommandRouter:
     async def _cmd_evolve(self, args: list[str]) -> CommandResult:
         return await handle_evolve(self, args)
 
+    async def _cmd_codemode(self, args: list[str]) -> CommandResult:
+        return await handle_codemode(self, args)
+
+    async def _cmd_context_mode(self, args: list[str]) -> CommandResult:
+        return await handle_context_mode(self, args)
+
     async def _cmd_swarm(self, args: list[str]) -> CommandResult:
         return await handle_swarm(self, args)
 
@@ -440,14 +424,16 @@ class SlashCommandRouter:
     async def _cmd_stats(self, args: list[str]) -> CommandResult:
         return await handle_stats(self, args)
 
-    async def _cmd_changelog(self, _args: list[str]) -> CommandResult:
-        from sake.app.welcome import format_changelog_view
+    async def _cmd_cache(self, args: list[str]) -> CommandResult:
+        if args not in ([], ["--all"]):
+            return CommandResult("Usage: /cache [--all]")
+        return CommandResult(cache_view(self.runtime, lifetime=bool(args)))
 
+    async def _cmd_changelog(self, _args: list[str]) -> CommandResult:
         return CommandResult(format_changelog_view())
 
-    def _help_text(self, args: list[str] | None = None) -> str:
-        return format_help(
-            args or [],
-            frontend=self.frontend,
-            custom_commands=self.runtime.commands,
-        )
+    async def _cmd_add_dir(self, args: list[str]) -> CommandResult:
+        return await handle_add_dir(self, args)
+
+    async def _cmd_mode(self, args: list[str]) -> CommandResult:
+        return await handle_mode(self, args)

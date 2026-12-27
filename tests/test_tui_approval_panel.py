@@ -128,12 +128,65 @@ async def test_press_a_resolves_always() -> None:
 
 
 @pytest.mark.asyncio
-async def test_press_a_falls_back_to_once_without_always() -> None:
+async def test_press_a_ignored_without_always() -> None:
     panel = ApprovalPanel()
     async with _ApprovalApp(panel).run_test() as pilot:
         task = await _ask(pilot, panel, _question(["once", "deny"]))
         await pilot.press("a")
+        await pilot.pause()
+        assert not task.done()
+        await pilot.press("y")
         assert await task == ("once", False)
+
+
+@pytest.mark.asyncio
+async def test_actions_hide_allow_session_without_always() -> None:
+    from textual.widgets import Static
+
+    panel = ApprovalPanel()
+    async with _ApprovalApp(panel).run_test() as pilot:
+        task = await _ask(pilot, panel, _question(["once", "deny"]))
+        actions = panel.query_one("#approval-actions", Static)
+        assert "Allow session" not in str(actions.content)
+        await pilot.press("n")
+        assert await task == ("deny", False)
+        task = await _ask(pilot, panel, _question(["once", "allow_session", "deny"]))
+        assert "Allow session" in str(actions.content)
+        await pilot.press("a")
+        assert await task == ("allow_session", False)
+
+
+@pytest.mark.asyncio
+async def test_long_detail_scrolls_with_page_down() -> None:
+    from textual.containers import VerticalScroll
+
+    panel = ApprovalPanel()
+    long_prompt = "Allow tool `run_code`?\n\n" + "\n".join(
+        f"line {i} " + "x" * 40 for i in range(60)
+    )
+    async with _ApprovalApp(panel).run_test(size=(60, 20)) as pilot:
+        task = await _ask(pilot, panel, _question(["once", "deny"], prompt=long_prompt))
+        detail = panel.query_one("#approval-detail", VerticalScroll)
+        await pilot.pause()
+        assert detail.max_scroll_y > 0
+        await pilot.press("pagedown")
+        await pilot.pause()
+        assert detail.scroll_offset.y > 0
+        await pilot.press("n")
+        assert await task == ("deny", False)
+
+
+def test_hints_for_state_hides_allow_session_when_absent() -> None:
+    from sake.app.tui.key_hints import hints_for_state
+
+    left_with, _ = hints_for_state("awaiting")
+    assert ("a", "Allow session") in [(h.key, h.label) for h in left_with]
+    left_without, _ = hints_for_state("awaiting", allow_session=False)
+    assert [(h.key, h.label) for h in left_without] == [
+        ("y", "Allow once"),
+        ("e", "Edit"),
+        ("n", "Deny"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -209,3 +262,27 @@ async def test_cancel_aborts_pending_approval() -> None:
         assert await task == ("deny", True)
         await pilot.pause()
         assert not panel.is_open
+
+
+@pytest.mark.asyncio
+async def test_run_scoped_option_is_labelled_allow_this_run() -> None:
+    from textual.widgets import Static
+
+    panel = ApprovalPanel()
+    async with _ApprovalApp(panel).run_test() as pilot:
+        task = await _ask(pilot, panel, _question(["once", "allow_run", "deny"]))
+        actions = str(panel.query_one("#approval-actions", Static).content)
+        assert "Allow this run" in actions
+        assert "Allow session" not in actions
+        await pilot.press("a")
+        assert await task == ("allow_run", False)
+
+
+def test_key_hint_bar_names_the_run_scope() -> None:
+    from sake.app.tui.key_hints import KeyHintBar
+
+    bar = KeyHintBar("awaiting")
+    bar.set_allow_session(True, label="Allow this run")
+    assert "Allow this run" in str(bar._applied_text)
+    bar.set_allow_session(True)
+    assert "Allow session" in str(bar._applied_text)

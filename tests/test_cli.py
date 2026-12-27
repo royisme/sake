@@ -196,3 +196,65 @@ def test_serve_telegram_without_token_fails(monkeypatch, tmp_path) -> None:
 
     assert result.exit_code != 0
     assert "telegram setup" in result.output
+
+
+def test_add_dir_does_not_leak_to_later_non_interactive_build(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
+    file = tmp_path / "outside.txt"
+    file.write_text("outside\n", encoding="utf-8")
+    from sake.app.build import build_app_runtime
+    from sake.session import FileTapeStore
+
+    runtime = build_app_runtime(
+        tmp_path,
+        store=FileTapeStore(tmp_path / "sessions"),
+        trusted=True,
+        interactive=True,
+        add_dirs=[file],
+    )
+    assert str(file.resolve()) in runtime.session.config.roots.describe()["read_only"]
+
+    headless = build_app_runtime(
+        tmp_path,
+        store=FileTapeStore(tmp_path / "sessions"),
+        trusted=True,
+        interactive=False,
+    )
+    assert headless.session.config.roots.read_grants == ()
+
+
+def test_inline_add_dir_options_are_forwarded(tmp_path, monkeypatch) -> None:
+    launched: dict[str, object] = {}
+
+    def fake_inline(**kwargs: object) -> None:
+        launched.update(kwargs)
+
+    monkeypatch.delenv("SAKE_UI", raising=False)
+    monkeypatch.setattr("sake.app.inline.run_inline_app", fake_inline)
+    p1, p2 = tmp_path / "one.txt", tmp_path / "two.txt"
+
+    result = runner.invoke(
+        app,
+        ["--inline", "--add-dir", str(p1), "--add-dir", str(p2)],
+    )
+
+    assert result.exit_code == 0
+    assert launched["add_dirs"] == (p1, p2)
+
+
+def test_tui_add_dir_option_is_forwarded(tmp_path, monkeypatch) -> None:
+    launched: dict[str, object] = {}
+
+    def fake_run(self) -> None:
+        launched["add_dirs"] = self._add_dirs
+
+    monkeypatch.delenv("SAKE_UI", raising=False)
+    monkeypatch.setattr("sake.cli.SakeApp.run", fake_run)
+    p1 = tmp_path / "one.txt"
+
+    result = runner.invoke(app, ["--add-dir", str(p1)])
+
+    assert result.exit_code == 0
+    assert launched["add_dirs"] == (p1,)

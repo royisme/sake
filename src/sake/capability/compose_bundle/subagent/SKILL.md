@@ -23,7 +23,7 @@ Don't dispatch for trivial work — you can read three files yourself faster tha
 skill name=compose:subagent
 ```
 
-Then use the `subagent` tool. The compose orchestrator's allowed agents are subagent-mode entries (primary agents like `compose` itself are excluded by C1's dispatcher guard).
+Then use the `subagent` tool. The compose orchestrator's allowed agents are subagent-mode entries (the dispatcher refuses primary agents such as `compose` itself).
 
 ## Briefing
 

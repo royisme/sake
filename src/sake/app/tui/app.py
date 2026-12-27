@@ -1,12 +1,13 @@
 """Thin Textual app shell for lifecycle, bindings, worker, and ask seam."""
 
 import contextlib
+from collections.abc import Sequence
 from dataclasses import replace as _dc_replace
 from pathlib import Path
 from typing import Any, ClassVar
 
 from textual import events, work
-from textual.app import App, ComposeResult
+from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
@@ -14,22 +15,33 @@ from textual.driver import Driver
 from textual.widgets import OptionList
 
 from sake.agent.harness import Question, TurnManager
+from sake.agent.harness.queues import BusyMode
 from sake.app.commands import SlashCommandRouter
 from sake.app.commands.picker import PickerRequest
 from sake.app.tui import chrome, command_flow, ui_sync
 from sake.app.tui.approval_panel import ApprovalPanel, is_approval_question
 from sake.app.tui.ask_queue import AskQueue, PickerInput, deny_default
 from sake.app.tui.blocks import WelcomeBox
+from sake.app.tui.crash_guard import CrashGuard
 from sake.app.tui.dock_picker import DockPicker
 from sake.app.tui.driver import resolve_tui_driver
-from sake.app.tui.osc_status import OscStatusReporter
+from sake.app.tui.focus_router import handle_key as _route_key
+from sake.app.tui.focus_router import has_blocking_overlay as _has_blocking_overlay
+from sake.app.tui.focus_router import on_screen_focused as _route_focused
+from sake.app.tui.focus_router import switch_pane_focus as _switch_pane_focus
+from sake.app.tui.focus_router import toggle_sidebar as _toggle_sidebar
+from sake.app.tui.osc_status import (
+    OscStatusReporter,
+    OscTitleReporter,
+    build_terminal_title,
+    clear_terminal_title,
+    emit_terminal_title,
+)
 from sake.app.tui.routes import Route, SessionRoute, navigate
 from sake.app.tui.session_bar import SessionBar
 from sake.app.tui.session_controller import SessionController
 from sake.app.tui.swarm_view import SwarmViewAdapter
-from sake.app.tui.theme import SAKE_DARK_THEME, build_textual_themes
-from sake.app.tui.tool_views import ToolCallView
-from sake.app.tui.turn_view import ActivityGroupView, ThinkingBlock
+from sake.app.tui.theme import DEFAULT_THEME, build_textual_themes
 from sake.app.tui.views import DockView, SidebarView
 from sake.app.tui.widgets import Composer, InlineRadioSelect
 from sake.host.context import current_session_id
@@ -39,7 +51,7 @@ from sake.provider.types import ImageAttachment
 from sake.session import FileTapeStore
 
 
-class SakeApp(App[None]):
+class SakeApp(CrashGuard):
     """Interactive terminal app for sake — a thin shell over SessionController."""
 
     CSS = chrome.APP_CSS
@@ -53,6 +65,9 @@ class SakeApp(App[None]):
         # turn (3-state machine in turns.action_ctrl_c). Quit is on Ctrl+D
         # below — the modern CLI convention (ESC interrupts, Ctrl+D quits).
         Binding("ctrl+c", "ctrl_c", "Interrupt / clear", show=False, priority=True),
+        Binding(
+            "ctrl+q", "queue_follow_up", "Queue follow-up", show=False, priority=True
+        ),
         Binding("ctrl+d", "ctrl_d", "Quit", show=False, priority=False),
         Binding("ctrl+t", "toggle_mode", "toggle focus mode", show=False),
         Binding(
@@ -74,6 +89,15 @@ class SakeApp(App[None]):
         ),
         Binding("alt+f", "fix_failed", "Fix failed turn", show=False, priority=True),
         Binding("f1", "show_shortcuts", "Show shortcuts", show=False, priority=True),
+        Binding("f2", "toggle_sidebar", "Workspace", show=False, priority=True),
+        Binding("f6", "switch_pane_focus", "Switch pane", show=False, priority=True),
+        Binding(
+            "shift+tab",
+            "cycle_permission_mode",
+            "Cycle permission mode",
+            show=False,
+            priority=True,
+        ),
         Binding("ctrl+p", "cycle_model", "Cycle model", show=False, priority=True),
         Binding("ctrl+l", "redraw", "Redraw screen", show=False, priority=True),
         # ponytail: terminal-style copy. Distinct from app-wide ctrl+c, so no
@@ -103,6 +127,7 @@ class SakeApp(App[None]):
         store: FileTapeStore | None = None,
         session_id: str | None = None,
         continue_latest: bool = False,
+        add_dirs: Sequence[Path] = (),
         provider: Any | None = None,
         trusted: bool | None = None,
         host: Any | None = None,
@@ -110,13 +135,15 @@ class SakeApp(App[None]):
         super().__init__()
         for theme in build_textual_themes():
             self.register_theme(theme)
-        self.theme = SAKE_DARK_THEME
+        self.theme = DEFAULT_THEME
         self._osc_status = OscStatusReporter()
+        self._osc_title = OscTitleReporter()
         self.runtime = runtime
         self.workspace = Path(workspace or Path.cwd())
         self.store = store
         self.session_id = session_id
         self.continue_latest = continue_latest
+        self._add_dirs = tuple(add_dirs)
         self.provider = provider
         self.trusted = trusted
         self.router: SlashCommandRouter | None = None
@@ -151,11 +178,11 @@ class SakeApp(App[None]):
         """Compose the app-mounted session regions."""
         yield SessionBar(id="session-bar")
         with Horizontal(id="body"):
-            with Vertical(id="main-col"):
+            with Vertical(id="main-col"):  # noqa: SIM117
                 with VerticalScroll(id="transcript", can_focus=False):
                     yield WelcomeBox("", id="welcome")
-                yield DockView(id="dock")
             yield SidebarView(id="sidebar")
+        yield DockView(id="dock")
 
     def _make_trust_widget(self, workspace: Path) -> InlineRadioSelect:
         """Build the inline trust prompt widget (used by SessionController)."""
@@ -174,24 +201,18 @@ class SakeApp(App[None]):
     @work
     async def on_mount(self) -> None:
         """Construct the session controller and build runtime state."""
-        self.controller = SessionController(self)
-        self.watch(self.screen, "focused", self._on_screen_focused, init=False)
+        self.controller = SessionController(self, add_dirs=self._add_dirs)
+        self.watch(
+            self.screen,
+            "focused",
+            lambda old, new: _route_focused(self, old, new),
+            init=False,
+        )
         navigate(self, SessionRoute(session_id=self.session_id))
+        emit_terminal_title(self, build_terminal_title(self.workspace.name))
         self._sync_responsive_widgets(self.size.width, self.size.height)
         await self.controller.mount()
         self._sync_swarm_views()
-
-    def _on_screen_focused(self, _old: Any, new: Any) -> None:
-        if new is not None or self.controller is None:
-            return
-        if self.screen is not self.screen_stack[0]:
-            return
-        if self.query("InlineRadioSelect"):
-            return
-        with contextlib.suppress(NoMatches):
-            dock = self.query_one("#dock", DockView)
-            if not dock.dock_picker.is_open and not dock.approval_panel.is_open:
-                self.call_after_refresh(dock.focus_input)
 
     def on_resize(self, event: events.Resize) -> None:
         """Adapt chrome for narrow terminals and clear stale viewport cells."""
@@ -230,8 +251,9 @@ class SakeApp(App[None]):
         """
         self._ask_queue.cancel_all()
         self._swarm_view.close()
+        clear_terminal_title(self)
         if self.controller is not None:
-            self.controller._detach_runtime()
+            await self.controller._detach_runtime()
         host = getattr(self, "host", None)
         if host is not None and self.host_tui_owned:
             await host.stop()
@@ -241,10 +263,16 @@ class SakeApp(App[None]):
         self,
         text: str,
         images: tuple[ImageAttachment, ...] = (),
+        busy_mode: BusyMode | None = None,
     ) -> None:
         """Worker: run one submission through the session controller."""
         if self.controller is not None:
-            await self.controller.submit_text(text, images=images)
+            if busy_mode is not None:
+                await self.controller.submit_text(
+                    text, images=images, busy_mode=busy_mode
+                )
+            else:
+                await self.controller.submit_text(text, images=images)
             self._sync_swarm_views()
 
     async def ask_user(self, question: Question) -> str:
@@ -310,36 +338,13 @@ class SakeApp(App[None]):
         self._swarm_view.sync()
 
     def on_key(self, event: events.Key) -> None:
-        """Route keys to fold navigation (transcript-mode) OR the slash dropdown."""
-        if self.controller is None:
-            return
-        c = self.controller
-        if c._transcript_mode:
-            if event.key in ("up", "down"):
-                event.stop()
-                ui_sync.move_block_focus(c, event.key)
-            elif event.key == "enter":
-                event.stop()
-                if isinstance(
-                    self.focused,
-                    (ToolCallView, ActivityGroupView, ThinkingBlock),
-                ):
-                    self.focused.toggle_expand()
-            elif event.key == "escape":
-                event.stop()
-                c._enter_composer_mode()
-            return
-        if not isinstance(self.focused, Composer):
-            failed = c._transcript.state_machine.state.value == "failed"
-            if event.key == "r" and failed:
-                event.stop()
-                self.run_worker(c.action_retry_failed())
-            elif event.key == "f" and failed:
-                event.stop()
-                self.run_worker(c.action_fix_failed())
-            elif event.character == "?":
-                event.stop()
-                self.run_worker(c.action_show_shortcuts())
+        _route_key(self, event)
+
+    def action_toggle_sidebar(self) -> None:
+        _toggle_sidebar(self)
+
+    def action_switch_pane_focus(self) -> None:
+        _switch_pane_focus(self)
 
     async def action_retry_failed(self) -> None:
         if self.controller is not None:
@@ -356,6 +361,20 @@ class SakeApp(App[None]):
     async def action_ctrl_c(self) -> None:
         if self.controller is not None:
             await self.controller.action_ctrl_c()
+
+    async def action_queue_follow_up(self) -> None:
+        if self.controller is None:
+            return
+        with contextlib.suppress(NoMatches):
+            dock = self.query_one("#dock", DockView)
+            if (
+                dock.dock_picker.is_open
+                or dock.approval_panel.is_open
+                or dock.slash_complete.display
+                or self.focused is not dock.composer
+            ):
+                return
+            dock.submit_composer(busy_mode="follow_up")
 
     async def action_ctrl_d(self) -> None:
         """Quit on Ctrl+D — the modern CLI convention (replaces Ctrl+C quits).
@@ -392,8 +411,31 @@ class SakeApp(App[None]):
         if self.controller is not None:
             command_flow.cycle_model(self.controller)
 
+    def action_cycle_permission_mode(self) -> None:
+        if self.controller is not None:
+            ui_sync.cycle_permission_mode_ui(self.controller)
+
+    def _has_blocking_overlay(self) -> bool:
+        return _has_blocking_overlay(self)
+
+    def _sidebar_has_focus(self) -> bool:
+        focused = self.focused
+        return focused is not None and any(
+            isinstance(widget, SidebarView) for widget in focused.ancestors_with_self
+        )
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        """Yield PageUp/PageDown to modals, option lists, and active dock overlays."""
+        """Yield PageUp/PageDown and shortcuts to modals and active dock overlays."""
+        if action in ("toggle_sidebar", "switch_pane_focus") and (
+            self._has_blocking_overlay() or isinstance(self.focused, OptionList)
+        ):
+            return False
+        if self._sidebar_has_focus() and action in (
+            "cycle_permission_mode",
+            "transcript_page_up",
+            "transcript_page_down",
+        ):
+            return False
         if action in ("transcript_page_up", "transcript_page_down"):
             if self.screen is not self.screen_stack[0]:
                 return False
@@ -403,6 +445,11 @@ class SakeApp(App[None]):
                 dock = self.query_one("#dock", DockView)
                 if dock.dock_picker.is_open or dock.approval_panel.is_open:
                     return False
+        if (
+            action in ("show_shortcuts", "cycle_permission_mode")
+            and self._has_blocking_overlay()
+        ):
+            return False
         return super().check_action(action, parameters)
 
     def action_transcript_page_up(self) -> None:

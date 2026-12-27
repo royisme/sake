@@ -1,6 +1,6 @@
 """Assistant stream rendering helpers for the TUI."""
 
-import asyncio
+import contextlib
 from typing import Any
 
 from textual.containers import Vertical
@@ -8,10 +8,12 @@ from textual.css.query import NoMatches
 from textual.widgets import Markdown
 
 from sake.agent.runtime.events import RuntimeEvent
+from sake.agent.runtime.surface import AUTO_INJECTED_SOURCES
 from sake.app.tui import ui_sync
 from sake.app.tui.attachments import format_user_transcript, parse_entry_images
 from sake.app.tui.motion import WaitLineData
 from sake.app.tui.render import message_view, role_tag
+from sake.app.tui.segment_stream import SegmentStream
 from sake.app.tui.turn_view import ThinkingBlock, TurnHeader
 from sake.app.tui.widgets import ActionSpinner, AssistantMessageView
 from sake.provider.types import StreamEvent
@@ -25,9 +27,13 @@ async def open_assistant_segment(app: Any) -> None:
         if getattr(transcript_view, "active_turn_header", None) is None:
             await transcript_view.append(role_tag("assistant"))
         app._turn_had_assistant = True
-    app._active_assistant = AssistantMessageView(classes="assistant")
-    await transcript_view.append(app._active_assistant)
-    app._active_stream = Markdown.get_stream(app._active_assistant)
+    assistant = AssistantMessageView(classes="assistant")
+    await transcript_view.append(assistant)
+    app._segment = SegmentStream(
+        Markdown.get_stream(assistant),
+        assistant,
+        owner=app,
+    )
     app._streamed_any = True
 
 
@@ -55,10 +61,16 @@ async def append_user_message(
     content: str,
     *,
     badge: str | None = None,
+    expected_runtime: Any = None,
 ) -> None:
     """Append a user message (or auto-injected nudge) at the transcript tail."""
     transcript_view = app._transcript
     await transcript_view.append(role_tag("user", badge=badge))
+    if (
+        expected_runtime is not None
+        and getattr(app, "runtime", None) is not expected_runtime
+    ):
+        return
     await transcript_view.append(message_view("user", content))
 
 
@@ -73,8 +85,45 @@ async def prepare_injected_user_turn(app: Any) -> None:
     app._turn_had_assistant = False
 
 
+def served_model_line(data: Any) -> str | None:
+    """Format the one-line served-model drift notice, or ``None`` if unusable."""
+    if not isinstance(data, dict):
+        return None
+    requested = data.get("requested_model")
+    served = data.get("served_model")
+    if not isinstance(requested, str) or not isinstance(served, str):
+        return None
+    if not requested or not served:
+        return None
+    line = f"model: requested={requested} served={served}"
+    previous = data.get("previous_served_model")
+    if isinstance(previous, str) and previous:
+        line += f" previous={previous}"
+    return line
+
+
 async def on_runtime_event(app: Any, event: RuntimeEvent) -> None:
-    """Handle runtime bus events for mid-run steering/follow-up/nudge injection."""
+    """Render provider notices and mid-run user messages."""
+    if event.type == "subagent.lifecycle":
+        app._refresh_task_tree()
+        from sake.app.tui.views.sidebar.state import schedule_data_refresh
+
+        with contextlib.suppress(Exception):
+            sidebar = app.query_one("#sidebar")
+            schedule_data_refresh(sidebar, force=True)
+        ui_sync.sync_chrome(app)
+        return
+    if event.type == "loop.provider_retry":
+        await app._stop_stream()
+        await finish_thinking_block(app)
+        _update_spinner(app, WaitLineData(primary="Retrying…", kind="model_wait"))
+        await append_message(app, "system", "Provider request failed. Retrying…")
+        return
+    if event.type == "provider.served_model":
+        line = served_model_line(event.data)
+        if line is not None:
+            await append_message(app, "system", line)
+        return
     if event.type != "steering.injected":
         return
     raw_count = event.data.get("count", 0)
@@ -85,7 +134,8 @@ async def on_runtime_event(app: Any, event: RuntimeEvent) -> None:
     )
     if count <= 0:
         return
-    tape = getattr(getattr(getattr(app, "runtime", None), "record", None), "tape", None)
+    runtime = getattr(app, "runtime", None)
+    tape = getattr(getattr(runtime, "record", None), "tape", None)
     if tape is None:
         return
     user_entries = [entry for entry in tape.lineage() if entry.kind_value == "user"][
@@ -94,31 +144,47 @@ async def on_runtime_event(app: Any, event: RuntimeEvent) -> None:
     if not user_entries:
         return
     await prepare_injected_user_turn(app)
+    if getattr(app, "runtime", None) is not runtime:
+        return
     dock = None
     try:
         dock = app._dock()
     except NoMatches:
         dock = None
-    is_auto = event.data.get("source") == "pre_stop"
+    is_auto = event.data.get("source") in AUTO_INJECTED_SOURCES
     badge = "auto" if is_auto else None
     for entry in user_entries:
+        if getattr(app, "runtime", None) is not runtime:
+            return
         raw_text = entry.payload.get("content")
         text = raw_text if isinstance(raw_text, str) else ""
         images = parse_entry_images(entry.payload)
         rendered = format_user_transcript(text, images)
         if dock is not None and not is_auto:
             dock.consume_pending(text, display_text=rendered)
-        await append_user_message(app, rendered, badge=badge)
-    if dock is not None and getattr(app, "runtime", None) is not None:
-        dock.sync_pending_from_runtime(app.runtime)
-    ui_sync.sync_chrome(app)
+        await append_user_message(app, rendered, badge=badge, expected_runtime=runtime)
+    if dock is not None and getattr(app, "runtime", None) is runtime:
+        dock.sync_pending_from_runtime(runtime)
+    if getattr(app, "runtime", None) is runtime:
+        ui_sync.sync_chrome(app)
 
 
 def _update_spinner(app: Any, data: WaitLineData) -> None:
     spinner = app._active_spinner
     if spinner is None:
         return
-    if spinner._data.primary == data.primary and spinner._data.kind == data.kind:
+    current = spinner._data
+    if data.right_summary is None and current.right_summary:
+        from dataclasses import replace as _replace
+
+        data = _replace(data, right_summary=current.right_summary)
+    if (
+        current.primary == data.primary
+        and current.kind == data.kind
+        and current.resolved_shinobi_state == data.resolved_shinobi_state
+        and current.token_in == data.token_in
+        and current.token_out == data.token_out
+    ):
         return
     spinner.update_data(data)
 
@@ -154,10 +220,20 @@ async def finish_thinking_block(app: Any) -> None:
     transcript_view.active_thinking = None
 
 
+async def _flush_reveal(app: Any) -> None:
+    segment = getattr(app, "_segment", None)
+    if segment is not None:
+        await segment.flush()
+
+
 async def on_stream_event(app: Any, event: StreamEvent, *, sync: bool = True) -> None:
     """Stream sink that keeps Markdown writes ordered and live status visible."""
     if event.type in ("thinking_start", "thinking_delta"):
         _update_spinner(app, WaitLineData(primary="Thinking…", kind="model_wait"))
+        if event.type == "thinking_start":
+            # Seal any in-flight text before the thinking block mounts, so
+            # interleaved thinking never appears above still-revealing text.
+            await _flush_reveal(app)
         transcript_view = app._transcript
         sm = transcript_view.state_machine
         sm.on_thinking(event.delta or "")
@@ -173,6 +249,7 @@ async def on_stream_event(app: Any, event: StreamEvent, *, sync: bool = True) ->
         return
     if event.type == "tool_call_start":
         _update_spinner(app, WaitLineData(primary="Preparing tools…", kind="tool_wait"))
+        await _flush_reveal(app)
         await finish_thinking_block(app)
         return
     if event.type == "done":
@@ -187,47 +264,33 @@ async def on_stream_event(app: Any, event: StreamEvent, *, sync: bool = True) ->
         _update_spinner(app, WaitLineData(primary="Writing…", kind="model_stream"))
         await finish_thinking_block(app)
         await app._stop_stream()
-        app._active_assistant = None
+        return
+    if event.type == "text_end":
+        await _flush_reveal(app)
         return
     if event.type == "text" and event.delta is not None:
         _update_spinner(app, WaitLineData(primary="Writing…", kind="model_stream"))
         await finish_thinking_block(app)
         if event.delta:
-            if app._active_stream is None:
+            if getattr(app, "_segment", None) is None:
                 transcript_view = getattr(app, "_transcript", None)
                 if transcript_view is not None:
                     transcript_view.active_activity_group = None
                 await app._open_assistant_segment()
-            if app._active_stream is not None:
-                await app._active_stream.write(event.delta)
-        elif app._active_stream is not None:
-            await app._active_stream.write(event.delta)
+            segment = getattr(app, "_segment", None)
+            if segment is not None:
+                if segment.paced:
+                    segment.feed(event.delta)
+                else:
+                    await segment.write(event.delta)
     # Do not also handle "text_delta"; converters dual-emit it with "text".
 
 
 async def stop_stream(app: Any) -> None:
     """Flush and close the active Markdown stream."""
-    stream = app._active_stream
-    assistant = app._active_assistant
-    try:
-        if stream is not None:
-            try:
-                await stream.stop()
-            except asyncio.CancelledError:
-                current = asyncio.current_task()
-                if current is not None and current.cancelling():
-                    raise
-                # Textual 8.2.8 MarkdownStream.stop() cancels an unstarted
-                # _task before its try/except block, raising CancelledError.
-                pending = getattr(stream, "_pending", None)
-                if pending and assistant is not None:
-                    text = "".join(pending)
-                    pending.clear()
-                    if text:
-                        await assistant.append(text)
-    finally:
-        app._active_stream = None
-        app._active_assistant = None
+    segment = getattr(app, "_segment", None)
+    if segment is not None:
+        await segment.aclose()
 
 
 def _turn_status_slot(app: Any) -> Vertical | None:
@@ -243,8 +306,10 @@ async def mount_spinner(app: Any) -> None:
     spinner = ActionSpinner()
     app._active_spinner = spinner
     if slot is not None:
+        slot.display = True
         await slot.remove_children()
         await slot.mount(spinner)
+        slot.display = True
         return
     await app._transcript.append(spinner)
 
@@ -257,3 +322,63 @@ def stop_spinner(app: Any) -> None:
     slot = _turn_status_slot(app)
     if slot is not None:
         slot.remove_children()
+        slot.display = False
+
+
+async def show_transient(
+    app: Any, data: WaitLineData, *, duration_s: float = 2.0
+) -> None:
+    """Show a short-lived result in the turn-status slot, then yield it."""
+    if app._active_spinner is None:
+        try:
+            await mount_spinner(app)
+        except (NoMatches, RuntimeError, AttributeError, LookupError):
+            return
+    spinner = app._active_spinner
+    if spinner is None:
+        return
+    slot = _turn_status_slot(app)
+    if slot is not None:
+        slot.display = True
+    spinner.play_transient(data, duration_s=duration_s)
+
+
+def interrupt_spinner(app: Any) -> None:
+    spinner = getattr(app, "_active_spinner", None)
+    if spinner is None:
+        return
+    slot = _turn_status_slot(app)
+    if slot is not None:
+        slot.display = True
+    spinner.interrupt()
+
+
+def fail_spinner(app: Any, detail: str | None) -> None:
+    spinner = getattr(app, "_active_spinner", None)
+    if spinner is None:
+        return
+    slot = _turn_status_slot(app)
+    if slot is not None:
+        slot.display = True
+    short = " ".join(str(detail or "").split())[:80] or None
+    spinner.fail(short)
+
+
+async def show_success_transient(app: Any, done: int, total: int) -> None:
+    """Show the all-tasks-done result briefly before yielding the slot."""
+    data = WaitLineData(
+        primary=f"{done}/{total} tasks completed",
+        kind="success",
+        shinobi_state="success",
+    )
+    await show_transient(app, data, duration_s=2.0)
+
+
+async def show_rollback_transient(app: Any, label: str = "Rewound") -> None:
+    """Show the rollback result briefly before yielding the slot."""
+    data = WaitLineData(
+        primary=label,
+        kind="success",
+        shinobi_state="rollback",
+    )
+    await show_transient(app, data, duration_s=2.0)

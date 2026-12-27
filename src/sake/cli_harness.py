@@ -12,6 +12,7 @@ import typer
 
 from sake import config
 from sake.agent.memory.store import FileMemoryStore
+from sake.cli_exec import register_exec_cli
 from sake.eval import FileFeedbackStore, ReplayReport, run_replay_file
 from sake.evolve import (
     CandidateError,
@@ -54,6 +55,7 @@ def register_harness_cli(app: typer.Typer) -> None:
     """Register the ``eval`` and ``evolve`` sub-apps on the main Typer app."""
     app.add_typer(eval_app, name="eval")
     app.add_typer(evolve_app, name="evolve")
+    register_exec_cli(app)
 
 
 def _emit(payload: Any, as_json: bool, text: str) -> None:

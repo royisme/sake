@@ -8,14 +8,23 @@ text generator; this script owns validation, file mutation, and ``git add``.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import re
 import shutil
 import subprocess
 import sys
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 
-MAX_DIFF_CHARS = 24_000
-DEFAULT_MODEL = "Gemini 4 Hydrogen (Low)"
+MAX_CONTEXT_CHARS = 24_000
+MAX_COMMITS_CHARS = 4_000
+MAX_STAT_CHARS = 6_000
+MIN_FILE_SHARE = 400
+DEFAULT_MODEL = "Gemini Hydrogen (Low)"
 DEFAULT_TIMEOUT = "45s"
+DEFAULT_MAX_BULLETS = {"staged": 3, "branch": 8}
 
 
 def _run(
@@ -35,37 +44,67 @@ def _repo_root() -> Path:
     return Path(result.stdout.strip())
 
 
+PATHSPEC = ("--", ".", ":(exclude)changelog.md")
+
+
+def _range_args(source: str, base: str) -> list[str]:
+    return ["--cached"] if source == "staged" else [f"{base}...HEAD"]
+
+
 def _diff(root: Path, source: str, base: str) -> str:
-    if source == "staged":
-        args = [
-            "git",
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--",
-            ".",
-            ":(exclude)changelog.md",
-        ]
-    else:
-        args = [
-            "git",
-            "diff",
-            "--no-ext-diff",
-            f"{base}...HEAD",
-            "--",
-            ".",
-            ":(exclude)changelog.md",
-        ]
+    args = ["git", "diff", "--no-ext-diff", *_range_args(source, base), *PATHSPEC]
     return _run(args, cwd=root).stdout
 
 
-def _prompt(diff: str) -> str:
-    clipped = diff[:MAX_DIFF_CHARS]
-    suffix = "\n\n[diff truncated]\n" if len(diff) > MAX_DIFF_CHARS else ""
-    return f"""Write changelog bullets for this git diff.
+def _clip(text: str, limit: int, marker: str) -> str:
+    if len(text) <= limit:
+        return text
+    suffix = f"\n[{marker} truncated]\n"
+    return text[: max(limit - len(suffix), 0)].rstrip() + suffix
+
+
+def _sample_diff(diff: str, budget: int) -> str:
+    """Give every file an equal share so late files are never dropped whole."""
+    if len(diff) <= budget:
+        return diff
+    files = [part for part in re.split(r"(?=^diff --git )", diff, flags=re.M) if part]
+    share = max(budget // len(files), MIN_FILE_SHARE)
+    parts: list[str] = []
+    used = 0
+    for index, file_diff in enumerate(files):
+        chunk = _clip(file_diff, share, "file diff")
+        if used + len(chunk) > budget:
+            parts.append(f"[{len(files) - index} more files omitted]\n")
+            break
+        parts.append(chunk)
+        used += len(chunk)
+    return "".join(parts)
+
+
+def _context(root: Path, source: str, base: str, diff: str) -> str:
+    sections: list[str] = []
+    if source == "branch":
+        log = _run(
+            ["git", "log", "--no-merges", "--format=- %s", f"{base}..HEAD", *PATHSPEC],
+            cwd=root,
+        ).stdout
+        sections.append("Commits:\n" + _clip(log, MAX_COMMITS_CHARS, "commit list"))
+    stat = _run(
+        ["git", "diff", "--stat=200", *_range_args(source, base), *PATHSPEC],
+        cwd=root,
+    ).stdout
+    sections.append("Changed files:\n" + _clip(stat, MAX_STAT_CHARS, "file list"))
+    budget = MAX_CONTEXT_CHARS - sum(len(section) for section in sections)
+    sections.append("Git diff:\n" + _sample_diff(diff, max(budget, MIN_FILE_SHARE)))
+    return "\n\n".join(sections)
+
+
+def _prompt(context: str, max_bullets: int) -> str:
+    return f"""Write changelog bullets for this change.
 
 Rules:
-- Return only 1-3 markdown bullet lines.
+- Return only 1-{max_bullets} markdown bullet lines.
+- Cover every distinct user-visible change; group related edits into one line.
 - Write in English.
 - Each line must start with "- ".
 - Use terse imperative mood, like "Add", "Fix", "Update", "Remove".
@@ -73,29 +112,131 @@ Rules:
 - Do not mention tests, formatting, or changelog-only changes unless they are
   the main user-visible change.
 
-Git diff:
-{clipped}{suffix}"""
+{context}"""
 
 
-def _agy(prompt: str, *, model: str, timeout: str, root: Path) -> str:
+def _timeout_seconds(timeout: str) -> float | None:
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)(s|m)?", timeout.strip())
+    if match is None:
+        return None
+    value = float(match.group(1))
+    return value * 60 if match.group(2) == "m" else value
+
+
+def _agy_once(
+    prompt: str, *, model: str, timeout: str, root: Path
+) -> tuple[str, str | None]:
+    try:
+        result = subprocess.run(
+            [
+                "agy",
+                "--model",
+                model,
+                "--print-timeout",
+                timeout,
+                "--prompt",
+                prompt,
+            ],
+            cwd=root,
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=_timeout_seconds(timeout),
+        )
+    except subprocess.TimeoutExpired:
+        return "", f"agy timed out after {timeout}"
+    combined = f"{result.stdout}\n{result.stderr}".strip()
+    rate_limited = result.returncode != 0 and (
+        "429" in result.stderr or "rate limit" in result.stderr.lower()
+    )
+    if result.returncode != 0 or rate_limited:
+        detail = combined[-500:] or f"agy exited with code {result.returncode}"
+        return "", f"agy failed (exit {result.returncode}): {detail}"
+    return result.stdout, None
+
+
+def _git_dir(root: Path) -> Path:
+    result = _run(["git", "rev-parse", "--git-dir"], cwd=root)
+    git_dir = Path(result.stdout.strip())
+    return git_dir if git_dir.is_absolute() else root / git_dir
+
+
+def _pending_path(root: Path) -> Path:
+    return _git_dir(root) / "sake-pending-changelog.json"
+
+
+def _write_pending(root: Path, *, diff: str, reason: str, attempts: int) -> Path:
+    branch_result = _run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root, check=False
+    )
+    branch = branch_result.stdout.strip() or "unknown"
+    path = _pending_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "branch": branch,
+                "diff_hash": hashlib.sha256(diff.encode()).hexdigest(),
+                "timestamp": datetime.now(UTC).isoformat(),
+                "reason": reason,
+                "attempts": attempts,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _clear_pending(root: Path) -> None:
+    _pending_path(root).unlink(missing_ok=True)
+
+
+def _agy(
+    prompt: str,
+    *,
+    model: str,
+    timeout: str,
+    root: Path,
+    diff: str,
+    retries: int,
+    retry_delay: float,
+    max_bullets: int,
+) -> str:
     if shutil.which("agy") is None:
         sys.exit("agy not found on PATH")
-    result = _run(
-        [
-            "agy",
-            "--model",
-            model,
-            "--print-timeout",
-            timeout,
-            "--prompt",
-            prompt,
-        ],
-        cwd=root,
+    attempts = retries + 1
+    reason = "agy failed"
+    for attempt in range(attempts):
+        output, reason_or_none = _agy_once(
+            prompt, model=model, timeout=timeout, root=root
+        )
+        if reason_or_none is None:
+            if _bullets(output, max_bullets):
+                return output
+            reason_or_none = "agy returned no markdown bullets"
+        reason = reason_or_none
+        if attempt < attempts - 1:
+            delay = retry_delay * (2**attempt)
+            if delay > 0:
+                print(
+                    f"agy attempt {attempt + 1}/{attempts} failed ({reason}); "
+                    f"retrying in {delay:g}s...",
+                    file=sys.stderr,
+                )
+                time.sleep(delay)
+    pending = _write_pending(root, diff=diff, reason=reason, attempts=attempts)
+    print(
+        f"update-changelog failed after {attempts} attempt(s): {reason}\n"
+        f"Pending changelog summary written to {pending}; "
+        "rerun scripts/update-changelog to retry.",
+        file=sys.stderr,
     )
-    return result.stdout
+    raise SystemExit(1)
 
 
-def _bullets(text: str) -> list[str]:
+def _bullets(text: str, limit: int) -> list[str]:
     bullets: list[str] = []
     for raw in text.splitlines():
         line = raw.strip()
@@ -112,10 +253,8 @@ def _bullets(text: str) -> list[str]:
             line = line[:217].rstrip() + "..."
         if line not in bullets:
             bullets.append(line)
-        if len(bullets) == 3:
+        if len(bullets) == limit:
             break
-    if not bullets:
-        sys.exit("agy returned no markdown bullets; changelog.md was not changed")
     return bullets
 
 
@@ -178,18 +317,57 @@ def main() -> int:
         default=DEFAULT_TIMEOUT,
         help=f"agy print timeout. Default: {DEFAULT_TIMEOUT}",
     )
+    parser.add_argument(
+        "--max-bullets",
+        type=int,
+        default=None,
+        help="Maximum bullets to insert (default: 3 for staged, 8 for branch).",
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=2,
+        help="Retries after a failed agy call (default: 2, i.e. 3 attempts).",
+    )
+    parser.add_argument(
+        "--retry-delay",
+        type=float,
+        default=2.0,
+        help="Base retry delay in seconds, doubled each attempt (default: 2).",
+    )
     args = parser.parse_args()
+    if args.retries < 0:
+        parser.error("--retries must be >= 0")
+    if args.retry_delay < 0:
+        parser.error("--retry-delay must be >= 0")
+    max_bullets = (
+        args.max_bullets
+        if args.max_bullets is not None
+        else DEFAULT_MAX_BULLETS[args.source]
+    )
+    if max_bullets < 1:
+        parser.error("--max-bullets must be >= 1")
 
     root = _repo_root()
     diff = _diff(root, args.source, args.base)
     if not diff.strip():
         sys.exit(f"No {args.source} changes to summarize.")
 
-    output = _agy(_prompt(diff), model=args.model, timeout=args.timeout, root=root)
-    bullets = _bullets(output)
+    output = _agy(
+        _prompt(_context(root, args.source, args.base, diff), max_bullets),
+        model=args.model,
+        timeout=args.timeout,
+        root=root,
+        diff=diff,
+        retries=args.retries,
+        retry_delay=args.retry_delay,
+        max_bullets=max_bullets,
+    )
+    bullets = _bullets(output, max_bullets)
     changelog = root / "changelog.md"
     _insert(changelog, bullets)
     _run(["git", "add", "changelog.md"], cwd=root)
+    _clear_pending(root)
     print("\n".join(bullets))
     return 0
 

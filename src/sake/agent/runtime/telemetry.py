@@ -7,14 +7,14 @@ import json
 import time
 from collections.abc import Callable, Mapping
 from typing import Any, cast
-from weakref import WeakKeyDictionary
 
 from sake.agent.runtime.engine import RuntimeSession
 from sake.agent.runtime.events import RuntimeEvent
 from sake.agent.runtime.tape import TapeEntry, TapeEntryKind
 from sake.agent.runtime.tool_events import ToolEvent
 from sake.provider import model_registry
-from sake.provider.types import CompletionResponse, StreamEvent
+from sake.provider.pricing import cache_write_rate
+from sake.provider.types import CompletionResponse, CompletionUsage, StreamEvent
 from sake.redact import (
     REDACTED as REDACTED,
 )
@@ -39,7 +39,7 @@ _OUTCOME = {
     "tool_error": "tool_error",
     "max_steps": "max_steps",
 }
-_ATTACHED: WeakKeyDictionary[RuntimeSession, TelemetryObserver] = WeakKeyDictionary()
+_OBSERVER_ATTR = "_sake_telemetry_observer"
 
 
 def estimate_call_cost(
@@ -48,6 +48,7 @@ def estimate_call_cost(
     cached_tokens: int,
     completion_tokens: int,
     explicit_cost: float | None = None,
+    cache_write_tokens: int = 0,
 ) -> float:
     """Return the USD cost of one completion, or ``0.0`` when unpriced."""
     if explicit_cost is not None:
@@ -56,7 +57,8 @@ def estimate_call_cost(
     if info.input_cost_per_token is None and info.output_cost_per_token is None:
         return 0.0
     cached = min(max(cached_tokens, 0), max(prompt_tokens, 0))
-    uncached = max(0, prompt_tokens - cached)
+    write = min(max(cache_write_tokens, 0), max(0, prompt_tokens - cached))
+    uncached = max(0, prompt_tokens - cached - write)
     in_price = info.input_cost_per_token or 0.0
     cache_price = (
         info.cache_read_input_token_cost
@@ -66,9 +68,22 @@ def estimate_call_cost(
     out_price = info.output_cost_per_token or 0.0
     return float(
         uncached * in_price
+        + write * cache_write_rate(info, in_price)
         + cached * cache_price
         + max(0, completion_tokens) * out_price
     )
+
+
+def is_cost_unknown(model: str | None, usage: CompletionUsage | None) -> bool:
+    """Whether a call cannot be priced in full; a reported zero is a real count."""
+    if usage is None:
+        return True
+    if usage.cost is not None:
+        return False
+    if usage.prompt_tokens is None or usage.completion_tokens is None:
+        return True
+    info = model_registry.lookup(model)
+    return info.input_cost_per_token is None and info.output_cost_per_token is None
 
 
 class TelemetryObserver:
@@ -101,6 +116,8 @@ class TelemetryObserver:
 
     def _reset_turn(self) -> None:
         self._t_prompt = 0
+        self._t_cached = 0
+        self._t_write = 0
         self._t_comp = 0
         self._t_cost = 0.0
         self._t_start: float | None = None
@@ -142,6 +159,7 @@ class TelemetryObserver:
 
         self.session.append_assistant_response = cast(Any, _resp)
         self.session.tape.append = cast(Any, _append)
+        setattr(self.session.tape, _OBSERVER_ATTR, self)
         return self
 
     def detach(self) -> None:
@@ -153,7 +171,9 @@ class TelemetryObserver:
             self.session.append_assistant_response = cast(Any, self._orig_resp)
         if self._orig_append is not None:
             self.session.tape.append = cast(Any, self._orig_append)
-        _ATTACHED.pop(self.session, None)
+        tape = self.session.tape
+        if getattr(tape, _OBSERVER_ATTR, None) is self:
+            delattr(tape, _OBSERVER_ATTR)
 
     def _emit(self, event_type: str, data: dict[str, Any]) -> None:
         clean = cast(dict[str, Any], redact_secrets(data))
@@ -172,8 +192,11 @@ class TelemetryObserver:
             "provider": self._provider(),
             "prompt_tokens": 0,
             "cached_tokens": 0,
+            "cache_write_tokens": 0,
             "completion_tokens": 0,
             "cost_usd": 0.0,
+            "cost_unknown": True,
+            "served_model": None,
             "latency_ms": _elapsed(self._attempt_at),
             "finish_reason": None,
             "is_error": False,
@@ -195,28 +218,33 @@ class TelemetryObserver:
         usage = response.usage
         prompt = _int(getattr(usage, "prompt_tokens", None)) if usage else 0
         comp = _int(getattr(usage, "completion_tokens", None)) if usage else 0
-        cached = _int(
-            getattr(
-                getattr(usage, "prompt_tokens_details", None), "cached_tokens", None
-            )
-        )
+        details = getattr(usage, "prompt_tokens_details", None)
+        cached = _int(getattr(details, "cached_tokens", None))
+        cache_write = _int(getattr(details, "cache_write_tokens", None))
+        explicit_cost = getattr(usage, "cost", None) if usage else None
         cost = estimate_call_cost(
             self._model(),
             prompt,
             cached,
             comp,
-            getattr(usage, "cost", None) if usage else None,
+            explicit_cost,
+            cache_write,
         )
         self._t_start = self._t_start or self._attempt_at or time.monotonic()
         self._t_prompt += prompt
+        self._t_cached += cached
+        self._t_write += cache_write
         self._t_comp += comp
         self._t_cost += cost
         choice = response.choices[0] if response.choices else None
         self._emit_llm(
             prompt_tokens=prompt,
             cached_tokens=cached,
+            cache_write_tokens=cache_write,
             completion_tokens=comp,
             cost_usd=cost,
+            cost_unknown=is_cost_unknown(self._model(), usage),
+            served_model=response.served_model or None,
             finish_reason=choice.finish_reason if choice else None,
         )
 
@@ -256,6 +284,9 @@ class TelemetryObserver:
             self._retry = _int(data.get("attempt"), self._retry + 1)
             self._emit_llm(is_error=True, error_code=_str(data.get("error_type")))
             self._attempt_at = time.monotonic()
+        elif kind == "loop.provider_interrupted" and not self._llm_done:
+            self._llm_done = True
+            self._emit_llm(is_error=True, error_code="CancelledError")
         elif (
             kind == "loop.error"
             and not self._llm_done
@@ -281,6 +312,8 @@ class TelemetryObserver:
                     "stop_reason": stop_reason,
                     "steps": self._step,
                     "prompt_tokens": self._t_prompt,
+                    "cached_tokens": self._t_cached,
+                    "cache_write_tokens": self._t_write,
                     "completion_tokens": self._t_comp,
                     "total_cost_usd": self._t_cost,
                     "latency_ms": _elapsed(self._t_start),
@@ -427,14 +460,15 @@ def attach_telemetry(
     compactor_getter: Callable[[], str] | None = None,
 ) -> TelemetryObserver:
     """Attach (idempotently) a telemetry observer to ``session``."""
-    existing = _ATTACHED.get(session)
+    tape = session.tape
+    existing = getattr(tape, _OBSERVER_ATTR, None)
     if existing is not None:
-        return existing
-    observer = TelemetryObserver(
+        if existing.session is session:
+            return existing
+        existing.detach()
+    return TelemetryObserver(
         session,
         model_getter=model_getter,
         provider_getter=provider_getter,
         compactor_getter=compactor_getter,
     ).attach()
-    _ATTACHED[session] = observer
-    return observer

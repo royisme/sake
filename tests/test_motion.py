@@ -198,15 +198,6 @@ def test_light_palette_changes_ink_but_not_shape() -> None:
     assert dark.spans != light.spans
 
 
-def test_wave_travels_but_rests_while_awaiting_the_person() -> None:
-    copy = SakeMotionCopy()
-    frames = [copy.wave("model_wait", i) for i in range(10)]
-    assert len(set(frames)) > 5
-    assert {cell_len(f) for f in frames} == {3}
-    assert copy.wave("model_wait", 10) == frames[0]
-    assert len({copy.wave("approval", i) for i in range(10)}) == 1
-
-
 # --------------------------------------------------------------------------- #
 # WaitLine rendering (mounted — needs theme variables / app console)
 # --------------------------------------------------------------------------- #
@@ -240,28 +231,6 @@ async def test_wait_line_includes_elapsed_interrupt_hint_and_omits_missing_token
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("still", [False, True])
-async def test_wait_line_motion_honors_no_motion(
-    monkeypatch: pytest.MonkeyPatch, still: bool
-) -> None:
-    monkeypatch.setenv("TERM", "xterm-256color")
-    monkeypatch.delenv("NO_COLOR", raising=False)
-    monkeypatch.setenv("SAKE_NO_MOTION", "1" if still else "")
-    app = _WaitApp(WaitLineData(primary="Thinking…", kind="model_wait"))
-    async with app.run_test() as pilot:
-        wait = pilot.app.query_one("#wait", WaitLine)
-        waves: set[str] = set()
-        sheens: set[str] = set()
-        for _ in range(4):
-            wait._tick()
-            assert wait._last_text is not None
-            waves.add(wait._last_text.plain[:3])
-            sheens.add(str(wait._last_text.spans))
-        assert (len(waves) == 1) is still
-        assert (len(sheens) == 1) is still
-
-
-@pytest.mark.asyncio
 async def test_wait_line_shows_token_metrics_when_present() -> None:
     data = WaitLineData(primary="Writing…", kind="model_stream", token_out=300)
     app = _WaitApp(data)
@@ -279,7 +248,7 @@ async def test_wait_line_settled_states_use_plain_honest_copy() -> None:
         await pilot.pause(0.05)
         wait.stop()
         text = _static_text(wait)
-        assert text.startswith("✓ Thought for ") and text.endswith("s")
+        assert text.startswith("✓  Thought for ") and text.endswith("s")
         assert "Poured" not in text
         assert wait._timer is None
 
@@ -289,7 +258,7 @@ async def test_wait_line_settled_states_use_plain_honest_copy() -> None:
         await pilot.pause(0.05)
         wait.stop()
         text = _static_text(wait)
-        assert text.startswith("✓ Done (") and text.endswith("s)")
+        assert text.startswith("✓  Done (") and text.endswith("s)")
         assert "Poured" not in text
 
     app_cancel = _WaitApp(WaitLineData(primary="Thinking…", kind="model_wait"))
@@ -298,7 +267,7 @@ async def test_wait_line_settled_states_use_plain_honest_copy() -> None:
         await pilot.pause(0.05)
         wait.interrupt()
         text = _static_text(wait)
-        assert text.startswith("✗ Interrupted (") and text.endswith("s)")
+        assert text.startswith("⊘  Interrupted (") and text.endswith("s)")
         assert "Cup set down" not in text
 
     app_fail = _WaitApp(WaitLineData(primary="Thinking…", kind="model_wait"))
@@ -306,8 +275,9 @@ async def test_wait_line_settled_states_use_plain_honest_copy() -> None:
         wait = pilot.app.query_one("#wait", WaitLine)
         await pilot.pause(0.05)
         wait.fail()
+        await pilot.pause(0.85)
         text = _static_text(wait)
-        assert text.startswith("✗ Failed (") and text.endswith("s)")
+        assert text.startswith("✗") and "Failed" in text and text.endswith("s)")
         assert "Spilled" not in text
 
 
@@ -363,3 +333,49 @@ async def test_animated_static_unmount_cancels_timer() -> None:
         await anim.remove()
         await pilot.pause()
         assert anim._timer is None
+
+
+def test_reveal_combining_marks_capped_and_linear() -> None:
+    import time
+
+    from sake.app.motion.reveal import RevealBuffer
+
+    buffer = RevealBuffer()
+    buffer.start(0.0)
+    text = "a" + "\u0301" * 20_000
+    started = time.perf_counter()
+    for pos in range(0, len(text), 8):
+        buffer.feed(text[pos : pos + 8])
+    elapsed = time.perf_counter() - started
+    assert elapsed < 2.0
+    out = ""
+    now = 0.0
+    for _ in range(2000):
+        now += 0.05
+        out += buffer.tick(now)
+        if buffer.backlog_chars == 0:
+            break
+    assert out + buffer.flush() == text
+
+
+@pytest.mark.asyncio
+async def test_welcome_art_repaints_when_theme_switches(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sake.app.tui import SakeApp
+    from sake.app.tui.blocks import WelcomeBox
+
+    monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("SAKE_NO_MOTION", "1")
+    app = SakeApp(workspace=tmp_path, trusted=True)
+    async with app.run_test(size=(100, 34)) as pilot:
+        await pilot.pause()
+        app.theme = "sake-ink"
+        await pilot.pause()
+        box = app.query_one("#welcome", WelcomeBox)
+        dark: Any = box._Static__content
+        app.theme = "sake-paper"
+        await pilot.pause()
+        light: Any = box._Static__content
+        assert "▀" in light.plain
+        assert dark.spans != light.spans

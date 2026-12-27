@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
 from sake.agent.runtime.tape import TapeEntry, TapeEntryKind, _entry_kind
@@ -60,7 +60,7 @@ class Sections:
     outstanding: list[str] = field(default_factory=list)
 
 
-def _iter_tool_calls(entries: list[TapeEntry]) -> Iterator[tuple[str, dict]]:
+def _iter_tool_calls(entries: Sequence[TapeEntry]) -> Iterator[tuple[str, dict]]:
     """Yield ``(tool_name_lower, arguments_dict)`` for every assistant tool call.
 
     Malformed calls (missing name, non-JSON arguments) are skipped defensively —
@@ -120,6 +120,39 @@ def _dedup(items: list[str]) -> list[str]:
     return out
 
 
+def completed_file_effects(metadata: object) -> list[tuple[str, str]]:
+    """Return ``(tool, path)`` for files ``run_code`` receipts prove were written."""
+    effects = metadata.get("codemode_effects") if isinstance(metadata, dict) else None
+    found: list[tuple[str, str]] = []
+    for effect in effects if isinstance(effects, list) else []:
+        if not isinstance(effect, dict) or effect.get("state") != "completed":
+            continue
+        tool, path = str(effect.get("tool") or "").lower(), effect.get("target")
+        if tool in _CREATE_TOOLS | _EDIT_TOOLS and isinstance(path, str) and path:
+            found.append((tool, path))
+    return found
+
+
+def _iter_file_calls(entries: Sequence[TapeEntry]) -> Iterator[tuple[str, str]]:
+    """Yield ``(tool, path)`` from direct and ``run_code`` calls in entry order."""
+    for entry in entries:
+        if _entry_kind(entry) == TapeEntryKind.TOOL_RESULT:
+            if entry.payload.get("tool_name") == "run_code":
+                yield from completed_file_effects(entry.payload.get("metadata"))
+            continue
+        for name, args in _iter_tool_calls([entry]):
+            path = _path_of(args)
+            if path is not None:
+                yield name, path
+
+
+def iter_written_paths(entries: Sequence[TapeEntry]) -> Iterator[str]:
+    """Yield raw paths from direct and nested write and edit calls in entry order."""
+    for name, path in _iter_file_calls(entries):
+        if name in _CREATE_TOOLS or name in _EDIT_TOOLS:
+            yield path
+
+
 def extract_files(entries: list[TapeEntry]) -> tuple[list[str], list[str], list[str]]:
     """Return ``(modified, created, read)`` paths.
 
@@ -129,10 +162,7 @@ def extract_files(entries: list[TapeEntry]) -> tuple[list[str], list[str], list[
     modified: list[str] = []
     created: list[str] = []
     read: list[str] = []
-    for name, args in _iter_tool_calls(entries):
-        path = _path_of(args)
-        if path is None:
-            continue
+    for name, path in _iter_file_calls(entries):
         if name in _EDIT_TOOLS:
             modified.append(path)
         elif name in _CREATE_TOOLS:
@@ -354,12 +384,14 @@ class ExtractCompactor:
 __all__ = [
     "ExtractCompactor",
     "Sections",
+    "completed_file_effects",
     "extract_commits",
     "extract_files",
     "extract_goal",
     "extract_manifest",
     "extract_outstanding",
     "extract_sections",
+    "iter_written_paths",
     "merge_sections",
     "parse_sections",
     "render_sections",

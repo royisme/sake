@@ -19,7 +19,13 @@ from sake.agent.harness import Choice, Question
 from sake.agent.runtime import ApprovalRequest, ToolPolicyRequest
 from sake.agent.runtime.types import ToolPolicyCallback
 from sake.agent.tools.policy import PolicyDecision
-from sake.app.policy import approval_policy
+from sake.app.permission_mode import PermissionMode
+from sake.app.policy import (
+    NEVER_ALLOWLIST_TOOLS,
+    _approval_detail,
+    approval_policy,
+    tighten_for_mode,
+)
 
 if TYPE_CHECKING:
     from sake.agent.harness import AgentSession
@@ -27,6 +33,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 AskOwner = Callable[[Question], Awaitable[str]]
+BOARD_TOOLS: frozenset[str] = frozenset({"post_message", "read_board", "swarm_wait"})
 
 
 @dataclass(frozen=True)
@@ -79,26 +86,36 @@ class SwarmApprovalRouter:
         base: ToolPolicyCallback | None,
         *,
         trusted: bool | None = None,
+        owner_mode_fn: Callable[[], PermissionMode] | None = None,
     ) -> ToolPolicyCallback:
         """Rebuild one worker's policy so ``always`` stays worker-scoped.
 
-        A base decision that allows without asking (trusted workspace,
-        read-only tool) passes through untouched; only a base
-        ``approval_required`` decision consults the worker-scoped allowlist.
+        The owner's live permission mode tightens every base decision, except
+        for board tools: a worker must be able to report while its owner plans.
+        Only an ``approval_required`` decision consults the worker allowlist.
         """
-        if base is None:
-            return approval_policy(self.allowlist_for(worker_sid), trusted=trusted)
         allowlist = self.allowlist_for(worker_sid)
+        inner = (
+            base if base is not None else approval_policy(allowlist, trusted=trusted)
+        )
 
         async def decide(request: ToolPolicyRequest) -> PolicyDecision:
-            decision = base(request)
+            decision = inner(request)
             if inspect.isawaitable(decision):
                 decision = await decision
+            if owner_mode_fn is not None and request.tool_name not in BOARD_TOOLS:
+                decision = tighten_for_mode(
+                    request, decision, mode=owner_mode_fn(), allowlist=allowlist
+                )
             if not decision.allowed or decision.fatal:
                 return decision
             if decision.metadata.get("approval_required") is not True:
                 return decision
-            if request.tool_name in allowlist:
+            if (
+                request.tool_name in allowlist
+                and request.tool_name not in NEVER_ALLOWLIST_TOOLS
+                and decision.metadata.get("allow_always") is not False
+            ):
                 return PolicyDecision(allowed=True, reason="tool allowed for worker")
             return decision
 
@@ -139,7 +156,9 @@ class SwarmApprovalRouter:
             except Exception:
                 log.exception("swarm approval routing failed for %r", route.member_name)
                 answer = _deny(event)
-            if answer == "always":
+            if answer == "always" and any(
+                option.value == "always" for option in event.options
+            ):
                 self._allowlists[worker_sid].add(event.tool_name)
             event.resolve(answer)
 
@@ -149,11 +168,8 @@ class SwarmApprovalRouter:
 def _question(route: WorkerRoute, event: ApprovalRequest) -> Question:
     """The owner-facing question: prefixed, with the bounded option set."""
     prompt = f"{swarm_prefix(route.member_name)} Allow tool `{event.tool_name}`?"
-    if event.arguments_summary:
-        summary = event.arguments_summary[:300]
-        if len(event.arguments_summary) > 300:
-            summary += "…"
-        prompt = f"{prompt}\n\n{summary}"
+    if detail := _approval_detail(event):
+        prompt = f"{prompt}\n\n{detail}"
     return Question(
         prompt=prompt,
         options=[

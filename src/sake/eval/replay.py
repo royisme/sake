@@ -23,6 +23,7 @@ from sake.eval.models import (
     ReplayReport,
     ReplayScenario,
     ReplayScenarioResult,
+    recorded_served_models,
 )
 from sake.eval.taxonomy import FailureTaxonomy
 
@@ -135,6 +136,13 @@ def run_replay_scenario(
     roles = [str(m.role) for m in messages]
     if exp.expected_message_roles is not None and roles != exp.expected_message_roles:
         failures.append(f"roles={roles} != {exp.expected_message_roles}")
+    if exp.expected_canonical_model is not None:
+        actual = recorded_served_models(entries)
+        if not actual or any(a != exp.expected_canonical_model for a in actual):
+            failures.append(
+                f"served_model={actual or 'missing'} != "
+                f"expected_canonical_model={exp.expected_canonical_model}"
+            )
     _check_prune_contract(scenario, entries, projected, failures)
     _check_compaction_and_pairing(scenario, entries, active_leaf, projected, failures)
 

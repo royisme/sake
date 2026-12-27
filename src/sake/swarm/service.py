@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from sake.agent.runtime.stream import StreamSink
 from sake.host.types import OnTurn
@@ -62,6 +63,8 @@ class SwarmService:
         self._model_resolver = model_resolver
         self._swarm_dir = swarm_dir
         self._member_prepare = member_prepare
+        self.member_ready: Callable[[str, str], None] | None = None
+        self.state_change_sink: Callable[[SwarmMember], Any] | None = None
         self.notifier = SwarmNotifier(swarm_id, coordinator_sid)
         self._removals: dict[str, RemovalResult] = {}
         self._stopping = False
@@ -216,6 +219,9 @@ class SwarmService:
             bind_member(member, creation)
         self._host.pin_session(member.session_id, self._pin_owner)
         self._persist()
+        # The brief wakes the worker, so its tools and policy must be bound first.
+        if self.member_ready is not None:
+            self.member_ready(member.name, member.session_id)
         self.notifier.emit(member, "member_added", f"worker {member.name} added")
         await self.post(self._coordinator_name, f"@{member.name} {brief}")
         return member
@@ -341,6 +347,7 @@ class SwarmService:
             if member.state is MemberState.KILLED:
                 return member
             member.state = MemberState.KILLED
+            member.state_changed_at = time.time()
             self._persist()
             self.notifier.emit(member, "member_killed", f"worker {member.name} killed")
             if name == self._coordinator_name:
@@ -394,6 +401,7 @@ class SwarmService:
 
     def _stop(self, member: SwarmMember, reason: str) -> None:
         member.state = MemberState.STOPPED
+        member.state_changed_at = time.time()
         member.stop_reason = reason
         self.notifier.emit(
             member, "worker_finished", f"worker {member.name} stopped: {reason}"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,17 @@ from rich.live import Live
 from rich.markdown import Markdown
 from rich.text import Text
 
+from sake.agent.runtime.tape import InMemoryTape, TapeEntryKind
 from sake.agent.runtime.tool_events import ToolEvent
+from sake.app.inline.diff_format import (
+    INLINE_EXPANDED_LINES,
+    INLINE_PREVIEW_LINES,
+    detail_arguments,
+    render_diff_lines,
+)
+from sake.app.inline.reveal import InlineReveal
+from sake.app.motion.env import motion_disabled
+from sake.app.tape_replay import recorded_response_errors
 from sake.provider.types.stream import StreamEvent
 
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -105,6 +116,9 @@ def _tool_target(tool_name: str, arguments: dict[str, Any]) -> str:
 def _tool_detail(record: ToolRecord) -> str:
     if "exit_code" in record.metadata:
         return f"exit {record.metadata['exit_code']}"
+    diff = record.metadata.get("diff")
+    if isinstance(diff, Mapping):
+        return f"+{diff.get('added', 0)} -{diff.get('removed', 0)}"
     if record.tool_name == "read" and record.content:
         return f"{len(record.content.splitlines())} lines"
     return ""
@@ -123,11 +137,6 @@ def _summary(record: ToolRecord) -> Text:
     if record.duration_s is not None:
         line.append(f" · {_duration(record.duration_s)}", style="dim")
     return line
-
-
-def _assistant_text(payload: dict[str, Any]) -> str:
-    content = (payload.get("message") or {}).get("content")
-    return _content_text(content)
 
 
 def _content_text(content: Any) -> str:
@@ -151,10 +160,6 @@ def _response_text(response: Any) -> str:
     return _content_text(getattr(message, "content", None))
 
 
-def _entry_kind(entry: Any) -> str:
-    return str(getattr(entry, "kind_value", getattr(entry, "kind", "")))
-
-
 class InlineRenderer:
     """Render one inline turn: transient Live block plus committed scrollback blocks."""
 
@@ -165,6 +170,7 @@ class InlineRenderer:
         self._live_suspended = False
         self._was_live_before_suspend = False
         self._text: list[str] = []
+        self._reveal = InlineReveal(self._text)
         self._emitted_text = False
         self._turn_emitted_text = False
         self._last_committed_text = ""
@@ -173,6 +179,10 @@ class InlineRenderer:
         self._pending: dict[str, Any] | None = None
         self._tail: deque[str] = deque(maxlen=_TAIL_LINES)
         self._interrupt_hint: str | None = None
+
+    @property
+    def _reveal_buffer(self) -> InlineReveal | None:
+        return self._reveal if self._reveal.active else None
 
     @property
     def tool_records(self) -> list[ToolRecord]:
@@ -210,6 +220,7 @@ class InlineRenderer:
         has_transient = (
             self._pending is not None
             or bool(self._text)
+            or self._reveal.active
             or self._thinking_since is not None
         )
         if self._was_live_before_suspend and has_transient:
@@ -235,6 +246,7 @@ class InlineRenderer:
         self._live.refresh()
 
     def _live_block(self) -> RenderableType:
+        self._reveal.tick()
         blocks: list[RenderableType] = []
         if self._pending is not None:
             head = Text(f"{_spinner()} ")
@@ -257,10 +269,11 @@ class InlineRenderer:
         return Group(*blocks) if blocks else Text("")
 
     def _commit_text(self) -> None:
+        self._stop_live()
+        self._reveal.flush()
         text = "".join(self._text).strip()
         self._text.clear()
         self._thinking_since = None
-        self._stop_live()
         if text:
             self.console.print(Markdown(text))
             self._emitted_text = True
@@ -320,18 +333,23 @@ class InlineRenderer:
         line.append(" · resume: sake --continue", style="dim")
         self.console.print(line)
 
-    def print_replay(self, tape: Any) -> None:
+    def print_replay(self, tape: InMemoryTape) -> None:
         """Replay persisted user and assistant turns into primary scrollback."""
         shown = False
-        for entry in getattr(tape, "entries", None) or ():
-            kind, payload = _entry_kind(entry), getattr(entry, "payload", None) or {}
-            if kind == "user" and isinstance(payload.get("content"), str):
+        response_errors = recorded_response_errors(tape.entries)
+        for entry in tape.lineage():
+            payload = entry.payload
+            if entry.kind == TapeEntryKind.USER and isinstance(
+                payload.get("content"), str
+            ):
                 self.print_user(payload["content"])
                 shown = True
-            elif kind == "assistant":
-                text = _assistant_text(payload)
-                if text:
+            elif entry.kind == TapeEntryKind.ASSISTANT:
+                if text := _content_text((payload.get("message") or {}).get("content")):
                     self.console.print(Markdown(text))
+                    shown = True
+                if error := response_errors.get(entry.id):
+                    self.print_error(error)
                     shown = True
         if not shown:
             self.print_system("(no transcript yet)")
@@ -347,10 +365,17 @@ class InlineRenderer:
             return False
         record = self._records[-depth]
         self.console.print(_summary(record))
-        if record.arguments:
-            dumped = json.dumps(record.arguments, ensure_ascii=False, sort_keys=True)
+        if arguments := detail_arguments(record.tool_name, record.arguments):
+            dumped = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
             self.console.print(Text(dumped, style="dim"))
-        if record.content:
+        diff_lines = render_diff_lines(
+            record.metadata.get("diff"),
+            width=self.console.width,
+            max_lines=INLINE_EXPANDED_LINES,
+        )
+        for line in diff_lines:
+            self.console.print(line)
+        if not diff_lines and record.content:
             self.console.print(Text(record.content))
         return True
 
@@ -359,6 +384,7 @@ class InlineRenderer:
         self._stop_live()
         self._live_suspended = False
         self._was_live_before_suspend = False
+        self._reveal.reset()
         self._text.clear()
         self._emitted_text = False
         self._turn_emitted_text = False
@@ -381,7 +407,12 @@ class InlineRenderer:
         elif event.type == "text" and event.delta is not None:
             # Converters dual-emit text_delta with text; count the delta once.
             self._thinking_since = None
-            self._text.append(event.delta)
+            if not event.delta:
+                return
+            if motion_disabled():
+                self._text.append(event.delta)
+            else:
+                self._reveal.feed(event.delta)
             self._refresh()
         elif event.type in ("text_end", "tool_call_start"):
             self._commit_text()
@@ -423,6 +454,11 @@ class InlineRenderer:
         if record.status != "ok":
             for line in record.content.splitlines()[:_ERROR_LINES]:
                 self.console.print(Text(line, style="red"))
+        elif (diff := record.metadata.get("diff")) is not None:
+            for line in render_diff_lines(
+                diff, width=self.console.width, max_lines=INLINE_PREVIEW_LINES
+            ):
+                self.console.print(line)
 
     def _record(self, event: ToolEvent) -> ToolRecord:
         pending = self._pending or {}

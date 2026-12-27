@@ -14,11 +14,12 @@ import pytest
 from textual.containers import VerticalScroll
 from textual.widgets import Static
 
+from sake.agent.runtime.events import RuntimeEvent
 from sake.agent.runtime.tool_events import ToolEvent
 from sake.app.build import build_app_runtime
 from sake.app.tui import SakeApp
 from sake.app.tui.turn_view import ActivityGroupView, ThinkingBlock
-from sake.app.tui.widgets import AssistantMessageView
+from sake.app.tui.widgets import AssistantMessageView, MessageView
 from sake.provider.types import (
     Choice,
     CompletionResponse,
@@ -511,6 +512,203 @@ async def test_stop_stream_propagates_outer_task_cancellation(
 
 
 @pytest.mark.asyncio
+async def test_stream_reveal_stop_stream_flushes_burst_without_loss(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SAKE_NO_MOTION", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    app = _build_app(tmp_path, monkeypatch)
+    text = "hello world " * 20
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.app._on_stream_event(StreamEvent(type="text_start"))
+        await pilot.app._on_stream_event(StreamEvent(type="text", delta=text))
+        await pilot.app._stop_stream()
+        await pilot.pause()
+
+        views = list(pilot.app.query(AssistantMessageView))
+        assert len(views) == 1
+        assert views[0].source == text
+
+
+@pytest.mark.asyncio
+async def test_stream_reveal_paces_burst_instead_of_writing_immediately(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SAKE_NO_MOTION", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    app = _build_app(tmp_path, monkeypatch)
+    text = "hello world " * 20
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.app._on_stream_event(StreamEvent(type="text_start"))
+        await pilot.app._on_stream_event(StreamEvent(type="text", delta=text))
+        views = list(pilot.app.query(AssistantMessageView))
+        assert len(views) == 1
+        assert views[0].source != text
+        assert text.startswith(views[0].source)
+
+        await pilot.app._stop_stream()
+        await pilot.pause()
+        assert views[0].source == text
+
+
+@pytest.mark.asyncio
+async def test_stop_stream_still_stops_stream_when_flush_is_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression (review M1): cancellation landing inside _flush_reveal must
+    # not skip stream.stop() (leaked MarkdownStream task + lost pending text).
+    app = _build_app(tmp_path, monkeypatch)
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        entered = asyncio.Event()
+        stopped = asyncio.Event()
+
+        class _FakeStopStream:
+            def __init__(self) -> None:
+                self._pending: list[str] = []
+
+            async def stop(self) -> None:
+                stopped.set()
+
+        async def _slow_flush(_segment: Any) -> None:
+            entered.set()
+            await asyncio.sleep(10)
+
+        monkeypatch.setattr(
+            "sake.app.tui.segment_stream.SegmentStream.flush", _slow_flush
+        )
+        assert pilot.app.controller is not None
+        pilot.app.controller._active_stream = _FakeStopStream()  # type: ignore[assignment]
+        task = asyncio.create_task(pilot.app.controller._stop_stream())
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert stopped.is_set()
+        assert pilot.app.controller._active_stream is None
+        assert pilot.app.controller._active_assistant is None
+
+
+@pytest.mark.asyncio
+async def test_late_feed_during_stop_wait_is_not_lost(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SAKE_NO_MOTION", "1")
+    app = _build_app(tmp_path, monkeypatch)
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        await pilot.app._open_assistant_segment()
+        controller = pilot.app.controller
+        assert controller is not None
+        old_segment = controller._segment
+        assert old_segment is not None
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class _BlockingStopStream:
+            def __init__(self) -> None:
+                self._pending: list[str] = []
+
+            async def stop(self) -> None:
+                entered.set()
+                await release.wait()
+
+        old_segment.stream = _BlockingStopStream()
+        stop_task = asyncio.create_task(pilot.app._stop_stream())
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        assert controller._segment is None
+        await pilot.app._on_stream_event(StreamEvent(type="text", delta="late "))
+        new_segment = controller._segment
+        assert new_segment is not None
+        assert new_segment is not old_segment
+        release.set()
+        await asyncio.wait_for(stop_task, timeout=3)
+        assert controller._segment is new_segment
+        await pilot.app._stop_stream()
+        await pilot.pause()
+        views = list(pilot.app.query(AssistantMessageView))
+        assert len(views) == 2
+        assert views[1].source == "late "
+
+
+@pytest.mark.asyncio
+async def test_unmount_closes_active_segment_and_stops_pump(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SAKE_NO_MOTION", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    app = _build_app(tmp_path, monkeypatch)
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        await pilot.app._on_stream_event(StreamEvent(type="text_start"))
+        await pilot.app._on_stream_event(
+            StreamEvent(type="text", delta="hello world " * 20)
+        )
+        controller = pilot.app.controller
+        assert controller is not None
+        segment = controller._segment
+        assert segment is not None
+        pump = segment.pump_task
+        assert pump is not None and not pump.done()
+    assert controller._segment is None
+    assert pump.done()
+    assert controller._reveal_task is None
+
+
+@pytest.mark.asyncio
+async def test_stream_reveal_disabled_mode_writes_immediately_without_pump(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SAKE_NO_MOTION", "1")
+    monkeypatch.setenv("TERM", "xterm-256color")
+    app = _build_app(tmp_path, monkeypatch)
+    text = "hello world " * 20
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.app._on_stream_event(StreamEvent(type="text_start"))
+        await pilot.app._on_stream_event(StreamEvent(type="text", delta=text))
+        await pilot.pause()
+
+        views = list(pilot.app.query(AssistantMessageView))
+        assert len(views) == 1
+        assert views[0].source == text
+        assert pilot.app.controller is not None
+        assert pilot.app.controller._reveal_task is None
+
+
+@pytest.mark.asyncio
+async def test_stream_reveal_tool_call_start_flushes_text_before_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SAKE_NO_MOTION", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    app = _build_app(tmp_path, monkeypatch)
+    text = "hello world " * 20
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.app._on_stream_event(StreamEvent(type="text_start"))
+        await pilot.app._on_stream_event(StreamEvent(type="text", delta=text))
+        await pilot.app._on_stream_event(StreamEvent(type="tool_call_start"))
+        await pilot.pause()
+
+        views = list(pilot.app.query(AssistantMessageView))
+        assert len(views) == 1
+        assert views[0].source == text
+
+
+@pytest.mark.asyncio
 async def test_replay_tape_consecutive_assistant_and_steering_injected_no_crash(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -535,3 +733,87 @@ async def test_replay_tape_consecutive_assistant_and_steering_injected_no_crash(
             "seg 2",
             "after steer",
         ]
+
+
+@pytest.mark.asyncio
+async def test_tui_shows_served_model_drift_line(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = _build_app(tmp_path, monkeypatch)
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.app._on_runtime_event(
+            RuntimeEvent(
+                type="provider.served_model",
+                data={
+                    "requested_model": "gpt-5.5",
+                    "served_model": "gpt-5.5-2026-01",
+                    "previous_served_model": "gpt-5.4",
+                },
+            )
+        )
+        await pilot.pause()
+        texts = [str(v.text) for v in pilot.app.query(MessageView)]
+        assert any(
+            "requested=gpt-5.5" in t and "served=gpt-5.5-2026-01" in t for t in texts
+        )
+
+
+@pytest.mark.asyncio
+async def test_tui_retry_notice_seals_failed_thinking_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _build_app(tmp_path, monkeypatch)
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.app._on_stream_event(
+            StreamEvent(type="thinking_delta", delta="first")
+        )
+        await pilot.app._on_runtime_event(RuntimeEvent(type="loop.provider_retry"))
+        await pilot.app._on_stream_event(
+            StreamEvent(type="thinking_delta", delta="second")
+        )
+
+        failed, current = pilot.app.query(ThinkingBlock)
+        assert failed.finished
+        assert [failed.text, current.text] == ["first", "second"]
+        assert any(
+            "Retrying" in str(view.text) for view in pilot.app.query(MessageView)
+        )
+
+
+@pytest.mark.asyncio
+async def test_detach_runtime_unbinds_before_stop_stream(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Text arriving while ``_stop_stream`` is blocked must not open a
+    residual segment: sinks are detached before the await."""
+    from sake.app.tui import streaming as streaming_module
+
+    app = _build_app(tmp_path, monkeypatch)
+    stop_entered = asyncio.Event()
+    stop_release = asyncio.Event()
+
+    async def _blocking_stop(app_arg: Any) -> None:
+        stop_entered.set()
+        await stop_release.wait()
+
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.app._on_stream_event(StreamEvent(type="text_start"))
+        await pilot.app._on_stream_event(StreamEvent(type="text", delta="hello"))
+        # Patch after the segment opens: opening it also calls ``_stop_stream``.
+        monkeypatch.setattr(streaming_module, "stop_stream", _blocking_stop)
+        controller = pilot.app.controller
+        assert controller is not None
+        detach_task = asyncio.create_task(controller._detach_runtime())
+        await asyncio.wait_for(stop_entered.wait(), timeout=3)
+        runtime = pilot.app.runtime
+        assert runtime is not None
+        for sink in list(runtime.session.stream_sinks):
+            await sink(StreamEvent(type="text", delta="late"))
+        stop_release.set()
+        await asyncio.wait_for(detach_task, timeout=3)
+        await pilot.pause()
+        assert len(list(pilot.app.query(AssistantMessageView))) == 1

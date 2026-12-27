@@ -11,7 +11,7 @@ Covers:
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -46,6 +46,7 @@ def _make_provider(
 ) -> Any:
     """Fake ProviderClient with a recorded ``create_chat_completion``."""
     provider = AsyncMock()
+    provider.with_no_sdk_retries = MagicMock(return_value=provider)
     if raises is not None:
         provider.create_chat_completion = AsyncMock(side_effect=raises)
     else:
@@ -144,6 +145,7 @@ class TestEvaluate:
     @pytest.mark.asyncio
     async def test_no_choices_is_unverified(self) -> None:
         provider = AsyncMock()
+        provider.with_no_sdk_retries = MagicMock(return_value=provider)
         provider.create_chat_completion = AsyncMock(
             return_value=CompletionResponse(id="t", choices=[], model="test-model")
         )

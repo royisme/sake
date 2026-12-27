@@ -333,8 +333,7 @@ async def test_skill_colon_is_case_insensitive_and_reaches_manual_or_hidden_skil
     assert "Manual steps." in (await router.run("/skill:manual")).prompt
     assert "HIDDEN STEPS." in (await router.run("/skill:secret")).prompt
     assert (
-        "Route decisions through the tool"
-        in (await router.run("/skill:compose:ask")).prompt
+        "Hand decisions to the user" in (await router.run("/skill:compose:ask")).prompt
     )
 
 

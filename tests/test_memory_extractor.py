@@ -197,7 +197,8 @@ async def test_extractor_disabled_makes_zero_calls_and_zero_files(
         trusted=True,
     )
     assert runtime.extension_manager is not None
-    assert runtime.extension_manager.event_handlers == []
+    # Extractor disabled registers nothing; the one handler is cache_efficiency's.
+    assert len(runtime.extension_manager.event_handlers) == 1
 
     await runtime.submit_user("Remember to run pytest.")
     await _wait_extension_tasks(runtime)

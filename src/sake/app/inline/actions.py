@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -42,7 +43,12 @@ from sake.profile import ProfileRegistry
 
 if TYPE_CHECKING:
     from sake.agent.harness import AgentSession
+    from sake.agent.runtime.events import RuntimeEvent
+    from sake.app.inline.renderer import InlineRenderer
     from sake.profile import AgentProfile
+
+
+_log = logging.getLogger(__name__)
 
 
 class PrimaryBufferVt100Output(Vt100_Output):
@@ -311,6 +317,16 @@ async def apply_inline_effect(
         app._renderer().replay_entries(app._require_runtime().record.tape.lineage())
 
 
+async def contain_errors(submission: Awaitable[bool], renderer: Any) -> bool:
+    """Run one submission; report an unexpected error instead of ending the app."""
+    try:
+        return await submission
+    except Exception as exc:
+        _log.exception("submission crashed")
+        renderer.print_error(f"{type(exc).__name__}: {exc}")
+        return False
+
+
 def report_turn_result(renderer: Any, turn_result: Any) -> None:
     """Surface non-streamed text, errors, or step-limit stops from a turn result."""
     loop_result = getattr(turn_result, "loop_result", None)
@@ -330,9 +346,35 @@ def report_turn_result(renderer: Any, turn_result: Any) -> None:
         renderer.print_system(f"Stopped: {reason}.")
 
 
+def render_runtime_event(renderer: InlineRenderer, event: RuntimeEvent) -> None:
+    """Render provider notices between assistant attempts."""
+    if event.type == "loop.provider_retry":
+        renderer.finish_turn()
+        renderer.begin_turn()
+        renderer.print_system("Provider request failed. Retrying…")
+    elif event.type == "provider.served_model" and (
+        line := _served_model_line(event.data)
+    ):
+        renderer.print_system(line)
+
+
+def _served_model_line(data: Any) -> str | None:
+    if not isinstance(data, dict):
+        return None
+    requested, served = data.get("requested_model"), data.get("served_model")
+    if not all(isinstance(v, str) and v for v in (requested, served)):
+        return None
+    line = f"model: requested={requested} served={served}"
+    previous = data.get("previous_served_model")
+    if isinstance(previous, str) and previous:
+        line += f" previous={previous}"
+    return line
+
+
 def session_factory(workspace: Path, **kwargs: Any) -> AgentSession:
     from sake.app.build import build_app_runtime
 
+    kwargs.setdefault("interactive", True)
     return build_app_runtime(workspace, **kwargs)
 
 
@@ -349,6 +391,7 @@ def build_runtime(
     trusted: bool | None,
     profile: AgentProfile | None = None,
     fresh: bool = False,
+    add_dirs: Sequence[Path] = (),
 ) -> AgentSession:
     from sake.app.build import build_app_runtime
 
@@ -363,6 +406,8 @@ def build_runtime(
         provider=provider,
         trusted=trusted,
         profile=profile,
+        interactive=True,
+        add_dirs=add_dirs,
     )
 
 

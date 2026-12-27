@@ -25,6 +25,7 @@ from sake.app.extensions import (
 from sake.app.mcp_wiring import mcp_prompt_block, sync_mcp_tools
 from sake.app.policy import approval_event_handler
 from sake.app.swarm_builder import binding_for
+from sake.capability.modes import modes_prompt_sections
 from sake.capability.prompts import build_system_prompt
 from sake.capability.runtime_factory import (
     compact_policy_from_prefs as _compact_policy_from_prefs,
@@ -49,6 +50,7 @@ from sake.capability.runtime_hooks import (
     try_current_client as _try_current_client,
 )
 from sake.capability.tools import create_core_registry
+from sake.capability.tools.jobs import create_job_tools
 
 __all__ = [
     "PromptBundle",
@@ -90,10 +92,13 @@ def _capability_system_prompt(
     compose_mode: bool = False,
     skills: list[Skill] | None = None,
     prompt_dir: Path | None = None,
+    execution_cwd: Path | None = None,
 ) -> str:
     """The coding capability's system prompt — prompt *content* only."""
     pack = PromptBundle.load(prompt_dir if prompt_dir is not None else workspace)
-    system_prompt = build_system_prompt(workspace, prompt_pack=pack.fragments())
+    system_prompt = build_system_prompt(
+        workspace, prompt_pack=pack.fragments(), execution_cwd=execution_cwd
+    )
     if compose_mode and skills is not None:
         from sake.capability.compose_prompt import build_compose_block
 
@@ -131,13 +136,19 @@ def _build_registry_fn(
     workspace: Path,
     *,
     tool_allowlist: frozenset[str] | None = None,
+    interactive: bool = False,
+    can_approve_plan: bool | None = None,
 ):
     """Injected ``build_registry``: rebuilds tools for reload_extensions."""
+    allow_plan_exit = interactive if can_approve_plan is None else can_approve_plan
 
     def _allows(name: str) -> bool:
         return tool_allowlist is None or name in tool_allowlist
 
     def build(app: AgentSession) -> ToolRegistry:
+        from sake.agent.harness.side_query import ask_image_question
+        from sake.capability.tools.local import LocalOperations
+
         operations = (
             app.extension_manager.operations
             if app.extension_manager is not None
@@ -145,11 +156,30 @@ def _build_registry_fn(
         )
         binding = binding_for(app)
         internal = app.record.meta.internal
+        root = (
+            binding.exec_root
+            if internal and binding is not None and binding.exec_root is not None
+            else workspace
+        )
+        if operations is None:
+            operations = LocalOperations(root)
+        if isinstance(operations, LocalOperations):
+            from sake.agent.runtime.nested import current_active_model
+
+            operations.bind_vision_delegate(
+                image_question_fn=lambda img, q: ask_image_question(app, img, q),
+                active_model_fn=lambda: current_active_model() or app.model,
+            )
         if internal and binding is not None and binding.exec_root is not None:
             registry = create_core_registry(binding.exec_root, operations=operations)
             registry = registry.allowed(binding.core_tools)
         else:
             registry = create_core_registry(workspace, operations=operations)
+            if app.job_manager is not None:
+                for tool in create_job_tools(
+                    app.job_manager, owner_id=app.record.meta.id
+                ):
+                    registry.register(tool)
             if tool_allowlist is not None:
                 registry = registry.allowed(tool_allowlist)
             if internal:
@@ -158,6 +188,8 @@ def _build_registry_fn(
             registry.register(make_skill_tool(app.skills))
         if app.extension_manager is not None:
             for tool in app.extension_manager.tools:
+                if tool.name == "exit_plan_mode":
+                    continue
                 if _allows(tool.name) and not internal:
                     registry.register(tool)
         agent_registry = AgentRegistry.load(
@@ -170,12 +202,24 @@ def _build_registry_fn(
             registry.register(make_task_tool(app))
         if binding is not None:
             for tool in binding.tools:
+                if tool.name == "exit_plan_mode" and not allow_plan_exit:
+                    continue
                 if _allows(tool.name):
                     registry.register(tool)
         for tool in app.session.tools.definitions():
-            if tool.name in MEMORY_TOOL_NAMES:
+            keep_plan = (
+                tool.name == "exit_plan_mode"
+                and allow_plan_exit
+                and _allows(tool.name)
+                and not internal
+            )
+            if (
+                tool.name in MEMORY_TOOL_NAMES or keep_plan
+            ) and tool.name not in registry.names():
                 registry.register(tool)
         sync_mcp_tools(app, registry)
+        if not allow_plan_exit:
+            registry.remove("exit_plan_mode")
         return registry
 
     return build
@@ -202,6 +246,12 @@ def _rebuild_prompt_fn(
             include_compose=True,
         )
         app.skills = rediscovered
+        binding = binding_for(app)
+        execution_cwd = (
+            binding.exec_root
+            if binding is not None and binding.exec_root is not None
+            else app.workspace
+        )
         prompt = _capability_system_prompt(
             workspace,
             compose_mode=getattr(
@@ -209,10 +259,12 @@ def _rebuild_prompt_fn(
             ),
             skills=rediscovered,
             prompt_dir=prompt_dir,
+            execution_cwd=execution_cwd,
         )
-        binding = binding_for(app)
         if binding is not None:
             prompt = f"{prompt}\n\n{binding.prompt_section}"
+        if modes_section := modes_prompt_sections(app):
+            prompt = f"{prompt}\n\n{modes_section}"
         if mcp_section := mcp_prompt_block(app):
             prompt = f"{prompt}\n\n{mcp_section}"
         return prompt

@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 if sys.platform != "win32":
     from textual.drivers.linux_driver import LinuxDriver
+    from textual.events import AppFocus
     from textual.messages import InBandWindowResize
 
     class SakeLinuxDriver(LinuxDriver):
@@ -33,7 +34,20 @@ if sys.platform != "win32":
         def process_message(self, message: Any) -> None:
             if isinstance(message, InBandWindowResize):
                 return
+            if isinstance(message, AppFocus):
+                self.reassert_input_modes()
             super().process_message(message)
+
+        def reassert_input_modes(self) -> None:
+            """Resend mouse and bracketed-paste modes to the current viewer.
+
+            A viewer that reattaches to the PTY (Herdr switching tabs or
+            reconnecting from mobile) starts without the modes Textual set at
+            startup, so wheel/swipe scrolling silently stops working.
+            """
+            self._enable_mouse_support()
+            self._enable_bracketed_paste()
+            self.flush()
 
         def _get_terminal_size(self) -> tuple[int, int]:
             try:
@@ -47,7 +61,7 @@ if sys.platform != "win32":
         def clear_viewport(self) -> None:
             """Erase stale cells in the alternate buffer before a full repaint."""
             self.write("\x1b[2J\x1b[H")
-            self.flush()
+            self.reassert_input_modes()
 
 else:  # pragma: no cover - Windows fallback
     SakeLinuxDriver = None  # type: ignore[assignment,misc]

@@ -25,9 +25,14 @@ from textual.widgets import OptionList, Static
 
 from sake.agent.harness.ask import Choice, Question
 from sake.agent.runtime import ApprovalOption, ApprovalRequest
-from sake.agent.runtime.types import ToolExecutionStatus, ToolPolicyRequest
+from sake.agent.runtime.types import (
+    PolicyDecision,
+    ToolExecutionStatus,
+    ToolPolicyRequest,
+)
 from sake.agent.tools import ToolPermission, ToolSideEffect
 from sake.app.build import build_app_runtime
+from sake.app.permission_mode import PermissionMode
 from sake.app.swarm_approvals import SwarmApprovalRouter, WorkerRoute, swarm_prefix
 from sake.app.swarm_builder import SwarmMemberSpec, builder_for, swarm_dir
 from sake.app.tui.app import SakeApp
@@ -497,6 +502,37 @@ async def test_denied_worker_tool_call_never_runs(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_worker_follows_the_owner_permission_mode_live(tmp_path: Path) -> None:
+    env = await _swarm_env(tmp_path, {"w1": "always", "w2": "deny"})
+    owner = cast(Any, env.host.open_session("c-qa"))
+    try:
+        w1 = await env.add("w1")
+        first = await env.call_tool(w1, _write_call("call_1", "before.txt"))
+        assert first.results[0].status == ToolExecutionStatus.OK
+
+        owner.set_permission_mode(PermissionMode.PLAN)
+        planned = await env.call_tool(w1, _write_call("call_2", "planned.txt"))
+        assert planned.results[0].status == ToolExecutionStatus.DENIED
+        assert not (Path(w1.worktree_path) / "planned.txt").exists()
+
+        post = ChatCompletionMessageToolCall(
+            id="call_3",
+            type="function",
+            function=Function(name="post_message", arguments='{"text": "done"}'),
+        )
+        posted = await env.call_tool(w1, post)
+        assert posted.results[0].status == ToolExecutionStatus.OK
+
+        owner.set_permission_mode(PermissionMode.ASK)
+        w2 = await env.add("w2")
+        denied = await env.call_tool(w2, _write_call("call_4", "asked.txt"))
+        assert denied.results[0].status == ToolExecutionStatus.DENIED
+        assert env.question_for("w2").prompt.startswith("[swarm:w2] Allow tool")
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
 async def test_two_workers_resolve_their_own_tool_call(tmp_path: Path) -> None:
     env = await _swarm_env(tmp_path, {"w1": "once", "w2": "deny"})
     try:
@@ -588,6 +624,22 @@ async def test_approval_prompt_truncates_tool_arguments(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_worker_always_does_not_satisfy_a_one_shot_requirement() -> None:
+    router = SwarmApprovalRouter()
+    router.register(WorkerRoute("w1", "sw", "coordinator-sid", "w1"))
+    one_shot = PolicyDecision(
+        allowed=True,
+        reason="one shot",
+        metadata={"approval_required": True, "allow_always": False},
+    )
+    policy = router.wrap_policy("w1", lambda _request: one_shot)
+    router.allowlist_for("w1").add("write")
+
+    decision = await _decide(policy, _policy_request("write", ToolSideEffect.WRITE))
+    assert decision is one_shot
+
+
+@pytest.mark.asyncio
 async def test_always_approval_never_leaks_to_sibling_or_parent(
     tmp_path: Path,
 ) -> None:
@@ -640,6 +692,62 @@ async def test_queued_approval_past_deadline_denies_without_being_shown() -> Non
         assert queue.pending == 0
     finally:
         await _cancel_all(head, late)
+
+
+@pytest.mark.asyncio
+async def test_ask_queue_timeout_clears_current_state() -> None:
+    shown = asyncio.Event()
+
+    async def show(question: Question) -> tuple[str, bool]:
+        shown.set()
+        await asyncio.Event().wait()
+        return ("once", False)
+
+    queue = AskQueue(show)
+    task = asyncio.create_task(queue.ask(_question("write"), timeout=0.05))
+    try:
+        await _within(shown.wait())
+        assert await _within(task) == "deny"
+        assert queue._current is None
+        assert queue._show_task is None
+    finally:
+        await _cancel_all(task)
+
+
+@pytest.mark.asyncio
+async def test_ask_queue_show_exception_clears_current_state() -> None:
+    async def show(question: Question) -> tuple[str, bool]:
+        raise RuntimeError("picker exploded")
+
+    queue = AskQueue(show)
+    assert await _within(queue.ask(_question("write"))) == "deny"
+    assert queue._current is None
+    assert queue._show_task is None
+
+
+@pytest.mark.asyncio
+async def test_ask_queue_worker_cancel_resolves_current_and_queued() -> None:
+    shown = asyncio.Event()
+
+    async def show(question: Question) -> tuple[str, bool]:
+        shown.set()
+        await asyncio.Event().wait()
+        return ("once", False)
+
+    queue = AskQueue(show)
+    head = asyncio.create_task(queue.ask(_question("write")))
+    queued = asyncio.create_task(queue.ask(_question("bash")))
+    try:
+        await _within(shown.wait())
+        worker = queue._worker
+        assert worker is not None
+        worker.cancel()
+        assert await asyncio.wait_for(asyncio.gather(head, queued), timeout=1.0) == [
+            "deny",
+            "deny",
+        ]
+    finally:
+        await _cancel_all(head, queued)
 
 
 # --- Telegram: owner chat resolution + per-chat isolation ------------------

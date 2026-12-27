@@ -186,11 +186,19 @@ class CoordinatorArbiter:
             stream_sink=item.stream_sink,
             source=Source.USER,
         )
-        await submission.wait()
-        async with svc._lock(name):
-            if member.state is MemberState.KILLED:
-                return
-            member.state = MemberState.WAITING
-            member.stop_reason = None
-            svc._persist()
-        svc._runner.recheck_backlog(member)
+        restored = False
+        try:
+            await submission.wait()
+        except asyncio.CancelledError:
+            cur = asyncio.current_task()
+            if cur is not None and cur.cancelling() > 0:
+                raise
+        finally:
+            async with svc._lock(name):
+                if member.state is not MemberState.KILLED:
+                    member.state = MemberState.WAITING
+                    member.stop_reason = None
+                    svc._persist()
+                    restored = True
+        if restored:
+            svc._runner.recheck_backlog(member)

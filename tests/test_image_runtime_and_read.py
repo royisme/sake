@@ -375,7 +375,7 @@ async def test_switching_to_non_vision_model_degrades_history_images(
     session = _build_session(tmp_path, provider, model="gpt-4o")
 
     await session.submit_user("inspect this", images=[att])
-    switch_provider(session, provider, profile="fake", model="o3-mini")  # type: ignore[arg-type]
+    switch_provider(session, provider, profile="fake", model="glm-5.1")  # type: ignore[arg-type]
     await session.submit_user("summarize earlier chart")
 
     first_user_msgs = [

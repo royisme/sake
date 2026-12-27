@@ -11,85 +11,28 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from sake.agent.runtime.telemetry import redact_secrets
+from sake.session.index_schema import SCHEMA_SQL, ensure_added_columns
+from sake.session.store import derive_title_from_entry_dict, is_untitled_title
 
 T = TypeVar("T")
 
-_SCHEMA_SQL = """
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
-PRAGMA temp_store=MEMORY;
-CREATE TABLE IF NOT EXISTS sessions (
-    session_id TEXT PRIMARY KEY, title TEXT NOT NULL, profile TEXT, model TEXT,
-    cwd TEXT NOT NULL, internal INTEGER NOT NULL DEFAULT 0, swarm_id TEXT,
-    owner_session_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-    file_mtime_ns INTEGER NOT NULL, file_size INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS tape_entries (
-    session_id TEXT NOT NULL, entry_id INTEGER NOT NULL, kind TEXT NOT NULL,
-    parent_id INTEGER, created_at TEXT NOT NULL, surface_op TEXT,
-    before_id INTEGER, keep_from_id INTEGER, source_entry_ids_json TEXT,
-    event_type TEXT, payload_json TEXT NOT NULL, summary_text TEXT NOT NULL,
-    PRIMARY KEY (session_id, entry_id)
-);
-CREATE VIRTUAL TABLE IF NOT EXISTS tape_fts USING fts5(
-    session_id UNINDEXED, entry_id UNINDEXED, kind UNINDEXED,
-    created_at UNINDEXED, content, tokenize='unicode61'
-);
-CREATE TABLE IF NOT EXISTS session_llm_calls (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
-    entry_id INTEGER NOT NULL, created_at TEXT NOT NULL, step INTEGER NOT NULL,
-    model TEXT, provider TEXT, prompt_tokens INTEGER NOT NULL,
-    cached_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL,
-    cost_usd REAL NOT NULL, latency_ms REAL NOT NULL, finish_reason TEXT,
-    is_error INTEGER NOT NULL, error_code TEXT, retry_attempt INTEGER NOT NULL,
-    retries_exhausted INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS session_tools (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
-    entry_id INTEGER NOT NULL, created_at TEXT NOT NULL, step INTEGER NOT NULL,
-    call_id TEXT NOT NULL, tool_name TEXT NOT NULL, status TEXT NOT NULL,
-    is_error INTEGER NOT NULL, error_code TEXT, latency_ms REAL NOT NULL,
-    spilled INTEGER NOT NULL, sandbox_denied INTEGER NOT NULL,
-    approval_blocked INTEGER NOT NULL, loop_gate INTEGER NOT NULL, args_hash TEXT
-);
-CREATE TABLE IF NOT EXISTS session_compactions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
-    entry_id INTEGER NOT NULL, created_at TEXT NOT NULL,
-    target_entry_id INTEGER NOT NULL, compacted INTEGER NOT NULL,
-    kept_from INTEGER NOT NULL, compactor TEXT, prefix_reused INTEGER NOT NULL,
-    overflow_triggered INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS session_prunes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
-    entry_id INTEGER NOT NULL, created_at TEXT NOT NULL,
-    target_entry_id INTEGER NOT NULL, before_id INTEGER NOT NULL,
-    affected_count INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS session_outcomes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
-    entry_id INTEGER NOT NULL, created_at TEXT NOT NULL, outcome TEXT NOT NULL,
-    stop_reason TEXT, steps INTEGER NOT NULL, prompt_tokens INTEGER NOT NULL,
-    completion_tokens INTEGER NOT NULL, total_cost_usd REAL NOT NULL,
-    latency_ms REAL NOT NULL, loop_gate INTEGER NOT NULL,
-    goal_round_limit INTEGER NOT NULL, judge_rejected INTEGER NOT NULL,
-    verification_failed INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_tape_sess ON tape_entries(session_id, entry_id);
-CREATE INDEX IF NOT EXISTS idx_llm_sess ON session_llm_calls(session_id);
-CREATE INDEX IF NOT EXISTS idx_tools_sess ON session_tools(session_id, tool_name);
-CREATE INDEX IF NOT EXISTS idx_comp_sess ON session_compactions(session_id);
-CREATE INDEX IF NOT EXISTS idx_out_sess ON session_outcomes(session_id);
-"""
 
 _EVENT_SPEC: dict[str, tuple[str, tuple[tuple[str, str, Any], ...]]] = {
     "trace.llm_call": (
-        "INSERT INTO session_llm_calls VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        # Named columns: migrated DBs have cache_write_tokens appended last
+        # by ALTER TABLE, so a positional VALUES would misalign there.
+        "INSERT INTO session_llm_calls (session_id, entry_id, created_at, step,"
+        " model, provider, prompt_tokens, cached_tokens, cache_write_tokens,"
+        " completion_tokens, cost_usd, latency_ms, finish_reason, is_error,"
+        " error_code, retry_attempt, retries_exhausted)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             ("step", "int", 1),
             ("model", "opt", None),
             ("provider", "opt", None),
             ("prompt_tokens", "int", 0),
             ("cached_tokens", "int", 0),
+            ("cache_write_tokens", "int", 0),
             ("completion_tokens", "int", 0),
             ("cost_usd", "float", 0.0),
             ("latency_ms", "float", 0.0),
@@ -193,7 +136,8 @@ class SessionIndex:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.executescript(_SCHEMA_SQL)
+        conn.executescript(SCHEMA_SQL)
+        ensure_added_columns(conn)
         return conn
 
     def _run_read_sync(self, fn: Callable[[sqlite3.Connection], T]) -> T:
@@ -278,6 +222,7 @@ def _parse_session_file(path: Path) -> dict[str, list[tuple[Any, ...]]] | None:
     out: dict[str, list[tuple[Any, ...]]] = {k: [] for k in (*_BASE_SQL, *_EVENT_SPEC)}
     raw_entries: list[dict[str, Any]] = []
     traces: set[str] = set()
+    derived_title: str | None = None
     for line in lines[1:]:
         try:
             obj = json.loads(line)
@@ -300,7 +245,11 @@ def _parse_session_file(path: Path) -> dict[str, list[tuple[Any, ...]]] | None:
                 and payload["type"].startswith("trace.")
             ):
                 traces.add(payload["type"])
+            if kind == "user" and derived_title is None:
+                derived_title = derive_title_from_entry_dict(entry)
         raw_entries.append(entry)
+    if derived_title is not None and is_untitled_title(str(meta.get("title", ""))):
+        meta["title"] = derived_title
     out["sessions"].append(
         (
             sid,
@@ -373,7 +322,16 @@ def _ingest_entry(
                 p.get("model") or meta.get("model"),
                 meta.get("profile"),
                 _int(u.get("prompt_tokens")),
-                _int(d.get("cached_tokens")),
+                _int(
+                    d.get("cached_tokens")
+                    or u.get("cached_tokens")
+                    or u.get("cache_read_input_tokens")
+                ),
+                _int(
+                    d.get("cache_write_tokens")
+                    or u.get("cache_write_tokens")
+                    or u.get("cache_creation_input_tokens")
+                ),
                 _int(u.get("completion_tokens")),
                 float(u.get("cost") or 0.0),
                 0.0,

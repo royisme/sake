@@ -638,10 +638,10 @@ def test_fraction_trigger_scales_with_model_window(
     )
 
     runtime.model = "claude-opus-4-8"
-    assert runtime._raw_compact_threshold() == 100_000  # 200_000 * 0.5
+    assert runtime._raw_compact_threshold() == 500_000  # 1_000_000 * 0.5
 
     runtime.model = "gemini-2.5-pro"
-    assert runtime._raw_compact_threshold() == 1_000_000  # 2_000_000 * 0.5
+    assert runtime._raw_compact_threshold() == 524_288  # 1_048_576 * 0.5
 
 
 # 20. fraction=None, idle_compact_at_tokens set → uses fixed threshold
@@ -815,6 +815,63 @@ def test_prune_skipped_below_minimum(
         if e.kind == TapeEntryKind.EVENT
     ]
     assert "tool_output_pruned" not in event_types
+
+
+@pytest.mark.asyncio
+async def test_idle_compact_prunes_when_only_the_reserve_crosses_the_prune_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    provider = FakeProvider([])
+    runtime = build_app_runtime(
+        tmp_path,
+        store=FileTapeStore(tmp_path / "sessions"),
+        provider=provider,
+    )
+    runtime.session.config.compact_policy = CompactPolicy(
+        prune_tool_output=True,
+        prune_protect_tokens=500,
+        prune_minimum_tokens=500,
+        reserve_tokens=8_000,
+    )
+    tape = runtime.session.tape
+    tape.append_user("turn")
+    tape.append_tool_result(
+        ToolResult(
+            tool_call_id="tc-big",
+            tool_name="bash",
+            status="ok",
+            content="x" * 20_000,
+        )
+    )
+    tape.append_tool_result(
+        ToolResult(
+            tool_call_id="tc-small",
+            tool_name="bash",
+            status="ok",
+            content="y" * 4_000,
+        )
+    )
+    tape.append(
+        TapeEntryKind.ASSISTANT,
+        {"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"},
+    )
+    estimate = runtime.estimate_context_tokens()
+    runtime.session.config.idle_compact_at_tokens = estimate + 8_000 - 500
+
+    await runtime._maybe_idle_compact()
+
+    event_types = [
+        e.payload.get("type")
+        for e in runtime.session.tape.entries
+        if e.kind == TapeEntryKind.EVENT
+    ]
+    assert "tool_output_pruned" in event_types
+    assert "idle_compact" not in event_types
+    assert "compaction.failed" not in event_types
+    assert not any(e.kind == TapeEntryKind.COMPACTION for e in tape.entries)
+    assert provider.calls == []
 
 
 # 24. ExtractCompactor end-to-end: no provider call; content has structure

@@ -16,7 +16,7 @@ from sake.provider.clients.openai_auto import OpenAIAutoClient
 from sake.provider.exceptions import APIStatusError
 from sake.provider.types.completion_response import CompletionResponse
 from sake.provider.types.provider_config import ProviderConfig
-from sake.provider.types.stream import StreamEvent
+from sake.provider.types.stream import StreamError, StreamEvent
 
 
 class _FakeClient:
@@ -28,10 +28,12 @@ class _FakeClient:
         create_raises: BaseException | None = None,
         stream_raises: BaseException | None = None,
         models: list[str] | None = None,
+        stream_events: list[StreamEvent] | None = None,
     ) -> None:
         self.create_raises = create_raises
         self.stream_raises = stream_raises
         self._models = models or []
+        self.stream_events = stream_events
         self.create_calls = 0
         self.stream_calls = 0
         self.list_calls = 0
@@ -50,8 +52,12 @@ class _FakeClient:
         self, messages: list[Any], model: str | None = None, **kwargs: Any
     ) -> AsyncIterator[StreamEvent]:
         self.stream_calls += 1
+        for event in self.stream_events or []:
+            yield event
         if self.stream_raises is not None:
             raise self.stream_raises
+        if self.stream_events is not None:
+            return
         yield StreamEvent(type="text", delta="hi")
         yield StreamEvent(type="done")
 
@@ -200,3 +206,98 @@ async def test_list_models_uses_chat_regardless_of_route():
     assert models == ["c1"]
     assert responses.list_calls == 0
     assert chat.list_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_stream_first_call_error_event_does_not_cache_true():
+    error = StreamEvent(
+        type="error",
+        error=StreamError(error_type="APIStatusError", message="boom"),
+    )
+    responses = _FakeClient(stream_events=[error])
+    chat = _FakeClient()
+    decided: list[bool] = []
+
+    async def _on(supports: bool) -> None:
+        decided.append(supports)
+
+    client = _build(responses, chat, on_decided=_on)
+    events = [e.type async for e in client.stream_chat_completion([], model="gpt-4o")]
+
+    assert events == ["error"]
+    assert client._use_responses is None
+    assert decided == []
+    assert chat.stream_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_stream_first_call_error_event_then_done_does_not_cache_true():
+    error = StreamEvent(
+        type="error",
+        error=StreamError(error_type="APIStatusError", message="boom"),
+    )
+    responses = _FakeClient(stream_events=[error, StreamEvent(type="done")])
+    chat = _FakeClient()
+    decided: list[bool] = []
+
+    async def _on(supports: bool) -> None:
+        decided.append(supports)
+
+    client = _build(responses, chat, on_decided=_on)
+    _ = [e.type async for e in client.stream_chat_completion([], model="gpt-4o")]
+
+    assert client._use_responses is None
+    assert decided == []
+
+
+@pytest.mark.asyncio
+async def test_stream_first_call_empty_stream_does_not_cache_true():
+    responses = _FakeClient(stream_events=[])
+    chat = _FakeClient()
+    decided: list[bool] = []
+
+    async def _on(supports: bool) -> None:
+        decided.append(supports)
+
+    client = _build(responses, chat, on_decided=_on)
+    events = [e.type async for e in client.stream_chat_completion([], model="gpt-4o")]
+
+    assert events == []
+    assert client._use_responses is None
+    assert decided == []
+
+
+@pytest.mark.asyncio
+async def test_stream_first_call_without_done_does_not_cache_true():
+    responses = _FakeClient(stream_events=[StreamEvent(type="text", delta="partial")])
+    chat = _FakeClient()
+    decided: list[bool] = []
+
+    async def _on(supports: bool) -> None:
+        decided.append(supports)
+
+    client = _build(responses, chat, on_decided=_on)
+    events = [e.type async for e in client.stream_chat_completion([], model="gpt-4o")]
+
+    assert events == ["text"]
+    assert client._use_responses is None
+    assert decided == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", ["text_delta", "tool_call_start", "done"])
+async def test_stream_404_after_committed_output_does_not_fall_back(committed: str):
+    responses = _FakeClient(
+        stream_events=[StreamEvent(type=committed)], stream_raises=_err(404)
+    )
+    chat = _FakeClient()
+    client = _build(responses, chat)
+    events: list[str] = []
+
+    with pytest.raises(APIStatusError):
+        async for event in client.stream_chat_completion([], model="gpt-4o"):
+            events.append(event.type)
+
+    assert events == [committed]
+    assert chat.stream_calls == 0
+    assert client._use_responses is None

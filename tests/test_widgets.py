@@ -57,6 +57,23 @@ async def test_composer_grows_height_on_text_change() -> None:
 
 
 @pytest.mark.asyncio
+async def test_composer_grows_height_on_soft_wrap() -> None:
+    """A long single line that soft-wraps grows the composer, not just newlines."""
+    app = _ComposerApp()
+    async with app.run_test(size=(40, 20)) as pilot:
+        composer = pilot.app.query_one("#prompt-input", Composer)
+        composer.focus()
+        composer.insert("word " * 20)
+        await pilot.pause()
+        assert "\n" not in composer.text
+        assert composer.styles.height.value == composer.wrapped_document.height > 1
+
+        await pilot.resize_terminal(80, 20)
+        await pilot.pause()
+        assert composer.styles.height.value == composer.wrapped_document.height
+
+
+@pytest.mark.asyncio
 async def test_composer_sets_self_explanatory_placeholder() -> None:
     """Composer stays clean with no persistent placeholder text clutter."""
     app = _ComposerApp()
@@ -81,10 +98,8 @@ class _SpinnerApp(App[None]):
 
 
 @pytest.mark.asyncio
-async def test_spinner_animates_over_time(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_spinner_animates_over_time() -> None:
     """R3: rendered text changes between ticks."""
-    monkeypatch.setenv("TERM", "xterm-256color")
-    monkeypatch.delenv("SAKE_NO_MOTION", raising=False)
     app = _SpinnerApp()
     async with app.run_test() as pilot:
         spinner = pilot.app.query_one("#spinner", ActionSpinner)
@@ -135,7 +150,7 @@ async def test_spinner_interrupt_finalises_and_cancels_timer() -> None:
 
         assert spinner._timer is None
         settled = _static_text(spinner)
-        assert "✗ Interrupted (" in settled
+        assert "⊘  Interrupted (" in settled
         assert "Cup set down" not in settled
 
 

@@ -10,8 +10,9 @@ from sake.agent.runtime.context_projection import (
     RuntimeContextProjection,
     RuntimeContextState,
 )
+from sake.agent.runtime.image_budget import ImageEvictionMemory, clamp_context_images
 from sake.agent.runtime.surface import entries_to_messages
-from sake.agent.runtime.tape import InMemoryTape, TapeEntry
+from sake.agent.runtime.tape import InMemoryTape, TapeEntry, TapeEntryKind
 from sake.agent.runtime.tokens import estimate_text_tokens
 from sake.agent.runtime.types import RuntimeConfig
 from sake.agent.tools import ToolRegistry
@@ -76,6 +77,8 @@ class ContextBuilder:
         self.reminders: list[tuple[int, str]] = []
         self._anchor_revision: int | None = None
         self._anchored_tape_len: int | None = None
+        self._anchored_boundary: tuple[int | None, int | None] | None = None
+        self._image_eviction = ImageEvictionMemory()
 
     def record_usage_attachments(self, usage_entry_id: int) -> None:
         """Remember which attachments the request behind a USAGE entry carried."""
@@ -93,6 +96,16 @@ class ContextBuilder:
         if system_content:
             messages.append(Message(role=Role.SYSTEM, content=system_content))
         projected = self.tape.provider_entries()
+        first_id = projected[0].id if projected else None
+        compaction_id = next(
+            (
+                entry.id
+                for entry in reversed(projected)
+                if entry.kind_value == TapeEntryKind.COMPACTION
+            ),
+            None,
+        )
+        boundary = (first_id, compaction_id)
         attachments = (
             await asyncio.to_thread(self.memory_attachment_resolver, projected)
             if self.memory_attachment_resolver is not None
@@ -100,28 +113,58 @@ class ContextBuilder:
         )
         self.last_attachments = dict(attachments or {})
         tape_messages = entries_to_messages(projected, memory_attachments=attachments)
-        messages.extend(self._with_reminders(tape_messages))
+        msg_entry_ids = [
+            entry.id
+            for entry in projected
+            if entry.kind_value
+            in (
+                TapeEntryKind.SYSTEM,
+                TapeEntryKind.USER,
+                TapeEntryKind.ASSISTANT,
+                TapeEntryKind.TOOL_RESULT,
+                TapeEntryKind.COMPACTION,
+            )
+        ]
+        clamped_tape, image_budget = clamp_context_images(
+            tape_messages,
+            budget=self.config.max_context_images,
+            step_percent=self.config.image_eviction_step_percent,
+            eviction_memory=self._image_eviction,
+            boundary=boundary,
+            message_ids=msg_entry_ids,
+        )
+        messages.extend(self._with_reminders(clamped_tape, boundary=boundary))
         return RuntimeContext(
             messages=messages,
             tool_specs=self.tools.model_specs(),
-            metadata={"workspace": str(self.config.workspace)},
+            metadata={
+                "workspace": str(self.config.workspace),
+                "image_budget": image_budget.to_metadata(),
+            },
         )
 
-    def _with_reminders(self, tape_messages: Sequence[Message]) -> list[Message]:
+    def _with_reminders(
+        self,
+        tape_messages: Sequence[Message],
+        *,
+        boundary: tuple[int | None, int | None] = (None, None),
+    ) -> list[Message]:
         projection = self.context_projection
         if projection is None or self.runtime_state is None:
             return list(tape_messages)
-        # Compaction or a rewind shortens the tape: every anchor then points into
-        # rewritten history, so the full state is re-anchored once at the new tail.
-        if (
-            self._anchored_tape_len is not None
-            and len(tape_messages) < self._anchored_tape_len
+        # Compaction, handoff, or rewind rewrites the visible prefix (even when
+        # the message count stays equal, e.g. 1 message replaced by 1 summary),
+        # so re-anchor whenever the tape shrinks or the visible boundary changes.
+        if self._anchored_tape_len is not None and (
+            len(tape_messages) < self._anchored_tape_len
+            or boundary != self._anchored_boundary
         ):
             projection.reset()
         if self._anchor_revision != projection.revision:
             self.reminders.clear()
             self._anchor_revision = projection.revision
         self._anchored_tape_len = len(tape_messages)
+        self._anchored_boundary = boundary
         delta = projection.diff_and_commit(self.runtime_state)
         if delta.rendered_reminder:
             self.reminders.append((len(tape_messages), delta.rendered_reminder))

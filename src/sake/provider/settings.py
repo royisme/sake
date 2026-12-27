@@ -11,7 +11,7 @@ Example ``sake.toml``::
     [providers.anthropic]
     model = "claude-opus-4-8"
     base_url = "https://my-proxy.example.com"
-    reasoning = "medium"   # off|low|medium|high; omit → registry default (off)
+    reasoning = "medium"  # off|low|medium|high|xhigh|max; omit → low or off
     max_tokens = 16000     # omit → registry/client default
 
 The profile name defaults to the provider name, so ``[providers.openai]`` needs no

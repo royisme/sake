@@ -12,6 +12,8 @@ def estimate_text_tokens(text: str, model: str | None) -> int:
     tiktoken_count = _count_with_tiktoken(text, model)
     if tiktoken_count is not None:
         return tiktoken_count
+    if text.isascii():
+        return max(1, math.ceil(len(text) / 4))
     ascii_count = sum(1 for ch in text if ord(ch) < 128)
     return max(1, math.ceil(ascii_count / 4) + (len(text) - ascii_count))
 

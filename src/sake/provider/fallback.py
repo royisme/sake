@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from typing import Any
@@ -9,7 +10,14 @@ from typing import Any
 from pydantic import BaseModel
 
 from sake.provider.client import ProviderClient
-from sake.provider.exceptions import AuthError, LlmError, is_retryable_error
+from sake.provider.exceptions import (
+    APIConnectionError,
+    AuthError,
+    ErrorClass,
+    LlmError,
+    is_retryable_error,
+)
+from sake.provider.streaming import COMMITTED_STREAM_EVENTS, closing_stream
 from sake.provider.types.completion_response import CompletionResponse
 from sake.provider.types.enums import ReasoningLevel
 from sake.provider.types.message import MessageInput
@@ -96,6 +104,13 @@ class FallbackProviderClient(ProviderClient):
         self._clock = clock
         self._circuits = [_Circuit() for _ in self.targets]
         super().__init__(config or ProviderConfig(model=self.targets[0][0].model))
+
+    def with_no_sdk_retries(self) -> FallbackProviderClient:
+        view = copy.copy(self)
+        view.targets = tuple(
+            (target, client.with_no_sdk_retries()) for target, client in self.targets
+        )
+        return view
 
     def request_options(
         self,
@@ -206,33 +221,45 @@ class FallbackProviderClient(ProviderClient):
             skipped.add(index)
             if source is not None and last_error is not None:
                 await self._emit(source, target, last_error, len(skipped))
-            streamed = False
+            committed = False
+            finished = False
             pending_start: StreamEvent | None = None
             failure: LlmError | None = None
             failure_event: StreamEvent | None = None
             try:
-                async for event in client.stream_chat_completion(
-                    messages, model=target.model, **kwargs
-                ):
-                    if event.type == "error":
-                        failure_event = event
-                        failure = (event.error or _UNNAMED_STREAM_ERROR).to_exception()
-                        break
-                    if not streamed and event.type == "stream_start":
-                        pending_start = event
-                        continue
-                    if pending_start is not None:
-                        yield pending_start
-                        pending_start = None
-                    streamed = True
-                    yield event
+                async with closing_stream(
+                    client.stream_chat_completion(
+                        messages, model=target.model, **kwargs
+                    )
+                ) as events:
+                    async for event in events:
+                        if event.type == "error":
+                            failure_event = event
+                            failure = (
+                                event.error or _UNNAMED_STREAM_ERROR
+                            ).to_exception()
+                            break
+                        if event.type == "stream_start":
+                            pending_start = event
+                            continue
+                        if pending_start is not None:
+                            yield pending_start
+                            pending_start = None
+                        committed = committed or event.type in COMMITTED_STREAM_EVENTS
+                        finished = finished or event.type == "done"
+                        yield event
             except LlmError as exc:
                 failure = exc
+            if failure is None and not finished:
+                failure = APIConnectionError(
+                    "stream ended without a done event",
+                    error_class=ErrorClass.TRANSIENT,
+                )
             if failure is None:
                 self._circuits[index].record_success()
                 return
             self._record_failure(index)
-            if not streamed and self._should_fallback(failure):
+            if not committed and self._should_fallback(failure):
                 source, last_error = target, failure
                 continue
             if failure_event is not None:

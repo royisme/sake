@@ -7,7 +7,7 @@ and reach App surface via ``__getattr__``/property delegations below.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -15,9 +15,11 @@ from textual.containers import VerticalScroll
 from textual.widgets.markdown import MarkdownStream
 
 from sake.agent.harness import TurnManager
+from sake.agent.harness.queues import BusyMode
 from sake.agent.runtime.events import PromptSuggestion, RuntimeEvent
 from sake.agent.runtime.tool_events import ToolEvent
 from sake.app.commands import SlashCommandRouter
+from sake.app.motion.reveal import RevealBuffer
 from sake.app.tui import (
     chrome,
     command_flow,
@@ -42,14 +44,17 @@ from sake.config import load_prefs
 from sake.provider.types import ImageAttachment, StreamEvent
 
 if TYPE_CHECKING:
+    import asyncio
+
     from sake.app.tui.app import SakeApp
 
 
 class SessionController:
     _CTRL_C_INTERRUPT_WINDOW = chrome.CTRL_C_INTERRUPT_WINDOW
 
-    def __init__(self, app: SakeApp) -> None:
+    def __init__(self, app: SakeApp, add_dirs: Sequence[Path] = ()) -> None:
         self.app = app
+        self._add_dirs = tuple(add_dirs)
         self._transcript = TranscriptView(self)
         self._runtime_bus_unsubs: list[Callable[[], None]] = []
         self._runtime_bus: Any = None
@@ -66,12 +71,36 @@ class SessionController:
         self._transcript.active_assistant = value
 
     @property
+    def _segment(self) -> Any:
+        return self._transcript.segment
+
+    @_segment.setter
+    def _segment(self, value: Any) -> None:
+        self._transcript.segment = value
+
+    @property
     def _active_stream(self) -> MarkdownStream | None:
         return self._transcript.active_stream
 
     @_active_stream.setter
     def _active_stream(self, value: MarkdownStream | None) -> None:
         self._transcript.active_stream = value
+
+    @property
+    def _reveal_buffer(self) -> RevealBuffer | None:
+        return self._transcript.reveal_buffer
+
+    @_reveal_buffer.setter
+    def _reveal_buffer(self, value: RevealBuffer | None) -> None:
+        self._transcript.reveal_buffer = value
+
+    @property
+    def _reveal_task(self) -> asyncio.Task[None] | None:
+        return self._transcript.reveal_task
+
+    @_reveal_task.setter
+    def _reveal_task(self, value: asyncio.Task[None] | None) -> None:
+        self._transcript.reveal_task = value
 
     @property
     def _active_spinner(self) -> ActionSpinner | None:
@@ -190,6 +219,8 @@ class SessionController:
                 ask_user=app.ask_user,
                 provider=app.provider,
                 trusted=app.trusted,
+                interactive=True,
+                add_dirs=self._add_dirs,
             )
 
         assert app.runtime is not None
@@ -204,6 +235,9 @@ class SessionController:
 
         host = ensure_host(app)
         app.active_session_id = host.adopt(app.runtime)
+        from sake.app.tui.turn_settlement import seed_success_dedup
+
+        seed_success_dedup(self, app.active_session_id, app.runtime)
         self.turns = host._manager_for(app.active_session_id)
         self.router = SlashCommandRouter(
             app.runtime,
@@ -251,27 +285,48 @@ class SessionController:
     async def _goodbye_exit(self) -> None:
         await chrome.goodbye_exit(self)
 
-    def _start_turn(self, text: str, images: tuple[ImageAttachment, ...] = ()) -> None:
-        turns.start_turn(self, text, images=images)
+    def _start_turn(
+        self,
+        text: str,
+        images: tuple[ImageAttachment, ...] = (),
+        busy_mode: BusyMode | None = None,
+    ) -> None:
+        turns.start_turn(self, text, images=images, busy_mode=busy_mode)
 
     @property
     def _run_turn(self) -> Any:
         return self.app._run_turn
 
     async def submit_text(
-        self, text: str, images: tuple[ImageAttachment, ...] = ()
+        self,
+        text: str,
+        images: tuple[ImageAttachment, ...] = (),
+        busy_mode: BusyMode | None = None,
     ) -> None:
-        await turns.submit_text(self, text, images=images)
+        await turns.submit_text(self, text, images=images, busy_mode=busy_mode)
 
     async def _submit_user_turn(
-        self, text: str, images: tuple[ImageAttachment, ...] = ()
+        self,
+        text: str,
+        images: tuple[ImageAttachment, ...] = (),
+        busy_mode: BusyMode | None = None,
     ) -> None:
-        await turns.submit_user_turn(self, text, images=images)
+        await turns.submit_user_turn(self, text, images=images, busy_mode=busy_mode)
 
     async def _run_agent_turn(
-        self, text: str, images: tuple[ImageAttachment, ...] = ()
+        self,
+        text: str,
+        images: tuple[ImageAttachment, ...] = (),
+        target_sid: str | None = None,
+        target_runtime: Any = None,
     ) -> Any:
-        return await turns.run_agent_turn(self, text, images=images)
+        return await turns.run_agent_turn(
+            self,
+            text,
+            images=images,
+            target_sid=target_sid,
+            target_runtime=target_runtime,
+        )
 
     async def _run_command(self, text: str) -> None:
         await command_flow.run_command(self, text)
@@ -333,9 +388,12 @@ class SessionController:
     async def _on_prompt_suggestion(self, event: PromptSuggestion) -> None:
         await suggestion.on_prompt_suggestion(self, event)
 
-    def _detach_runtime(self) -> None:
+    async def _detach_runtime(self) -> None:
+        # Unbind first: a text event landing while ``_stop_stream`` awaits
+        # would otherwise open a fresh segment that outlives the detach.
         if self.runtime is not None:
             detach_runtime_listeners(self, self.runtime)
+        await self._stop_stream()
 
     async def _stop_stream(self) -> None:
         await streaming.stop_stream(self)

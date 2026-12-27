@@ -85,6 +85,30 @@ def test_build_app_runtime_applies_session_step_budget(
     assert runtime.loop_config.max_steps == 80  # invalid env falls back
 
 
+def test_build_app_runtime_interactive_defaults_unlimited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("SAKE_MAX_STEPS", raising=False)
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    store = FileTapeStore(tmp_path / "sessions")
+
+    assert (
+        build_app_runtime(ws, store=store, interactive=True).loop_config.max_steps
+        is None
+    )
+    assert build_app_runtime(ws, store=store).loop_config.max_steps == 60
+
+    config.save_prefs(config.Prefs(max_steps=40))
+    assert (
+        build_app_runtime(ws, store=store, interactive=True).loop_config.max_steps == 40
+    )
+
+    monkeypatch.setenv("SAKE_MAX_STEPS", "0")
+    assert build_app_runtime(ws, store=store).loop_config.max_steps is None
+
+
 @pytest.mark.asyncio
 async def test_steering_follow_up_queue_drain_modes(
     tmp_path: Path,
@@ -411,7 +435,7 @@ async def test_slash_fork_creates_independent_session(
     assert "Forked into new session" in result.message
     # switched to a new session record
     assert runtime.record.meta.id != parent_id
-    assert runtime.record.meta.title == "Fork of New session"
+    assert runtime.record.meta.title == "Fork of original content"
     # the fork inherited the transcript
     msgs = [m.content for m in runtime.session.tape.provider_messages()]
     assert "original content" in msgs
@@ -546,11 +570,11 @@ async def test_models_picker_switches_when_other_chosen(
 
 
 @pytest.mark.asyncio
-async def test_models_never_falls_back_to_litellm_registry(
+async def test_models_never_falls_back_to_bundled_registry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Empty local catalog does NOT dump litellm.json models or switch blindly."""
+    """Empty local catalog does NOT dump bundled-registry models or switch blindly."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     provider = FakeProvider([])
     selected: list[tuple[str, str]] = []
@@ -1165,6 +1189,7 @@ async def test_doctor_reports_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    config.save_project_prefs(tmp_path, config.Prefs(compact_mode="claude"))
     runtime = build_app_runtime(tmp_path, store=FileTapeStore(tmp_path / "sessions"))
 
     out = (await SlashCommandRouter(runtime).run("/doctor")).message
@@ -1172,6 +1197,38 @@ async def test_doctor_reports_environment(
     assert "no provider" in out  # none configured in this test
     assert str(tmp_path) in out
     assert ".sake/skills" in out
+    assert "mode claude" in out
+    assert "trigger fixed" not in out
+    assert "trigger 90% of window capped at 400000" in out
+
+
+@pytest.mark.asyncio
+async def test_doctor_trigger_text_matches_mode_and_fraction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    runtime = build_app_runtime(
+        tmp_path, store=FileTapeStore(tmp_path / "sessions"), provider=FakeProvider([])
+    )
+    monkeypatch.setattr(runtime, "_context_window", lambda: 1_000_000)
+    policy = runtime.session.config.compact_policy
+
+    policy.mode = "sake"
+    policy.compact_at_context_fraction = None
+    assert "trigger fixed (~90000 tok)" in runtime.doctor()
+
+    policy.mode = "codex"
+    assert "trigger 90% of window (~900000 tok)" in runtime.doctor()
+
+    policy.mode = "claude"
+    assert "trigger 90% of window capped at 400000 (~360000 tok)" in runtime.doctor()
+
+    policy.compact_at_context_fraction = 0.5
+    assert "trigger 50% of window capped at 400000 (~200000 tok)" in runtime.doctor()
+
+    policy.mode = "sake"
+    assert "trigger 50% of window (~500000 tok)" in runtime.doctor()
 
 
 @pytest.mark.asyncio
@@ -1189,6 +1246,7 @@ async def test_audit_reports_session_and_safety(
     out = (await SlashCommandRouter(runtime).run("/audit")).message
 
     assert "sake audit" in out
+    assert "mode: sake" in out
     assert "context:" in out
     assert "active profile: work@m" in out
     assert "creds: resolved" in out
@@ -1907,7 +1965,7 @@ def test_resolve_subagent_runtime_shortcut_same_profile(
     )
     client, model, _ = runtime._resolve_subagent_runtime("sonnet")
     assert client is provider  # same profile → reuse parent client
-    assert model == "claude-sonnet-4-8"  # alias resolved
+    assert model == "claude-sonnet-4-6"  # alias resolved
 
 
 def test_resolve_subagent_runtime_cross_profile_uses_factory(
@@ -1982,7 +2040,7 @@ def test_resolve_subagent_runtime_slot_wins_over_shortcut(
     runtime.role_models = {"fast": "sonnet"}  # slot → a real shortcut spec
     client, model, _ = runtime._resolve_subagent_runtime("fast")
     assert client is provider  # same profile
-    assert model == "claude-sonnet-4-8"  # slot's spec, alias-resolved
+    assert model == "claude-sonnet-4-6"  # slot's spec, alias-resolved
 
 
 # ---------------------------------------------------------------------------
@@ -2017,7 +2075,7 @@ def test_resolve_role_runtime_same_profile_returns_session_client(
     runtime.role_models = {"thinking": "sonnet"}
     client, model = runtime.resolve_role_runtime("thinking")
     assert client is provider  # same profile → reuse parent client
-    assert model == "claude-sonnet-4-8"  # alias resolved
+    assert model == "claude-sonnet-4-6"  # alias resolved
 
 
 def test_resolve_role_runtime_cross_profile_calls_factory(
@@ -2074,7 +2132,7 @@ async def test_spawn_subagent_model_propagates_to_provider(
     runtime.session.tape.append_assistant_response(_response("reply"))
     answer = await runtime.spawn_subagent("do it", model="sonnet")
     assert answer == "sub-done"
-    assert provider.calls[0]["model"] == "claude-sonnet-4-8"
+    assert provider.calls[0]["model"] == "claude-sonnet-4-6"
 
 
 @pytest.mark.asyncio
@@ -2944,8 +3002,8 @@ def test_effective_max_tokens_falls_back_to_registry(
     )
     runtime.model = "claude-opus-4-8"
 
-    # Registry says 16_000 for claude-opus-4-8
-    assert runtime.effective_max_tokens() == 16_000
+    # Registry says 128_000 for claude-opus-4-8
+    assert runtime.effective_max_tokens() == 128_000
 
 
 def test_effective_max_tokens_none_for_unknown_model(
@@ -2997,7 +3055,8 @@ def test_provider_request_kwargs_contains_translated_options(
 
     kwargs = runtime._provider_request_kwargs()
 
-    assert kwargs["thinking"] == {"type": "enabled", "budget_tokens": 4096}
+    assert kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert kwargs["output_config"] == {"effort": "high"}
     assert kwargs["max_tokens"] == 8000
 
 
@@ -3305,3 +3364,112 @@ async def test_run_unknown_subcommand_shows_usage(
 
     out = await router.run("/run bogus")
     assert "usage:" in out.message.lower()
+
+
+@pytest.mark.asyncio
+async def test_mcp_call_approval_leads_with_target_and_marks_truncation() -> None:
+    prompts: list[str] = []
+
+    async def ask(question: Question) -> str:
+        prompts.append(question.prompt)
+        return "deny"
+
+    arguments = {"arguments": {"body": "x" * 900}, "server": "github", "tool": "merge"}
+    approval = ApprovalRequest(
+        request_id="approval-1",
+        tool_name="mcp__call",
+        tool_call_id="call_1",
+        side_effect="network",
+        permission="network",
+        arguments_summary=json.dumps(arguments, sort_keys=True),
+        options=[ApprovalOption("once", "Allow once"), ApprovalOption("deny", "Deny")],
+    ).bind()
+    await approval_event_handler(ask, set())(approval)
+
+    lines = prompts[0].splitlines()
+    assert lines[2:4] == ['server: "github"', 'tool: "merge"']
+    assert lines[4].startswith('arguments: {"body": "xxx')
+    assert lines[4].endswith("… [truncated, 912 chars total]")
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_respect_profile_allowlist_on_every_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sake.app.mcp_wiring import reload_mcp
+    from sake.capability.codemode.dispatcher import ExecutorDispatcher
+    from sake.profile import AgentProfile
+
+    monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("SAKE_MCP_MODE", raising=False)
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"docs": {"url": "https://example.com/mcp"}}}),
+        encoding="utf-8",
+    )
+    app = build_app_runtime(
+        tmp_path,
+        store=FileTapeStore(tmp_path / "sessions"),
+        trusted=True,
+        profile=AgentProfile(
+            name="reader", workspace=tmp_path, tools=frozenset({"read"})
+        ),
+    )
+    assert app.mcp_manager.configs
+
+    async def assert_mcp_absent() -> None:
+        assert app.session.tools.names() == ["read"]
+        assert "mcp__call" not in app.session.config.system_prompt
+        call = _tool_call("top", "mcp__call", '{"server": "docs", "tool": "x"}')
+        batch = await app.session.executor.execute([call])
+        assert batch.results[0].status == "unknown_tool"
+        dispatcher = ExecutorDispatcher(lambda: app.session)
+        assert not dispatcher.is_allowed("mcp__call")
+        nested = await dispatcher.dispatch("mcp__call", {"server": "docs"})
+        assert nested.metadata["error_code"] == "PTC_TOOL_NOT_ALLOWED"
+
+    await assert_mcp_absent()
+    app.mcp_manager.prepare_on_demand(app.mcp_manager.configs)
+    await assert_mcp_absent()
+    await reload_mcp(app)
+    await assert_mcp_absent()
+    app.reload_extensions()
+    await assert_mcp_absent()
+
+
+@pytest.mark.asyncio
+async def test_reload_rebuilds_job_tools_on_the_live_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sake.profile import AgentProfile
+
+    monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
+    app = build_app_runtime(
+        tmp_path, store=FileTapeStore(tmp_path / "sessions"), trusted=True
+    )
+
+    async def run_tool(name: str, arguments: dict[str, Any]) -> Any:
+        call = _tool_call(name, name, json.dumps(arguments))
+        return (await app.session.executor.execute([call])).results[0]
+
+    started = await run_tool("job_start", {"command": "echo still-here"})
+    job_id = started.metadata["job_id"]
+
+    app.reload_extensions()
+
+    assert {"job_start", "job_output", "job_wait", "job_kill"} <= set(
+        app.session.tools.names()
+    )
+    await run_tool("job_wait", {"job_id": job_id})
+    output = await run_tool("job_output", {"job_id": job_id})
+    assert "still-here" in output.content
+
+    restricted = build_app_runtime(
+        tmp_path,
+        store=FileTapeStore(tmp_path / "s2"),
+        trusted=True,
+        profile=AgentProfile(
+            name="r", workspace=tmp_path, tools=frozenset({"read", "job_output"})
+        ),
+    )
+    restricted.reload_extensions()
+    assert set(restricted.session.tools.names()) == {"read", "job_output"}

@@ -128,15 +128,19 @@ def test_load_prompt_pack_fragments_and_compact_policy(tmp_path: Path) -> None:
 
     defaults = CompactPolicy()
     assert compact_policy_from_prefs(config.Prefs()) == defaults
+    assert config.Prefs().compact_mode is None
+    assert compact_policy_from_prefs(config.Prefs()).mode == "sake"
     custom = compact_policy_from_prefs(
         config.Prefs(
             compactor="extract",
+            compact_mode="codex",
             compact_at_context_fraction=0.65,
             prune_tool_output=False,
         )
     )
     assert custom == CompactPolicy(
         compactor="extract",
+        mode="codex",
         compact_at_context_fraction=0.65,
         prune_tool_output=False,
     )
@@ -357,3 +361,82 @@ def test_app_runtime_and_coding_runtime_share_core_config_without_drift(
     for core_name in ("read", "write", "edit", "bash"):
         assert core_name in ui_free.session.tools.names()
         assert core_name in app_rt.session.tools.names()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trusted", "mode", "persists"),
+    [(True, "auto", True), (True, "plan", False), (False, "ro", False)],
+)
+async def test_read_only_session_spills_bounded_preview_without_writing(
+    tmp_path: Path, trusted: bool, mode: str, persists: bool
+) -> None:
+    from sake.agent.runtime.spill import ARTIFACTS_DIR, SpillStore
+
+    app = build_coding_runtime(
+        CodingRuntimeSpec(
+            workspace=tmp_path,
+            store=FileTapeStore(tmp_path / "sessions"),
+            trusted=trusted,
+        )
+    )
+    app._effective_permission_mode_fn = lambda: mode  # type: ignore[attr-defined]
+    await app.ensure_modes_ready()
+
+    preview, ref = await SpillStore().spill(
+        tmp_path, "c1", "HEAD" + "x" * 5000 + "TAIL", max_bytes=100
+    )
+
+    assert (ref is not None) is persists
+    assert (tmp_path / ARTIFACTS_DIR).exists() is persists
+    assert preview.startswith("HEAD") and preview.endswith("TAIL")
+    assert "output truncated to 100 bytes; full 5008 bytes" in preview
+    assert ("not saved" in preview) is not persists
+
+
+@pytest.mark.asyncio
+async def test_harness_phases_refuse_run_code_and_unsandboxed_activation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sake.agent.runtime import ToolPolicyRequest
+    from sake.agent.tools.types import ToolPermission, ToolSideEffect
+    from sake.capability.codemode import sandbox as sandbox_mod
+    from sake.capability.harness_adapter import (
+        AgentSessionHarnessAdapter,
+        _with_execution_rights,
+    )
+    from sake.capability.policy import policy_for_phase
+    from sake.capability.sandbox import SandboxUnavailableError
+    from sake.capability.tools.ptc import RunCodeInput
+    from sake.capability.workflow import (
+        HarnessPhase,
+        HarnessRunConfig,
+        HarnessRunState,
+    )
+
+    request = ToolPolicyRequest(
+        tool_name="run_code",
+        permission=ToolPermission.RUN_SHELL,
+        side_effect=ToolSideEffect.WRITE,
+        arguments=RunCodeInput(code="return 1"),
+        workspace=tmp_path,
+    )
+    execution = policy_for_phase(HarnessPhase.EXECUTION, repo_root=tmp_path)
+    verification = policy_for_phase(HarnessPhase.VERIFICATION, repo_root=tmp_path)
+    assert execution(request).allowed is False
+    assert verification(request).allowed is False
+    config = HarnessRunConfig(repo_root=tmp_path, goal="g")
+    state = HarnessRunState.model_construct(protected_paths=set())
+    fix = _with_execution_rights(verification, config, state)
+    assert (await fix(request)).allowed is False
+
+    async def _unavailable(_policy: object) -> None:
+        raise SandboxUnavailableError(("none",))
+
+    monkeypatch.setattr(sandbox_mod, "resolve_sandbox_backend", _unavailable)
+    monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("SAKE_CODEMODE", "only")
+    monkeypatch.setenv("SAKE_CODEMODE_UNSANDBOXED", "1")
+    adapter = AgentSessionHarnessAdapter(store=FileTapeStore(tmp_path / "sessions"))
+    with pytest.raises(RuntimeError, match="interactive session in a trusted"):
+        await adapter.execute(config, state, execution)

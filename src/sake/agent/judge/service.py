@@ -35,6 +35,11 @@ from dataclasses import dataclass
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from sake.agent.judge.prompts import JUDGE_SYSTEM, judge_user
+from sake.agent.runtime.aux_metering import (
+    AuxSink,
+    metered_with_retry,
+    no_sdk_retries,
+)
 from sake.agent.runtime.tokens import estimate_text_tokens
 from sake.provider import model_registry
 from sake.provider.client import ProviderClient
@@ -141,6 +146,8 @@ class JudgeService:
         self._provider = provider
         self._model = model
         self._system_prompt = system_prompt
+        self.tape: AuxSink | None = None
+        self.profile: str | None = None
 
     async def evaluate(
         self,
@@ -174,15 +181,22 @@ class JudgeService:
                 judge_failed=True,
                 reason="judge evidence exceeds context budget",
             )
+        client = no_sdk_retries(self._provider)
         try:
-            # temperature=0 reduces sampling variance; it is not determinism. Pass
-            # via kwargs so providers that don't honour it (some
-            # OAuth-only modes) silently ignore rather than error.
-            response = await self._provider.create_chat_completion(
-                [m.model_dump() for m in messages],
+            # temperature=0 reduces sampling variance where a provider accepts
+            # it; it is not determinism. The Anthropic client drops it.
+            response = await metered_with_retry(
+                lambda: client.create_chat_completion(
+                    [m.model_dump() for m in messages],
+                    model=self._model,
+                    temperature=0,
+                    max_tokens=min(1024, window // 4),
+                ),
+                self.tape,
+                source="judge",
+                caller="goal_judge",
                 model=self._model,
-                temperature=0,
-                max_tokens=min(1024, window // 4),
+                provider=self.profile,
             )
         except Exception as exc:  # provider failure becomes an unverified outcome
             log.warning("judge call failed (%s); leaving goal unverified", exc)

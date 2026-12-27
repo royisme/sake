@@ -6,9 +6,7 @@ hidden: true
 
 # compose:tdd — Test-Driven Development
 
-**NO PRODUCTION CODE WITHOUT A FAILING TEST FIRST.**
-
-This is non-negotiable in compose mode. Every change goes through red-green-refactor:
+Write a failing test before any production code. In compose mode every change goes through red-green-refactor:
 
 1. **RED.** Write a test that captures the requirement. Run it. **It must fail** for the right reason — the new behaviour doesn't exist yet, not because the test is malformed.
 2. **GREEN.** Write the smallest amount of production code that makes the test pass. Resist the urge to write more. Other tests will pull more code out of you.

@@ -20,6 +20,7 @@ from sake.agent.runtime import (
     TapeEntryKind,
     ToolExecutionStatus,
 )
+from sake.agent.runtime.surface import is_tool_pairing_balanced
 from sake.agent.runtime.types import ToolPolicyRequest
 from sake.agent.tools import (
     ToolDefinition,
@@ -812,6 +813,166 @@ async def test_cancelled_batch_tapes_result_for_every_tool_call(tmp_path) -> Non
     assert all("cancelled" in (message.content or "") for message in tool_messages)
 
 
+class _GatedFlushTape(InMemoryTape):
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.flush_error: BaseException | None = None
+
+    async def flush(self) -> None:
+        self.entered.set()
+        await self.release.wait()
+        if self.flush_error is not None:
+            raise self.flush_error
+
+
+def _side_effect_registry(counter: list[str]) -> ToolRegistry:
+    async def handler(input_data: BaseModel) -> ToolOutput:
+        data = EchoInput.model_validate(input_data.model_dump())
+        counter.append(data.value)
+        return ToolOutput(content=data.value)
+
+    return ToolRegistry(
+        [
+            ToolDefinition(
+                name="reader",
+                description="Read.",
+                input_model=EchoInput,
+                handler=handler,
+                side_effect=ToolSideEffect.READ,
+                permission=ToolPermission.READ_WORKSPACE,
+            ),
+            ToolDefinition(
+                name="writer",
+                description="Write.",
+                input_model=EchoInput,
+                handler=handler,
+                side_effect=ToolSideEffect.WRITE,
+                permission=ToolPermission.WRITE_WORKSPACE,
+            ),
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_flush_error_before_side_effect_batch_tapes_interrupted_results(
+    tmp_path,
+) -> None:
+    executed: list[str] = []
+    tape = _GatedFlushTape()
+    tape.flush_error = OSError("disk full")
+    session = RuntimeSession(
+        RuntimeConfig(workspace=tmp_path),
+        _side_effect_registry(executed),
+        tape=tape,
+    )
+    calls = [
+        _tool_call("call_1", "reader", '{"value": "a"}'),
+        _tool_call("call_2", "writer", '{"value": "b"}'),
+    ]
+    await session.append_assistant_response(_response("go", tool_calls=calls))
+    task = asyncio.create_task(session.execute_tool_calls(calls))
+    await asyncio.wait_for(tape.entered.wait(), 2)
+
+    tape.release.set()
+    with pytest.raises(OSError, match="disk full"):
+        await task
+
+    assert executed == []
+    results = [e for e in tape.entries if e.kind == TapeEntryKind.TOOL_RESULT]
+    assert [e.payload["tool_call_id"] for e in results] == ["call_1", "call_2"]
+    assert all(
+        json.loads(e.payload["content"])["error"] == "cancelled" for e in results
+    )
+    assert is_tool_pairing_balanced(tape.entries)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_flush_before_side_effect_batch_tapes_interrupted_results(
+    tmp_path,
+) -> None:
+    executed: list[str] = []
+    tape = _GatedFlushTape()
+    session = RuntimeSession(
+        RuntimeConfig(workspace=tmp_path),
+        _side_effect_registry(executed),
+        tape=tape,
+    )
+    calls = [
+        _tool_call("call_1", "reader", '{"value": "a"}'),
+        _tool_call("call_2", "writer", '{"value": "b"}'),
+    ]
+    await session.append_assistant_response(_response("go", tool_calls=calls))
+    task = asyncio.create_task(session.execute_tool_calls(calls))
+    await asyncio.wait_for(tape.entered.wait(), 2)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert executed == []
+    results = [e for e in tape.entries if e.kind == TapeEntryKind.TOOL_RESULT]
+    assert [e.payload["tool_call_id"] for e in results] == ["call_1", "call_2"]
+    assert all(
+        json.loads(e.payload["content"])["error"] == "cancelled" for e in results
+    )
+    assert is_tool_pairing_balanced(tape.entries)
+
+
+@pytest.mark.asyncio
+async def test_hook_rewrite_validation_error_becomes_invalid_arguments_result(
+    tmp_path,
+) -> None:
+    executed: list[str] = []
+
+    async def handler(input_data: BaseModel) -> ToolOutput:
+        data = EchoInput.model_validate(input_data.model_dump())
+        executed.append(data.value)
+        return ToolOutput(content=data.value)
+
+    registry = ToolRegistry(
+        [
+            ToolDefinition(
+                name="echo",
+                description="Echo.",
+                input_model=EchoInput,
+                handler=handler,
+                side_effect=ToolSideEffect.NONE,
+                permission=ToolPermission.READ_WORKSPACE,
+            )
+        ]
+    )
+    session = RuntimeSession.create(tmp_path, tools=registry)
+
+    def rewrite(event: BeforeToolCall) -> BeforeToolCall:
+        if event.tool_call_id == "c1":
+            return BeforeToolCall(
+                tool_call_id=event.tool_call_id,
+                tool_name=event.tool_name,
+                arguments={"wrong": True},
+            )
+        return event
+
+    session.bus.subscribe(rewrite, event_type=BeforeToolCall)
+    batch = await session.execute_tool_calls(
+        [
+            _tool_call("c1", "echo", '{"value": "bad"}'),
+            _tool_call("c2", "echo", '{"value": "good"}'),
+        ]
+    )
+
+    first, second = batch.results
+    assert first.status == ToolExecutionStatus.INVALID_ARGUMENTS
+    error = json.loads(first.content)
+    assert error["error"] == "validation_error"
+    assert error["source"] == "hook_rewrite"
+    assert first.metadata["source"] == "hook_rewrite"
+    assert second.status == ToolExecutionStatus.OK
+    assert second.content == "good"
+    assert executed == ["good"]
+
+
 @pytest.mark.asyncio
 async def test_context_builder_preserves_tool_call_ids(tmp_path) -> None:
     session = RuntimeSession.create(tmp_path, tools=create_core_registry())
@@ -994,3 +1155,114 @@ def _tool_result(call_id: str, name: str, content: str) -> ToolResult:
         status="ok",
         content=content,
     )
+
+
+@pytest.mark.asyncio
+async def test_flush_failure_records_interrupted_for_reused_call_id(tmp_path) -> None:
+    executed: list[str] = []
+    tape = _GatedFlushTape()
+    tape.flush_error = OSError("disk full")
+    session = RuntimeSession(
+        RuntimeConfig(workspace=tmp_path),
+        _side_effect_registry(executed),
+        tape=tape,
+    )
+    first = [_tool_call("call_read_0", "reader", '{"value": "first"}')]
+    await session.append_assistant_response(_response("first", tool_calls=first))
+    await session.execute_tool_calls(first)
+    second = [_tool_call("call_read_0", "writer", '{"value": "second"}')]
+    await session.append_assistant_response(_response("second", tool_calls=second))
+
+    task = asyncio.create_task(session.execute_tool_calls(second))
+    await asyncio.wait_for(tape.entered.wait(), 2)
+    tape.release.set()
+    with pytest.raises(OSError, match="disk full"):
+        await task
+
+    assert executed == ["first"]
+    results = [e for e in tape.entries if e.kind == TapeEntryKind.TOOL_RESULT]
+    assert [e.payload["tool_call_id"] for e in results] == [
+        "call_read_0",
+        "call_read_0",
+    ]
+    assert json.loads(results[-1].payload["content"])["error"] == "cancelled"
+    assert is_tool_pairing_balanced(tape.entries)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_flush_records_interrupted_for_reused_call_id(tmp_path) -> None:
+    executed: list[str] = []
+    tape = _GatedFlushTape()
+    session = RuntimeSession(
+        RuntimeConfig(workspace=tmp_path),
+        _side_effect_registry(executed),
+        tape=tape,
+    )
+    first = [_tool_call("call_read_0", "reader", '{"value": "first"}')]
+    await session.append_assistant_response(_response("first", tool_calls=first))
+    await session.execute_tool_calls(first)
+    second = [_tool_call("call_read_0", "writer", '{"value": "second"}')]
+    await session.append_assistant_response(_response("second", tool_calls=second))
+
+    task = asyncio.create_task(session.execute_tool_calls(second))
+    await asyncio.wait_for(tape.entered.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert executed == ["first"]
+    results = [e for e in tape.entries if e.kind == TapeEntryKind.TOOL_RESULT]
+    assert [e.payload["tool_call_id"] for e in results] == [
+        "call_read_0",
+        "call_read_0",
+    ]
+    assert json.loads(results[-1].payload["content"])["error"] == "cancelled"
+    assert is_tool_pairing_balanced(tape.entries)
+
+
+@pytest.mark.asyncio
+async def test_hook_rewrite_validation_sanitizes_secret_top_and_nested(
+    tmp_path,
+) -> None:
+    registry = ToolRegistry(
+        [
+            ToolDefinition(
+                name="echo",
+                description="Echo.",
+                input_model=EchoInput,
+                handler=echo_tool,
+                side_effect=ToolSideEffect.NONE,
+                permission=ToolPermission.READ_WORKSPACE,
+            )
+        ]
+    )
+    session = RuntimeSession.create(tmp_path, tools=registry)
+
+    def rewrite(event: BeforeToolCall) -> BeforeToolCall:
+        return BeforeToolCall(
+            tool_call_id=event.tool_call_id,
+            tool_name=event.tool_name,
+            arguments={"wrong": "DEMO_SECRET_TOKEN"},
+        )
+
+    session.bus.subscribe(rewrite, event_type=BeforeToolCall)
+    batch = await session.execute_tool_calls(
+        [_tool_call("c1", "echo", '{"value": "good"}')]
+    )
+    top = batch.results[0]
+    assert top.status == ToolExecutionStatus.INVALID_ARGUMENTS
+    assert "DEMO_SECRET_TOKEN" not in top.content
+    assert "DEMO_SECRET_TOKEN" not in json.dumps(top.metadata)
+    payload = json.loads(top.content)
+    assert payload["error"] == "validation_error"
+    assert payload["source"] == "hook_rewrite"
+
+    nested = await session.executor.dispatch_nested(
+        "echo", {"value": "good"}, parent_call_id="p1", seq=1
+    )
+    assert nested.status == ToolExecutionStatus.INVALID_ARGUMENTS
+    assert "DEMO_SECRET_TOKEN" not in nested.content
+    assert "DEMO_SECRET_TOKEN" not in json.dumps(nested.metadata)
+    nested_payload = json.loads(nested.content)
+    assert nested_payload["error"] == "validation_error"
+    assert nested_payload["source"] == "hook_rewrite"

@@ -8,6 +8,7 @@ terminal roster state per generation.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
@@ -41,6 +42,13 @@ class WakeRunner:
         )
         self._track(member.name, task)
 
+    def _advance(self, member: SwarmMember, state: MemberState) -> None:
+        member.state = state
+        member.state_changed_at = time.time()
+        sink = self._svc.state_change_sink
+        if sink is not None:
+            sink(member)
+
     def member_tasks(self, name: str) -> list[asyncio.Task[None]]:
         """Live dispatch tasks owned by one member."""
         return [task for task in self._member_tasks.get(name, ()) if not task.done()]
@@ -70,7 +78,7 @@ class WakeRunner:
                 seqs = member.pending_seqs
                 member.pending_seqs = []
                 member.delivered_seq = max(member.delivered_seq, *seqs)
-                member.state = MemberState.QUEUED
+                self._advance(member, MemberState.QUEUED)
                 member.stop_reason = None
                 run_gen = svc._bump_run_gen(name)
                 svc._wake_depth[name] = depth
@@ -105,7 +113,7 @@ class WakeRunner:
                 since=since,
                 mentions_only=mentions_only,
             )
-            member.state = MemberState.PARKING
+            self._advance(member, MemberState.PARKING)
             svc._persist()
             return [], True
 
@@ -131,7 +139,7 @@ class WakeRunner:
         text = self.render(seqs)
         async with self._svc._lock(name):
             if member.state is MemberState.QUEUED:
-                member.state = MemberState.WORKING
+                self._advance(member, MemberState.WORKING)
         try:
             submission = await self._svc._host.submit(
                 member.session_id,
@@ -199,7 +207,7 @@ class WakeRunner:
                 svc._stop(member, "tool_error")
                 svc._persist()
                 return
-            member.state = MemberState.WAITING
+            self._advance(member, MemberState.WAITING)
             member.stop_reason = None
             member.wait_since = intent.since
             member.mentions_only = intent.mentions_only
@@ -229,7 +237,7 @@ class WakeRunner:
         seqs = member.pending_seqs
         member.pending_seqs = []
         member.delivered_seq = max(member.delivered_seq, *seqs)
-        member.state = MemberState.QUEUED
+        self._advance(member, MemberState.QUEUED)
         run_gen = svc._bump_run_gen(member.name)
         svc._wake_depth[member.name] = depth
         self.spawn(member, run_gen, seqs)

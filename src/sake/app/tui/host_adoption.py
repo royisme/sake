@@ -9,6 +9,7 @@ active session is registered in it. Lifecycle ownership lives on the app
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from sake import config
@@ -23,15 +24,15 @@ if TYPE_CHECKING:
     from sake.app.tui.app import SakeApp
 
 
-def _session_factory(_runtime: Any) -> Any:
-    """The in-process host's session factory.
-
-    Resolves to ``build_app_runtime``, imported lazily to avoid a module-top
-    ``sake.app`` edge in the TUI's hot path.
-    """
+def default_session_factory(_runtime: Any = None) -> Any:
+    """Return the interactive session factory for the in-process host."""
     from sake.app.build import build_app_runtime
 
-    return build_app_runtime
+    return partial(build_app_runtime, interactive=True)
+
+
+def _session_factory(_runtime: Any) -> Any:
+    return default_session_factory(_runtime)
 
 
 def ensure_host(app: SakeApp) -> AgentHost:

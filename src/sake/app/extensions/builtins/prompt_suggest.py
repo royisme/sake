@@ -6,7 +6,7 @@ from typing import Any
 
 from sake import config
 from sake.agent.runtime.events import PromptSuggestion, RuntimeEvent
-from sake.agent.runtime.surface import injected_user_sources
+from sake.agent.runtime.surface import AUTO_INJECTED_SOURCES, injected_user_sources
 from sake.agent.runtime.tape import TapeEntryKind
 from sake.app.extensions.models import ExtensionAPI
 
@@ -53,7 +53,7 @@ def _build_prompt(tape: Any) -> str | None:
         entry = lineage[idx]
         if (
             entry.kind_value != TapeEntryKind.USER
-            or injected.get(entry.id) == "pre_stop"
+            or injected.get(entry.id) in AUTO_INJECTED_SOURCES
         ):
             continue
         content = entry.payload.get("content")

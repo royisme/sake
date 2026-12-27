@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from sake.app.tui.tool_views.bash import BashRenderer
 from sake.app.tui.tool_views.default import DefaultRenderer
+from sake.app.tui.tool_views.run_code import RunCodeRenderer
 from sake.app.tui.tool_views.view import ToolViewRenderer
 
 
@@ -37,5 +38,6 @@ class ToolViewRegistry:
 default_registry = ToolViewRegistry()
 default_registry.set_default(DefaultRenderer())
 default_registry.register("bash", BashRenderer())
+default_registry.register("run_code", RunCodeRenderer())
 
 __all__ = ["ToolViewRegistry", "default_registry"]

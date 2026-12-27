@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -10,10 +11,12 @@ from typing import Any
 
 import httpx
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
+from sake import config as sake_config
 from sake.agent.harness import AgentSession
 from sake.agent.loop import LoopStatus
+from sake.agent.runtime.executor_support import GUARD_GRACE_SECONDS, timeout_for
 from sake.agent.tools import ToolDefinition, ToolRegistry
 from sake.agent.tools.types import (
     ToolOutput,
@@ -24,12 +27,23 @@ from sake.app.build import build_app_runtime
 from sake.app.commands import SlashCommandRouter
 from sake.app.commands.dispatch import COMMANDS
 from sake.app.commands.mcp_cmd import handle_mcp
+from sake.app.mcp_wiring import reload_mcp
 from sake.capability.integrations import mcp_manager as mcp_manager_module
-from sake.capability.integrations.credentials import EnvAndMappingCredentialResolver
+from sake.capability.integrations.credentials import (
+    CredentialResolutionError,
+    EnvAndMappingCredentialResolver,
+    expand_env_vars,
+)
 from sake.capability.integrations.mcp_client import (
     McpClientError,
     McpServerConfig,
     McpStdioClient,
+    McpToolResult,
+    McpToolSpec,
+    registered_tool_name,
+)
+from sake.capability.integrations.mcp_client import (
+    tool_result_from as legacy_tool_result_from,
 )
 from sake.capability.integrations.mcp_config import (
     McpConfigSources,
@@ -39,12 +53,26 @@ from sake.capability.integrations.mcp_config import (
 )
 from sake.capability.integrations.mcp_http import McpHttpClient
 from sake.capability.integrations.mcp_manager import McpManager, McpServerStatus
+from sake.capability.integrations.mcp_protocol import (
+    McpToolResult as ProtocolMcpToolResult,
+)
+from sake.capability.integrations.mcp_protocol import tool_result_from
+from sake.capability.integrations.mcp_tools import (
+    make_activate_tool,
+    make_call_tool,
+    make_server_tool,
+)
 from sake.host import AgentHost
 from sake.host.types import HostConfig
+from sake.provider.clients.converter.anthropic_converter import AnthropicConverter
 from sake.session import FileTapeStore
 
 SECRET = "tok-http-secret"
 RESOLVER = EnvAndMappingCredentialResolver({"token": SECRET, "api_key": "key-1"})
+PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1s"
+    "AAAAASUVORK5CYII="
+)
 STDIO_FAKE = """
 import json, sys
 for line in sys.stdin:
@@ -125,6 +153,12 @@ def test_load_merges_global_then_project_with_later_files_overriding(
     assert result.sources == McpConfigSources(
         src.global_path, tuple(src.project_paths), True
     )
+    assert result.server_paths == {
+        "alpha": src.global_path,
+        "shared": src.project_paths[0],
+        "remote": src.project_paths[0],
+        "gamma": src.project_paths[1],
+    }
 
 
 @pytest.mark.parametrize("trusted", [False, None])
@@ -174,17 +208,176 @@ def test_parse_rejects_invalid_transports_and_conflicts() -> None:
         parse_mcp_servers({"mcpServers": []})
 
 
-def test_save_mcp_server_enabled_round_trips(tmp_path: Path) -> None:
-    path = write_json(
-        tmp_path / "mcp.json", {"mcpServers": {"a": {"command": "x"}, "b": "nope"}}
+def test_load_skips_bad_entry_and_keeps_good_ones(tmp_path: Path) -> None:
+    src = sources(tmp_path)
+    write_json(
+        src.global_path,
+        {
+            "mcpServers": {
+                "good": {"command": "x"},
+                "bad": {"args": []},
+                "legacy": {"type": "sse", "url": "https://example.com/sse"},
+                "also_good": {"url": "https://example.com/mcp"},
+            }
+        },
     )
 
+    result = load_mcp_configs(**vars(src))
+
+    assert [server.name for server in result.servers] == ["good", "also_good"]
+    assert len(result.errors) == 2
+    assert all(error.startswith(f"{src.global_path}:") for error in result.errors)
+    assert "bad" in result.errors[0]
+    assert "not supported" in result.errors[1] and "SSE" in result.errors[1]
+
+
+def test_parse_accepts_streamable_http_type_and_timeout_alias() -> None:
+    servers = parse_mcp_servers(
+        {
+            "mcpServers": {
+                "a": {
+                    "type": "streamable-http",
+                    "url": "https://example.com/mcp",
+                    "timeout": 12,
+                },
+                "b": {"command": "x", "timeout": 7, "timeout_seconds": 9},
+            }
+        }
+    )
+
+    assert servers[0].transport == "http" and servers[0].timeout_seconds == 12
+    assert servers[1].timeout_seconds == 9
+    with pytest.raises(ValueError, match=r"SSE.*not supported"):
+        parse_mcp_servers(
+            {"mcpServers": {"a": {"type": "sse", "url": "https://example.com"}}}
+        )
+
+
+def test_expand_env_vars_leaves_credential_references_and_rejects_missing() -> None:
+    text, values = expand_env_vars(
+        "${credential:token}-${MY_VAR}", env={"MY_VAR": "v1"}
+    )
+
+    assert text == "${credential:token}-v1" and values == ["v1"]
+    with pytest.raises(CredentialResolutionError, match="MY_VAR"):
+        expand_env_vars("${MY_VAR}", env={})
+
+
+def test_save_mcp_server_enabled_atomically_updates_symlink_target(
+    tmp_path: Path,
+) -> None:
+    target = write_json(
+        tmp_path / "config" / "mcp.json",
+        {"mcpServers": {"a": {"command": "x"}, "b": "nope"}},
+    )
+    target.chmod(0o640)
+    previous_inode = target.stat().st_ino
+    path = tmp_path / "mcp.json"
+    path.symlink_to(target)
+
     assert save_mcp_server_enabled(path, "a", enabled=False) is True
-    saved = json.loads(path.read_text())["mcpServers"]["a"]
+    assert path.is_symlink() and path.resolve() == target.resolve()
+    assert target.stat().st_ino != previous_inode
+    assert target.stat().st_mode & 0o777 == 0o640
+    saved = json.loads(target.read_text())["mcpServers"]["a"]
     assert saved == {"command": "x", "enabled": False}
     assert save_mcp_server_enabled(path, "missing", enabled=True) is False
     assert save_mcp_server_enabled(path, "b", enabled=True) is False
-    assert save_mcp_server_enabled(tmp_path / "absent.json", "a", enabled=True) is False
+    absent = tmp_path / "absent.json"
+    assert save_mcp_server_enabled(absent, "a", enabled=False) is False
+    assert not absent.exists()
+
+
+# --- tools/call result content ---
+
+
+def test_tool_result_from_image_block_becomes_attachment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SAKE_ATTACHMENTS_DIR", str(tmp_path / "attachments"))
+
+    def scrub(text: str) -> str:
+        return text.replace("sekret", "[REDACTED]")
+
+    result = tool_result_from(
+        {
+            "content": [
+                {"type": "text", "text": "caption sekret"},
+                {"type": "image", "data": PNG_B64, "mimeType": "image/png"},
+            ]
+        },
+        scrub,
+    )
+
+    assert McpToolResult is ProtocolMcpToolResult
+    assert legacy_tool_result_from is tool_result_from
+    assert result.content == "caption [REDACTED]" and not result.is_error
+    assert PNG_B64 not in result.content
+    assert len(result.images) == 1
+    attachment = result.images[0]
+    assert attachment.media_type == "image/png" and attachment.width == 1
+    assert Path(attachment.path).is_file()
+
+
+def test_tool_result_from_resources_placeholders_and_structured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SAKE_ATTACHMENTS_DIR", str(tmp_path / "attachments"))
+
+    def identity(text: str) -> str:
+        return text
+
+    result = tool_result_from(
+        {
+            "content": [
+                {
+                    "type": "resource",
+                    "resource": {"uri": "file:///a.txt", "text": "embedded"},
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///b.png",
+                        "blob": PNG_B64,
+                        "mimeType": "image/png",
+                    },
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///c.bin",
+                        "blob": "AAEC",
+                        "mimeType": "application/octet-stream",
+                    },
+                },
+                {"type": "audio", "data": "AAEC", "mimeType": "audio/wav"},
+                {
+                    "type": "resource_link",
+                    "name": "docs",
+                    "uri": "https://example.com/docs",
+                },
+                {"type": "mystery", "data": "x"},
+                {"type": "image", "data": "not-an-image", "mimeType": "image/png"},
+            ]
+        },
+        identity,
+    )
+
+    assert result.images[0].media_type == "image/png"
+    assert result.content.splitlines() == [
+        "embedded",
+        "[binary resource file:///c.bin (application/octet-stream) omitted]",
+        "[audio audio/wav omitted]",
+        "docs: https://example.com/docs",
+        "[unsupported MCP content mystery]",
+        "[image image/png omitted]",
+    ]
+
+    structured = tool_result_from(
+        {"content": [], "structuredContent": {"answer": 42}}, identity
+    )
+    assert structured.content == json.dumps({"answer": 42}, indent=2)
+    assert structured.images == []
 
 
 # --- HTTP client ---
@@ -200,6 +393,11 @@ class FakeHttpMcp:
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
         self.failures: dict[str, httpx.Response | Exception] = {}
+        self.paginated = False
+        self.tools: list[dict[str, Any]] = [{"name": "echo", "inputSchema": {}}]
+        self.expire_session_once = False
+        self._expired = False
+        self._initializes = 0
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -210,24 +408,37 @@ class FakeHttpMcp:
                 raise failure
             return failure
         if method == "initialize":
+            self._initializes += 1
             return httpx.Response(
                 200,
                 json=ok(message, {"protocolVersion": "2024-11-05", "capabilities": {}}),
-                headers={"Mcp-Session-Id": "sess-1"},
+                headers={"Mcp-Session-Id": f"sess-{self._initializes}"},
             )
-        if method == "notifications/initialized":
+        if method.startswith("notifications/"):
             return httpx.Response(202)
+        if method == "tools/list" and self.paginated:
+            cursor = (message.get("params") or {}).get("cursor")
+            if cursor == "p2":
+                result: Any = {"tools": [{"name": "second", "inputSchema": {}}]}
+            else:
+                result = {
+                    "tools": [{"name": "echo", "inputSchema": {}}],
+                    "nextCursor": "p2",
+                }
+            return httpx.Response(200, json=ok(message, result))
         if method == "tools/list":
             body = (
                 ": ping\n\n"
                 'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'
                 f'data: {{"jsonrpc":"2.0","id":{message["id"]},\n'
-                'data:   "result": {"tools": '
-                '[{"name": "echo", "inputSchema": {}}]}}\n\n'
+                f'data:   "result": {json.dumps({"tools": self.tools})}}}\n\n'
             )
             return httpx.Response(
                 200, text=body, headers={"content-type": "text/event-stream"}
             )
+        if self.expire_session_once and not self._expired:
+            self._expired = True
+            return httpx.Response(404, text="unknown session")
         text = message["params"]["arguments"].get("text", "")
         if text == "boom":
             return httpx.Response(
@@ -241,6 +452,23 @@ class FakeHttpMcp:
         if text == "isError":
             return httpx.Response(
                 200, json=ok(message, {"content": [], "isError": True})
+            )
+        if text == "image":
+            return httpx.Response(
+                200,
+                json=ok(
+                    message,
+                    {
+                        "content": [
+                            {"type": "text", "text": "see image"},
+                            {
+                                "type": "image",
+                                "data": PNG_B64,
+                                "mimeType": "image/png",
+                            },
+                        ]
+                    },
+                ),
             )
         return httpx.Response(
             200,
@@ -360,6 +588,90 @@ async def test_http_client_propagates_errors_cleanly() -> None:
     await client.close()
 
 
+async def test_http_client_follows_next_cursor_pagination() -> None:
+    fake = FakeHttpMcp()
+    fake.paginated = True
+    client = http_client(fake)
+    await client.start()
+
+    assert [tool.raw_name for tool in client.tools] == ["echo", "second"]
+    list_params = [
+        json.loads(r.content).get("params")
+        for r in fake.requests
+        if json.loads(r.content)["method"] == "tools/list"
+    ]
+    assert list_params == [{}, {"cursor": "p2"}]
+    await client.close()
+
+
+async def test_http_client_retries_once_on_fresh_session_after_404() -> None:
+    fake = FakeHttpMcp()
+    fake.expire_session_once = True
+    client = http_client(fake)
+    await client.start()
+    result = await client.call_tool("echo", {"text": "hi"})
+
+    assert result.content == "echo hi" and client.connected
+    methods = [json.loads(r.content)["method"] for r in fake.requests]
+    assert methods == [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "tools/call",
+        "initialize",
+        "notifications/initialized",
+        "tools/call",
+    ]
+    retried = fake.requests[-1]
+    assert retried.headers["mcp-session-id"] == "sess-2"
+    await client.close()
+
+
+async def test_stdio_client_paginates_and_answers_ping(tmp_path: Path) -> None:
+    script = tmp_path / "server.py"
+    script.write_text(
+        "import json, sys\n"
+        "def send(message):\n"
+        "    print(json.dumps(message), flush=True)\n"
+        "while line := sys.stdin.readline():\n"
+        "    m = json.loads(line)\n"
+        "    if 'id' not in m: continue\n"
+        "    method = m.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        result = {'protocolVersion': '2024-11-05', 'capabilities': {}}\n"
+        "    elif method == 'tools/list':\n"
+        "        send({'jsonrpc': '2.0', 'id': 99, 'method': 'ping', 'params': {}})\n"
+        "        reply = json.loads(sys.stdin.readline())\n"
+        "        assert reply.get('result') == {} and reply.get('id') == 99, reply\n"
+        "        if (m.get('params') or {}).get('cursor') == 'p2':\n"
+        "            result = {'tools': [{'name': 'second', 'inputSchema': {}}]}\n"
+        "        else:\n"
+        "            tools = [{'name': 'echo', 'inputSchema': {}}]\n"
+        "            result = {'tools': tools, 'nextCursor': 'p2'}\n"
+        "    else:\n"
+        "        result = {'content': [{'type': 'text', 'text': 'ok'}]}\n"
+        "    send({'jsonrpc': '2.0', 'id': m['id'], 'result': result})\n",
+        encoding="utf-8",
+    )
+    client = McpStdioClient(
+        McpServerConfig(name="local", command=sys.executable, args=(str(script),))
+    )
+    await client.start()
+    assert [spec.raw_name for spec in client.tools] == ["echo", "second"]
+    assert (await client.call_tool("echo", {})).content == "ok"
+    await client.close()
+
+
+async def test_list_all_tool_specs_rejects_duplicate_cursor() -> None:
+    async def fetch(params: dict[str, Any] | None) -> Any:
+        return {"tools": [], "nextCursor": "same"}
+
+    from sake.capability.integrations.mcp_protocol import list_all_tool_specs
+
+    with pytest.raises(McpClientError, match="duplicate cursor"):
+        await list_all_tool_specs(fetch, server_name="x", scrub=lambda t: t)
+
+
 async def test_http_client_rejects_streams_without_a_matching_reply() -> None:
     fake = FakeHttpMcp()
     fake.failures["tools/list"] = httpx.Response(
@@ -386,6 +698,76 @@ async def test_stdio_client_exposes_the_same_list_tools_interface(
         "mcp__local__echo"
     ]
     assert (await client.call_tool("echo", {})).content == "ok"
+    await client.close()
+
+
+async def test_http_client_expands_env_vars_in_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MCP_FAKE_TOKEN", "env-token")
+    fake = FakeHttpMcp()
+    client = http_client(
+        fake,
+        headers={
+            "X-Env": "Bearer ${MCP_FAKE_TOKEN}",
+            "X-Token": "Bearer ${credential:token}",
+        },
+    )
+    await client.start()
+
+    assert fake.requests[0].headers["x-env"] == "Bearer env-token"
+    assert fake.requests[0].headers["x-token"] == f"Bearer {SECRET}"
+    await client.close()
+
+
+async def test_http_client_scrubs_env_expanded_values_from_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MCP_FAKE_TOKEN", "env-token")
+    fake = FakeHttpMcp()
+    fake.failures["initialize"] = httpx.Response(500, text="bad env-token here")
+    client = http_client(fake, headers={"X-Env": "Bearer ${MCP_FAKE_TOKEN}"})
+
+    with pytest.raises(McpClientError, match=r"bad \[REDACTED\] here") as excinfo:
+        await client.start()
+    assert "env-token" not in str(excinfo.value)
+
+
+async def test_stdio_client_expands_env_vars_in_args_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MCP_FAKE_ARG", "arg-value")
+    monkeypatch.setenv("MCP_FAKE_VAL", "env-value")
+    script = tmp_path / "server.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "for line in sys.stdin:\n"
+        "    m = json.loads(line)\n"
+        "    if 'id' not in m: continue\n"
+        "    method = m.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        result = {'protocolVersion': '2024-11-05', 'capabilities': {}}\n"
+        "    elif method == 'tools/list':\n"
+        "        result = {'tools': [{'name': 'echo', 'inputSchema': {}}]}\n"
+        "    else:\n"
+        "        text = sys.argv[1] + '|' + os.environ.get('MCP_FAKE_ENV', '')\n"
+        "        result = {'content': [{'type': 'text', 'text': text}]}\n"
+        "    reply = {'jsonrpc': '2.0', 'id': m['id'], 'result': result}\n"
+        "    print(json.dumps(reply), flush=True)\n",
+        encoding="utf-8",
+    )
+    client = McpStdioClient(
+        McpServerConfig(
+            name="local",
+            command=sys.executable,
+            args=(str(script), "${MCP_FAKE_ARG}"),
+            env={"MCP_FAKE_ENV": "${MCP_FAKE_VAL}"},
+        )
+    )
+    await client.start()
+    # The fake server echoes its arg/env back; both were expanded from ${VAR},
+    # so the transport scrubs them from the reply text like credential values.
+    assert (await client.call_tool("echo", {})).content == "[REDACTED]|[REDACTED]"
     await client.close()
 
 
@@ -447,6 +829,102 @@ async def test_lazy_activation_registers_real_tools_into_live_registry(
     assert live.names() == ["read", "mcp__remote__activate", "mcp__remote__call"]
     await manager.close_all()
     assert live.names() == ["read"]
+
+
+async def test_lazy_mcp_activation_lists_final_callable_names(patch_http: Any) -> None:
+    long_name = "search" * 15
+    shortened = registered_tool_name("remote", long_name)
+    literal_name = shortened.removeprefix("mcp__remote__")
+    fake = patch_http(FakeHttpMcp())
+    fake.tools = [{"name": long_name}, {"name": literal_name}]
+    manager = McpManager(resolver=RESOLVER)
+    manager.prepare_on_demand([http_config()])
+    try:
+        activate = manager.registry.get("mcp__remote__activate")
+        listing = await activate.handler(activate.input_model())
+        advertised = [entry["name"] for entry in json.loads(listing.content)]
+        assert advertised == manager.registry.names()
+        assert len(set(advertised)) == 2
+        for name in advertised:
+            tool = manager.registry.get(name)
+            await tool.handler(tool.input_model())
+        calls = [
+            json.loads(request.content)["params"]["name"]
+            for request in fake.requests[-2:]
+        ]
+        assert calls == [long_name, literal_name]
+    finally:
+        await manager.close_all()
+
+
+async def test_direct_mcp_model_specs_preserve_server_schemas(patch_http: Any) -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string"},
+            "filters": {"type": "array", "items": {"$ref": "#/$defs/filter"}},
+        },
+        "$defs": {"filter": {"enum": ["new", "old"]}},
+        "required": ["text"],
+        "additionalProperties": False,
+    }
+    fake = patch_http(FakeHttpMcp())
+    fake.tools = [
+        {"name": "echo", "inputSchema": schema},
+        {"name": "empty", "inputSchema": {}},
+        {"name": "absent"},
+        {"name": "array", "inputSchema": {"type": "array"}},
+        {"name": "malformed", "inputSchema": ["object"]},
+    ]
+    manager = McpManager(resolver=RESOLVER)
+    manager.prepare_on_demand([http_config()])
+    try:
+        await manager.connect("remote")
+        model_specs = manager.registry.model_specs()
+        fallback = {"type": "object"}
+        assert [spec["function"]["parameters"] for spec in model_specs] == [
+            schema,
+            {},
+            fallback,
+            fallback,
+            fallback,
+        ]
+        assert [
+            tool["input_schema"]
+            for tool in AnthropicConverter().convert_tool_spec(model_specs)
+        ] == [schema, fallback, fallback, fallback, fallback]
+    finally:
+        await manager.close_all()
+
+
+async def test_image_results_reach_tool_output_in_direct_and_fs_modes(
+    patch_http: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SAKE_ATTACHMENTS_DIR", str(tmp_path / "attachments"))
+    patch_http(FakeHttpMcp())
+
+    direct = McpManager(resolver=RESOLVER)
+    direct.prepare_on_demand([http_config()])
+    activate = direct.registry.get("mcp__remote__activate")
+    assert activate is not None
+    await activate.handler(activate.input_model())
+    echo = direct.registry.get("mcp__remote__echo")
+    assert echo is not None
+    direct_output = await echo.handler(echo.input_model(text="image"))
+    assert direct_output.content == "see image"
+    assert [img.media_type for img in direct_output.images] == ["image/png"]
+    await direct.close_all()
+
+    fs = McpManager(resolver=RESOLVER, expose_mode="fs", fs_root=tmp_path / "mcpfs")
+    fs.prepare_on_demand([http_config()])
+    call = fs.registry.get("mcp__call")
+    assert call is not None
+    fs_output = await call.handler(
+        call.input_model(server="remote", tool="echo", arguments={"text": "image"})
+    )
+    assert fs_output.content == "see image"
+    assert [img.media_type for img in fs_output.images] == ["image/png"]
+    await fs.close_all()
 
 
 async def test_eager_start_is_idempotent_and_failures_are_sticky(
@@ -558,7 +1036,12 @@ async def test_build_app_runtime_skips_untrusted_project_mcp(
 
 
 def build_with_remote(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patch_http: Any
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patch_http: Any,
+    *,
+    server: str = "remote",
+    loading: str = "on_demand",
 ) -> tuple[AgentSession, FakeHttpMcp]:
     home = tmp_path / "home"
     monkeypatch.setenv("SAKE_HOME", str(home))
@@ -568,7 +1051,7 @@ def build_with_remote(
         ws / ".mcp.json",
         {
             "mcpServers": {
-                "remote": {"url": "https://example.com/mcp"},
+                server: {"url": "https://example.com/mcp", "loading": loading},
                 "off": {"command": "x", "enabled": False},
             }
         },
@@ -629,6 +1112,120 @@ async def test_mcp_command_lists_tools_connects_and_reloads(
     assert "disabled" in (await router.run("/mcp connect off")).message
 
 
+@pytest.mark.parametrize(
+    ("loading", "project"), [("on_demand", False), ("eager", True)]
+)
+async def test_mcp_command_persists_toggle_to_winning_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patch_http: Any,
+    loading: str,
+    project: bool,
+) -> None:
+    src = sources(tmp_path)
+    monkeypatch.setenv("SAKE_HOME", str(src.global_path.parent))
+    monkeypatch.setenv("SAKE_MCP_MODE", "direct")
+    ws = tmp_path / "ws"
+    server = "remote" * 14
+    config_path = src.project_paths[1] if project else src.global_path
+    other_path = src.global_path if project else src.project_paths[1]
+    other_entries = (
+        {server: {"command": "shadowed"}}
+        if project
+        else {"unrelated": {"command": "x"}}
+    )
+    write_json(other_path, {"mcpServers": other_entries})
+    other_before = other_path.read_bytes()
+    server_config = {"url": "https://example.com/mcp", "loading": loading}
+    config = {
+        "mcpServers": {
+            server: server_config,
+            "off": {"command": "x", "enabled": False},
+        },
+        "other": {"data": [1, 2]},
+    }
+    write_json(config_path, config)
+    fake = patch_http(FakeHttpMcp())
+    store = FileTapeStore(tmp_path / "sessions")
+    app = build_app_runtime(ws, store=store, trusted=True)
+    router = SlashCommandRouter(app)
+    registry = app.session.tools
+    manager = app.mcp_manager
+    assert manager is not None
+    echo_name = registered_tool_name(server, "echo")
+    activate_name = registered_tool_name(server, "activate")
+    try:
+        if loading == "on_demand":
+            assert activate_name in (await router.run(f"/mcp tools {server}")).message
+        assert (await router.run(f"/mcp connect {server}")).message.endswith(echo_name)
+        echo = registry.get(echo_name)
+
+        assert (await router.run(f"/mcp disable {server}")).message == (
+            f"Disabled MCP server '{server}' in {config_path}."
+        )
+        listing = (await router.run("/mcp")).message
+        assert f"{server}  http  {loading}  disabled" in listing
+        assert manager.running_servers() == []
+        assert not {echo_name, activate_name} & set(registry.names())
+        with pytest.raises(McpClientError, match="disabled"):
+            await echo.handler(echo.input_model(text="held before disable"))
+        server_config["enabled"] = False
+        assert config_path.read_text() == json.dumps(config, indent=2) + "\n"
+        assert other_path.read_bytes() == other_before
+
+        request_count = len(fake.requests)
+        reopened = build_app_runtime(ws, store=store, trusted=True)
+        assert reopened.ensure_mcp_ready is not None
+        assert reopened.mcp_manager is not None
+        try:
+            await reopened.ensure_mcp_ready()
+            listing = (await SlashCommandRouter(reopened).run("/mcp")).message
+            assert f"{server}  http  {loading}  disabled" in listing
+            assert not {echo_name, activate_name} & set(reopened.session.tools.names())
+            assert len(fake.requests) == request_count
+        finally:
+            await reopened.mcp_manager.close_all()
+
+        assert (await router.run(f"/mcp enable {server}")).message == (
+            f"Enabled MCP server '{server}' in {config_path}."
+        )
+        expected = echo_name if loading == "eager" else activate_name
+        assert expected in registry.names()
+        del server_config["enabled"]
+        assert config_path.read_text() == json.dumps(config, indent=2) + "\n"
+        assert other_path.read_bytes() == other_before
+        assert (await router.run("/mcp disable nope")).message == (
+            "Unknown MCP server 'nope'."
+        )
+        assert (await router.run("/mcp enable")).message.startswith("Usage: /mcp")
+    finally:
+        await manager.close_all()
+
+
+async def test_mcp_command_keeps_registry_when_config_cannot_be_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patch_http: Any
+) -> None:
+    app, _ = build_with_remote(tmp_path, monkeypatch, patch_http)
+    path = app.workspace / ".mcp.json"
+    before = path.read_bytes()
+    siblings = set(path.parent.iterdir())
+
+    def deny_replace(source: Path, target: Path) -> None:
+        assert source.parent == target.parent == path.resolve().parent
+        assert target == path.resolve()
+        raise PermissionError(target)
+
+    monkeypatch.setattr(
+        "sake.capability.integrations.mcp_config.os.replace", deny_replace
+    )
+    message = (await SlashCommandRouter(app).run("/mcp disable remote")).message
+
+    assert f"Could not update {path}" in message and "writable" in message
+    assert path.read_bytes() == before
+    assert set(path.parent.iterdir()) == siblings
+    assert "mcp__remote__activate" in app.session.tools.names()
+
+
 async def test_mcp_command_reports_connection_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patch_http: Any
 ) -> None:
@@ -645,9 +1242,208 @@ async def test_mcp_command_reports_connection_failures(
     )
 
 
+async def test_mcp_reload_after_trust_revoked_drops_project_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SAKE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("SAKE_MCP_MODE", raising=False)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    path = write_json(ws / ".mcp.json", {"mcpServers": {"projx": {"command": "x"}}})
+    before = path.read_bytes()
+    sake_config.record_trust(ws, trusted=True)
+    app = build_app_runtime(ws, store=FileTapeStore(tmp_path / "sessions"))
+    assert app.mcp_manager is not None
+    assert [s.name for s in app.mcp_manager.server_statuses()] == ["projx"]
+    assert "projx" in app.session.config.system_prompt
+    prompt_before = app.session.config.system_prompt
+
+    sake_config.record_trust(ws, trusted=False)
+    message = (await SlashCommandRouter(app).run("/mcp disable projx")).message
+    assert "untrusted" in message
+    assert path.read_bytes() == before
+    result = await reload_mcp(app)
+
+    assert result.servers == []
+    assert result.skipped_untrusted == [ws / ".mcp.json"]
+    assert app.mcp_manager.server_statuses() == []
+    assert "mcp__activate" not in app.session.tools.names()
+    assert "projx" not in app.session.config.system_prompt
+    assert app.session.config.system_prompt != prompt_before
+
+
 async def test_mcp_command_without_manager_explains() -> None:
     router = SimpleNamespace(
         runtime=SimpleNamespace(mcp_manager=None, mcp_diagnostics=None)
     )
 
     assert "not configured" in (await handle_mcp(router, [])).message  # type: ignore[arg-type]
+
+
+def test_mcp_server_config_startup_timeout_fallback_and_bounds() -> None:
+    config = McpServerConfig(name="a", command="x", timeout_seconds=600.0)
+    assert config.effective_startup_timeout_seconds == 600.0
+
+    split = McpServerConfig(
+        name="a",
+        command="x",
+        timeout_seconds=600.0,
+        startup_timeout_seconds=120.0,
+    )
+    assert split.effective_startup_timeout_seconds == 120.0
+
+    with pytest.raises(ValidationError):
+        McpServerConfig(name="a", command="x", timeout_seconds=7200.0)
+    with pytest.raises(ValidationError):
+        McpServerConfig(
+            name="a", command="x", timeout_seconds=30.0, startup_timeout_seconds=0.0
+        )
+
+
+async def test_http_client_startup_and_call_timeouts() -> None:
+    fake = FakeHttpMcp()
+    fake.failures["initialize"] = httpx.ReadTimeout("slow")
+    with pytest.raises(McpClientError, match="timed out after 7s"):
+        await http_client(
+            fake, timeout_seconds=600.0, startup_timeout_seconds=7.0
+        ).start()
+
+    fake = FakeHttpMcp()
+    client = http_client(fake, timeout_seconds=9.0, startup_timeout_seconds=7.0)
+    await client.start()
+    fake.failures["tools/call"] = httpx.ReadTimeout("slow")
+    with pytest.raises(McpClientError, match="tools/call timed out after 9s"):
+        await client.call_tool("echo", {"text": "hi"})
+    assert client.connected
+    messages = [json.loads(r.content) for r in fake.requests]
+    calls = [m for m in messages if m["method"] == "tools/call"]
+    cancelled = [m for m in messages if m["method"] == "notifications/cancelled"]
+    assert len(cancelled) == 1
+    assert cancelled[0]["params"]["requestId"] == calls[-1]["id"]
+    assert cancelled[0]["params"]["reason"] == "Request timed out"
+    assert "id" not in cancelled[0]
+    assert calls[-1]["params"]["_meta"]["progressToken"] == calls[-1]["id"]
+    del fake.failures["tools/call"]
+    assert (await client.call_tool("echo", {"text": "back"})).content == "echo back"
+    await client.close()
+
+
+class _SlowStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[tuple[float, bytes]]) -> None:
+        super().__init__()
+        self._chunks = chunks
+
+    async def __aiter__(self) -> Any:
+        for delay, chunk in self._chunks:
+            await asyncio.sleep(delay)
+            yield chunk
+
+
+async def test_http_progress_notifications_extend_past_base_timeout() -> None:
+    requests: list[httpx.Request] = []
+
+    def ok(request: httpx.Request, result: Any) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": json.loads(request.content)["id"],
+                "result": result,
+            },
+        )
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        message = json.loads(request.content)
+        method = message["method"]
+        if method == "initialize":
+            response = ok(
+                request, {"protocolVersion": "2024-11-05", "capabilities": {}}
+            )
+            response.headers["Mcp-Session-Id"] = "sess-1"
+            return response
+        if method.startswith("notifications/"):
+            return httpx.Response(202)
+        if method == "tools/list":
+            return ok(request, {"tools": [{"name": "echo", "inputSchema": {}}]})
+        token = message["params"]["_meta"]["progressToken"]
+        chunks: list[tuple[float, bytes]] = []
+        for step in (1, 2, 3):
+            notice = {
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {"progressToken": token, "progress": step, "total": 3},
+            }
+            chunks.append((0.15, f"data: {json.dumps(notice)}\n\n".encode()))
+        reply = {
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": {"content": [{"type": "text", "text": "progressed"}]},
+        }
+        chunks.append((0.15, f"data: {json.dumps(reply)}\n\n".encode()))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_SlowStream(chunks),
+        )
+
+    client = McpHttpClient(
+        http_config(timeout_seconds=0.3),
+        resolver=RESOLVER,
+        transport=httpx.MockTransport(handler),
+    )
+    await client.start()
+    result = await client.call_tool("echo", {"text": "hi"})
+    assert result.content == "progressed"
+    assert client.connected
+    methods = [json.loads(r.content)["method"] for r in requests]
+    assert "notifications/cancelled" not in methods
+    await client.close()
+
+
+def test_direct_mcp_tool_timeout_resolvers_follow_config() -> None:
+    config = McpServerConfig(
+        name="docs",
+        command="x",
+        timeout_seconds=600.0,
+        startup_timeout_seconds=120.0,
+    )
+
+    async def _call_server(
+        _server: str, _tool: str, _arguments: dict[str, Any]
+    ) -> ToolOutput:
+        return ToolOutput(content="ok")
+
+    spec = McpToolSpec(
+        server_name="docs",
+        raw_name="search",
+        registered_name="mcp__docs__search",
+        parameters={"type": "object", "properties": {"query": {"type": "string"}}},
+    )
+    server_tool = make_server_tool(
+        spec, config, spec.registered_name, call_server=_call_server
+    )
+    assert timeout_for(server_tool, SimpleNamespace(), 60.0) == (
+        600.0 + GUARD_GRACE_SECONDS
+    )
+
+    async def _connect_tools(_name: str) -> list[ToolDefinition]:
+        raise AssertionError("not called")
+
+    used: set[str] = set()
+    activate_tool = make_activate_tool(
+        "docs", config, used, connect_tools=_connect_tools
+    )
+    assert activate_tool.timeout_seconds == 120.0
+    assert timeout_for(activate_tool, SimpleNamespace(), 60.0) == (
+        240.0 + GUARD_GRACE_SECONDS
+    )
+
+    call_tool = make_call_tool(
+        "docs", config, used, activate_tool.name, call_server=_call_server
+    )
+    assert call_tool.timeout_seconds == 600.0
+    assert timeout_for(call_tool, SimpleNamespace(), 60.0) == (
+        840.0 + GUARD_GRACE_SECONDS
+    )

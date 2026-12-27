@@ -6,8 +6,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from rich.text import Text
+from textual.message import Message
 from textual.widgets import Static
 
+from sake.agent.harness.queues import BusyMode
 from sake.agent.loop.types import QueuedUserMessage
 from sake.app.tui.attachments import format_user_transcript
 from sake.app.tui.theme import SakeTheme, get_theme, theme_for_app
@@ -75,7 +77,43 @@ class PendingQueueBar(Static):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__("", **kwargs)
         self._items: list[PendingQueueItem] = []
+        self._revision: int | None = None
+        self._runtime_ref: Any = None
         self.display = False
+
+    class RecallRequested(Message):
+        """Posted when the pending strip is clicked to recall its bottom item."""
+
+        def __init__(
+            self,
+            revision: int | None,
+            mode: BusyMode | None,
+            runtime: Any,
+        ) -> None:
+            super().__init__()
+            self.revision = revision
+            self.mode: BusyMode | None = mode
+            self.runtime = runtime
+
+    def on_click(self) -> None:
+        self.post_message(
+            self.RecallRequested(self._revision, self.bottom_mode, self._runtime_ref)
+        )
+
+    @property
+    def revision(self) -> int | None:
+        return self._revision
+
+    @property
+    def runtime_ref(self) -> Any:
+        return self._runtime_ref
+
+    @property
+    def bottom_mode(self) -> BusyMode | None:
+        if not self._items:
+            return None
+        mode = self._items[-1].mode
+        return mode if mode in ("steer", "follow_up") else None  # type: ignore[return-value]
 
     @property
     def items(self) -> tuple[PendingQueueItem, ...]:
@@ -103,8 +141,13 @@ class PendingQueueBar(Static):
                 text.append("\n")
             tag = "steer" if item.mode == "steer" else "queued"
             text.append("◷ ", style=accent)
-            text.append(f"{tag}: ", style=muted)
+            text.append(
+                f"{tag}: ",
+                style=resolved.style("teal", bold=True) if tag == "steer" else muted,
+            )
             text.append(_one_line(item.display_text or item.raw_text), style=fg)
+            if idx == len(items) - 1:
+                text.append("  ↑ edit", style=muted)
         return text
 
     def _sync(self) -> None:
@@ -130,6 +173,7 @@ class PendingQueueBar(Static):
                 mode=mode,
             )
         )
+        self._revision = None
         self._sync()
 
     def consume_matching(
@@ -146,18 +190,40 @@ class PendingQueueBar(Static):
             ):
                 continue
             self._items.pop(idx)
+            self._revision = None
             self._sync()
             return True
         return False
 
     def sync_from_runtime(self, runtime: Any) -> None:
         """Replace displayed items with the active session's pending queues."""
-        self._items = _extract_queue_items(runtime) if runtime is not None else []
+        self._runtime_ref = runtime
+        snapshot_fn = (
+            getattr(runtime, "pending_snapshot", None) if runtime is not None else None
+        )
+        if callable(snapshot_fn):
+            snap: Any = snapshot_fn()
+            self._revision = snap.revision
+            self._items = [
+                PendingQueueItem(
+                    raw_text=str(entry.text),
+                    display_text=format_user_transcript(
+                        str(entry.text), getattr(entry, "images", ())
+                    ),
+                    mode=str(getattr(entry, "mode", "follow_up")),
+                )
+                for entry in snap.items
+            ]
+        else:
+            self._revision = None
+            self._items = _extract_queue_items(runtime) if runtime is not None else []
         self._sync()
 
     def clear(self) -> None:
         """Clear all displayed pending items."""
         self._items.clear()
+        self._revision = None
+        self._runtime_ref = None
         self._sync()
 
     def refresh_theme(self) -> None:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate ``src/sake/provider/model_data/litellm.json`` from upstream LiteLLM.
+"""Regenerate ``src/sake/provider/model_data/models_dev.json`` from models.dev.
 
 Usage::
 
@@ -8,20 +8,24 @@ Usage::
 
 Why this exists
 ---------------
-LiteLLM publishes a 1.5 MB ``model_prices_and_context_window_backup.json``
-covering ~2700 models with context windows, capability bits, and pricing.
-Sake's :mod:`sake.provider.model_registry` consumes a *filtered, frozen*
-snapshot of that file: chat-mode models, providers we route to today.
-Filtering at sync time keeps load time dumb (~80 KB JSON, parsed once).
+models.dev publishes ``api.json`` covering provider model catalogues with
+context windows, output caps, capability bits, reasoning efforts, and
+pricing. Sake's :mod:`sake.provider.model_registry` consumes a *filtered,
+frozen* snapshot of that file: only tool-calling chat models, keyed by
+raw model id for first-party and gateway providers alike (first-party
+wins a collision, since every lookup caller passes the raw id a profile
+configured). Filtering at sync time keeps load time dumb (one compact
+JSON, parsed once).
 
 The script is deterministic — the output is byte-identical given the same
-upstream content. It writes ``model_data/SOURCE.md`` with the upstream
-commit sha and capture timestamp so a reviewer can diff snapshots cleanly.
+upstream content. It writes ``model_data/SOURCE.md`` with the source URL,
+capture timestamp, entry count, and size so a reviewer can diff snapshots
+cleanly.
 
 License
 -------
-LiteLLM is MIT-licensed; the redistributed snapshot retains attribution
-through ``SOURCE.md``. See ``docs/tasks/model-registry-sync-plan.md`` §R1.
+models.dev is MIT-licensed; the redistributed snapshot retains attribution
+through ``SOURCE.md``.
 """
 
 from __future__ import annotations
@@ -30,88 +34,52 @@ import argparse
 import datetime as _dt
 import json
 import sys
-import urllib.error
 import urllib.request
 from pathlib import Path
 
-# --- Configuration -----------------------------------------------------------
+MODELS_DEV_URL = "https://models.dev/api.json"
 
-UPSTREAM_RAW = (
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/"
-    "litellm/model_prices_and_context_window_backup.json"
+# First-party providers sake routes to directly: bare model ids.
+BARE_PROVIDERS: tuple[str, ...] = (
+    "anthropic",
+    "openai",
+    "google",
+    "zai",
+    "deepseek",
+    "xai",
+    "mistral",
+    "moonshotai",
 )
-UPSTREAM_COMMIT_API = (
-    "https://api.github.com/repos/BerriAI/litellm/commits/main"
-    "?path=litellm/model_prices_and_context_window_backup.json&per_page=1"
-)
-
-# Providers we route to today, plus next-up candidates. Bedrock / Vertex /
-# Azure variants are intentionally excluded for now — sake doesn't route
-# there and they bloat the snapshot by ~600 entries. Flip the allowlist
-# when those routes ship.
-PROVIDER_ALLOWLIST: frozenset[str] = frozenset(
-    {
-        "openai",
-        "anthropic",
-        "gemini",
-        "deepseek",
-        "xai",
-        "mistral",
-        "groq",
-        "cohere_chat",
-        "cerebras",
-        "moonshot",
-        "zai",
-        "perplexity",
-        "openrouter",
-    }
+# Gateway providers: keyed by raw model id, unless a first-party provider
+# (processed first) or an earlier gateway already claimed that id.
+GATEWAY_PROVIDERS: tuple[str, ...] = (
+    "openrouter",
+    "groq",
+    "cerebras",
+    "cohere",
+    "perplexity",
 )
 
-# Fields we keep on every entry. Anything else is stripped to keep the
-# snapshot small and the schema obvious.
-KEEP_FIELDS: frozenset[str] = frozenset(
-    {
-        # window / output caps
-        "max_input_tokens",
-        "max_output_tokens",
-        "max_tokens",
-        # routing
-        "litellm_provider",
-        "mode",
-        # capabilities
-        "supports_function_calling",
-        "supports_response_schema",
-        "supports_reasoning",
-        "supports_vision",
-        "supports_prompt_caching",
-        "supports_tool_choice",
-        "supports_pdf_input",
-        "supports_native_streaming",
-        "supports_system_messages",
-        # pricing (kept for future cost panel; not rendered yet)
-        "input_cost_per_token",
-        "output_cost_per_token",
-        "cache_read_input_token_cost",
-        # lifecycle
-        "deprecation_date",
-        # provenance
-        "source",
-    }
-)
-
-# Output paths (relative to repo root).
-OUT_JSON = Path("src/sake/provider/model_data/litellm.json")
+OUT_MODELS_DEV_JSON = Path("src/sake/provider/model_data/models_dev.json")
 OUT_SOURCE_MD = Path("src/sake/provider/model_data/SOURCE.md")
 
 # Hard size cap so a future upstream explosion is caught immediately.
-MAX_OUTPUT_BYTES = 200_000
+MAX_OUTPUT_BYTES = 400_000
 
-
-# --- Networking --------------------------------------------------------------
+_COST_FIELDS = (
+    ("input", "input_cost_per_token"),
+    ("output", "output_cost_per_token"),
+    ("cache_read", "cache_read_input_token_cost"),
+)
+_CAPABILITY_FIELDS = (
+    ("tool_call", "supports_function_calling"),
+    ("structured_output", "supports_response_schema"),
+    ("reasoning", "supports_reasoning"),
+)
 
 
 def _fetch(url: str, *, timeout: float = 30.0) -> bytes:
-    """``urlopen`` with a UA so GitHub's API doesn't 403 anonymous calls."""
+    """``urlopen`` with a UA so the upstream doesn't 403 anonymous calls."""
     req = urllib.request.Request(
         url, headers={"User-Agent": "sake-model-registry-sync"}
     )
@@ -119,97 +87,106 @@ def _fetch(url: str, *, timeout: float = 30.0) -> bytes:
         return resp.read()
 
 
-def fetch_upstream_json() -> dict[str, object]:
-    raw = _fetch(UPSTREAM_RAW)
+def fetch_models_dev_json() -> dict[str, object]:
+    raw = _fetch(MODELS_DEV_URL)
     return json.loads(raw)
 
 
-def fetch_upstream_sha() -> str | None:
-    """Return the most-recent commit sha touching the model-prices file.
+def _filter_entry(entry: dict[str, object], provider: str) -> dict[str, object]:
+    kept: dict[str, object] = {"provider_kind": provider}
+    limit = entry.get("limit")
+    if isinstance(limit, dict):
+        for key in ("context", "output"):
+            value = limit.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                kept[key] = value
+    for src, dst in _CAPABILITY_FIELDS:
+        if isinstance(entry.get(src), bool):
+            kept[dst] = entry[src]
+    cost = entry.get("cost")
+    if isinstance(cost, dict):
+        for src, dst in _COST_FIELDS:
+            value = cost.get(src)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                kept[dst] = value / 1e6
+    kept["supports_prompt_caching"] = isinstance(cost, dict) and "cache_read" in cost
+    modalities = entry.get("modalities")
+    inputs = modalities.get("input") if isinstance(modalities, dict) else None
+    kept["vision"] = isinstance(inputs, list) and "image" in inputs
+    options = entry.get("reasoning_options")
+    if isinstance(options, list):
+        for option in options:
+            if not isinstance(option, dict) or option.get("type") != "effort":
+                continue
+            values = option.get("values")
+            if (
+                isinstance(values, list)
+                and values
+                and all(isinstance(v, str) for v in values)
+            ):
+                kept["efforts"] = list(values)
+            break
+    return kept
 
-    Returns ``None`` on rate-limit or network failure — provenance is best-
-    effort and not load-bearing.
+
+def filter_models_dev_entries(raw: dict[str, object]) -> dict[str, dict[str, object]]:
+    """Flatten allowlisted models.dev providers to ``ModelInfo``-shaped entries.
+
+    Only entries with ``tool_call`` true survive (embeddings, TTS, image,
+    video, and the like are not chat models sake can route to). First-party
+    providers are processed first, so a gateway entry whose raw id a
+    first-party provider already claimed is dropped.
     """
-    try:
-        raw = _fetch(UPSTREAM_COMMIT_API)
-    except (urllib.error.URLError, urllib.error.HTTPError):
-        return None
-    try:
-        commits = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(commits, list) or not commits:
-        return None
-    sha = commits[0].get("sha") if isinstance(commits[0], dict) else None
-    return sha if isinstance(sha, str) else None
-
-
-# --- Filtering ---------------------------------------------------------------
-
-
-def filter_entries(raw: dict[str, object]) -> dict[str, dict[str, object]]:
-    """Apply mode + provider allowlist + field allowlist deterministically."""
     out: dict[str, dict[str, object]] = {}
-    for model_id, entry in sorted(raw.items()):
-        if model_id == "sample_spec":
+    for provider in BARE_PROVIDERS + GATEWAY_PROVIDERS:
+        prov = raw.get(provider)
+        if not isinstance(prov, dict):
             continue
-        if not isinstance(entry, dict):
+        models = prov.get("models")
+        if not isinstance(models, dict):
             continue
-        if entry.get("mode") != "chat":
-            continue
-        provider = entry.get("litellm_provider")
-        if not isinstance(provider, str) or provider not in PROVIDER_ALLOWLIST:
-            continue
-        kept = {k: v for k, v in sorted(entry.items()) if k in KEEP_FIELDS}
-        # A chat entry without context info is useless for our consumers;
-        # keep it anyway so cap-gating can still see capability bits, but
-        # surface the case in the summary line.
-        out[model_id] = kept
+        for model_id in sorted(models):
+            if model_id in out:
+                continue
+            entry = models[model_id]
+            if not isinstance(entry, dict) or entry.get("tool_call") is not True:
+                continue
+            out[model_id] = _filter_entry(entry, provider)
     return out
 
 
-# --- Output ------------------------------------------------------------------
-
-
-def render_json(filtered: dict[str, dict[str, object]]) -> bytes:
-    """Pretty-print stable: keys sorted, 2-space indent, trailing newline."""
-    text = json.dumps(filtered, indent=2, sort_keys=True, ensure_ascii=False)
+def render_models_dev_json(filtered: dict[str, dict[str, object]]) -> bytes:
+    """Compact JSON with sorted keys and a trailing newline."""
+    text = json.dumps(
+        filtered, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
     return (text + "\n").encode("utf-8")
 
 
-def render_source_md(
-    sha: str | None,
-    captured_at: str,
-    entry_count: int,
-    size_bytes: int,
-) -> bytes:
-    sha_line = (
-        f"- Upstream commit: `{sha}`"
-        if sha
-        else "- Upstream commit: _unavailable_ (rate-limited or offline)"
-    )
+def render_source_md(captured_at: str, entry_count: int, size_bytes: int) -> bytes:
+    providers = ", ".join(BARE_PROVIDERS + GATEWAY_PROVIDERS)
     body = f"""# Model registry data — provenance
 
-This directory holds a frozen snapshot of LiteLLM's model price + context
-window catalogue, used by :mod:`sake.provider.model_registry` to populate
-context windows, output caps, and capability bits.
+This directory holds a frozen snapshot of models.dev's model catalogue,
+used by :mod:`sake.provider.model_registry` to populate context windows,
+output caps, reasoning efforts, capability bits, and pricing.
 
 ## Source
 
-- Upstream URL: <{UPSTREAM_RAW}>
-{sha_line}
+- Upstream URL: <{MODELS_DEV_URL}>
 - Captured: `{captured_at}`
-- Filter: `mode=chat`, providers ∈ {{{", ".join(sorted(PROVIDER_ALLOWLIST))}}}
+- Filter: providers ∈ {{{providers}}} (tool-calling chat models only;
+  keyed by raw model id, first-party wins collisions)
 - Entries: {entry_count}
 - Size: {size_bytes} bytes
 
 ## License
 
-Upstream LiteLLM is **MIT** licensed
-(<https://github.com/BerriAI/litellm/blob/main/LICENSE>). MIT permits
-redistribution with attribution; this `SOURCE.md` carries the attribution.
-The redistributed file is a filtered subset (chat-mode, sake-relevant
-providers, sake-relevant fields) — a derivative work, still permitted.
+models.dev is **MIT** licensed. MIT permits redistribution with
+attribution; this `SOURCE.md` carries the attribution. The redistributed
+file is a filtered subset (allowlisted providers, context/output limits,
+capability bits, reasoning efforts, per-token costs) — a derivative work,
+still permitted.
 
 ## Regenerating
 
@@ -224,13 +201,10 @@ cleanly between PRs.
     return body.encode("utf-8")
 
 
-# --- Main --------------------------------------------------------------------
-
-
 def _summarise(filtered: dict[str, dict[str, object]]) -> str:
     by_provider: dict[str, int] = {}
     for entry in filtered.values():
-        provider = entry.get("litellm_provider")
+        provider = entry.get("provider_kind")
         if isinstance(provider, str):
             by_provider[provider] = by_provider.get(provider, 0) + 1
     rows = sorted(by_provider.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -253,17 +227,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     root = Path(args.root).resolve()
-    out_json = root / OUT_JSON
+    out_json = root / OUT_MODELS_DEV_JSON
     out_source = root / OUT_SOURCE_MD
 
-    raw = fetch_upstream_json()
-    filtered = filter_entries(raw)
-    payload = render_json(filtered)
+    filtered = filter_models_dev_entries(fetch_models_dev_json())
+    payload = render_models_dev_json(filtered)
 
     if len(payload) > MAX_OUTPUT_BYTES:
         print(
             f"ERROR: snapshot size {len(payload)} exceeds cap "
-            f"{MAX_OUTPUT_BYTES}. Tighten the allowlist or KEEP_FIELDS.",
+            f"{MAX_OUTPUT_BYTES}. Tighten the provider allowlist.",
             file=sys.stderr,
         )
         return 2
@@ -282,9 +255,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    sha = fetch_upstream_sha()
     captured_at = _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    source_md = render_source_md(sha, captured_at, len(filtered), len(payload))
+    source_md = render_source_md(captured_at, len(filtered), len(payload))
 
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_bytes(payload)

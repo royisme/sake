@@ -9,6 +9,7 @@ from textual.containers import VerticalScroll
 from textual.css.query import NoMatches
 
 from sake import auth
+from sake.agent.loop import LoopStatus
 from sake.app.commands import SlashCommandRouter
 from sake.app.commands.effects import (
     ClearSessionEffect,
@@ -22,6 +23,7 @@ from sake.app.commands.effects import (
     SwitchProfileEffect,
     SwitchThemeEffect,
     SyncTranscriptEffect,
+    ToggleSidebarEffect,
 )
 from sake.app.commands.models_cmd import cycle_next_model
 from sake.app.commands.picker import PickerOption, PickerRequest
@@ -41,6 +43,13 @@ from sake.app.tui.live_sessions import (
     switch_session,
 )
 from sake.app.tui.screens.modals.login import LoginScreen
+from sake.app.tui.turn_settlement import (
+    is_active_owner,
+    is_armed_judge_goal,
+    settle_final_turn,
+    wait_for_turn,
+)
+from sake.app.tui.turns import _update_turn_header
 from sake.app.tui.widgets import Composer
 from sake.config import load_prefs, save_prefs
 from sake.host import HostTurnResult
@@ -65,9 +74,25 @@ async def run_command(app: Any, text: str) -> None:
         await app._append_message("system", result.message)
     if result.effect is not None:
         await _apply_effect(app, result.effect)
+    command_name = text.lstrip().split(maxsplit=1)[0].lower() if text.strip() else ""
+    if command_name in ("/undo", "/rewind") and isinstance(
+        result.effect, SyncTranscriptEffect
+    ):
+        from sake.app.tui import streaming as _streaming
+
+        label = "Undone" if command_name == "/undo" else "Rewound"
+        await _streaming.show_rollback_transient(app, label)
     ui_sync.sync_chrome(app)
     app._refresh_goal_bar()
     app._refresh_task_tree()
+    if isinstance(result.effect, ToggleSidebarEffect):
+        from sake.app.tui.focus_router import has_blocking_overlay
+        from sake.app.tui.views.sidebar.workspace import WorkspaceSidebar
+
+        with suppress(Exception):
+            sidebar = app.query_one("#sidebar", WorkspaceSidebar)
+            if sidebar.mode != "hidden" and not has_blocking_overlay(app.app):
+                sidebar.focus_sidebar()
     if result.should_quit:
         await app._goodbye_exit()
         return
@@ -80,6 +105,10 @@ async def _apply_effect(app: Any, effect: FrontendEffect) -> None:
         await app._login_wizard()
     elif isinstance(effect, SwitchThemeEffect):
         await app._apply_theme([effect.name] if effect.name else [])
+    elif isinstance(effect, ToggleSidebarEffect):
+        from sake.app.tui.focus_router import toggle_sidebar
+
+        toggle_sidebar(app.app, effect.mode)
     elif isinstance(effect, ResumeRunEffect):
         await resume_run(app)
     elif isinstance(effect, OpenEditorEffect):
@@ -122,17 +151,39 @@ async def resume_run(app: Any) -> None:
     """Resume the active host run through the normal TUI turn renderer."""
     assert app.host is not None and app.runtime is not None
     sid = app.app.active_session_id
+    runtime = app.runtime
     if sid is None or app.host.snapshot(sid).status.value not in ("paused", "failed"):
         await app._append_message("system", "Nothing to resume.")
         return
+    cycle_one_settled = False
 
     async def on_turn(_ctx: object) -> HostTurnResult:
-        result = await app._run_agent_turn(_RESUME_PROMPT)
+        nonlocal cycle_one_settled
+        result = await app._run_agent_turn(
+            _RESUME_PROMPT,
+            target_sid=sid,
+            target_runtime=runtime,
+        )
+        cycle_one_settled = getattr(
+            result, "status", None
+        ) != LoopStatus.MAX_STEPS or not is_armed_judge_goal(runtime)
         return HostTurnResult(loop_result=result)
 
-    submission = await app.host.resume(sid, on_turn=on_turn)
-    await submission.wait()
-    ui_sync.finish_turn_chrome(app)
+    try:
+        submission = await app.host.resume(sid, on_turn=on_turn)
+        final_result = await wait_for_turn(submission)
+        final_loop = getattr(final_result, "loop_result", None)
+        await settle_final_turn(
+            app,
+            final_loop,
+            sid,
+            runtime,
+            cycle_one_settled=cycle_one_settled,
+            update_header=_update_turn_header,
+        )
+    finally:
+        if is_active_owner(app, sid, runtime):
+            ui_sync.finish_turn_chrome(app)
 
 
 async def clear_transcript(app: Any) -> None:
@@ -295,6 +346,7 @@ async def switch_profile(app: Any, profile: AgentProfile) -> None:
         provider=app_obj.provider,
         trusted=app_obj.trusted,
         profile=profile,
+        interactive=True,
     )
     attach_runtime_listeners(app, app_obj.runtime)
     host = app_obj.host

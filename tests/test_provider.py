@@ -11,6 +11,9 @@ import pytest
 from google.genai import types as google_types
 from pydantic import ValidationError
 
+from sake.agent.runtime import InMemoryTape
+from sake.agent.runtime.aux_metering import emit_aux_llm_call
+from sake.eval.stats import collect_usage
 from sake.provider import (
     APIConnectionError,
     APIStatusError,
@@ -300,6 +303,7 @@ def test_anthropic_converter_normalizes_text_response() -> None:
             input_tokens=10,
             output_tokens=5,
             cache_read_input_tokens=2,
+            cache_creation_input_tokens=3,
         ),
         content=[SimpleNamespace(type="text", text="Hello there")],
     )
@@ -309,7 +313,11 @@ def test_anthropic_converter_normalizes_text_response() -> None:
     assert completion.choices[0].finish_reason == FinishReason.STOP
     assert completion.choices[0].message.content == "Hello there"
     assert completion.usage is not None
-    assert completion.usage.total_tokens == 15
+    assert completion.usage.prompt_tokens == 15
+    assert completion.usage.total_tokens == 20
+    assert completion.usage.prompt_tokens_details is not None
+    assert completion.usage.prompt_tokens_details.cached_tokens == 2
+    assert completion.usage.prompt_tokens_details.cache_write_tokens == 3
 
 
 def test_openai_converter_serializes_message_models() -> None:
@@ -361,6 +369,23 @@ def test_openai_converter_normalizes_response() -> None:
     assert completion.usage is not None
     assert completion.usage.total_tokens == 7
     assert completion.usage.cost is None
+
+
+def test_openai_converter_coerces_prompt_token_details_cache_fields() -> None:
+    converter = OpenAICompliantMessageConverter()
+
+    usage = converter.get_completion_usage(
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 5,
+            "total_tokens": 105,
+            "prompt_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 25},
+        }
+    )
+
+    assert usage.prompt_tokens_details is not None
+    assert usage.prompt_tokens_details.cached_tokens == 60
+    assert usage.prompt_tokens_details.cache_write_tokens == 25
 
 
 def test_openai_converter_maps_content_filter_and_unknown_finish_reason() -> None:
@@ -752,6 +777,7 @@ def test_google_converter_normalizes_text_response() -> None:
             prompt_token_count=10,
             candidates_token_count=5,
             total_token_count=15,
+            cached_content_token_count=4,
         ),
     )
 
@@ -760,7 +786,10 @@ def test_google_converter_normalizes_text_response() -> None:
     assert completion.choices[0].finish_reason == FinishReason.STOP
     assert completion.choices[0].message.content == "Hello there"
     assert completion.usage is not None
+    assert completion.usage.prompt_tokens == 10
     assert completion.usage.total_tokens == 15
+    assert completion.usage.prompt_tokens_details is not None
+    assert completion.usage.prompt_tokens_details.cached_tokens == 4
 
 
 def test_google_converter_preserves_multi_part_response() -> None:
@@ -1898,8 +1927,19 @@ async def test_openai_responses_provider_stream_failure_emits_error_not_done(
     assert "boom" in error.message
 
 
-async def test_openai_responses_stream_incomplete_maps_length() -> None:
-    """A truncated Responses stream keeps its output but marks LENGTH."""
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("max_output_tokens", FinishReason.LENGTH),
+        ("content_filter", FinishReason.CONTENT_FILTER),
+        ("steered", FinishReason.ERROR),
+        ("max_messages", FinishReason.ERROR),
+        (None, FinishReason.ERROR),
+    ],
+)
+async def test_openai_responses_incomplete_preserves_reason_in_both_modes(
+    reason: str | None, expected: FinishReason
+) -> None:
     converter = OpenAIResponsesConverter()
     header = [
         SimpleNamespace(
@@ -1913,31 +1953,36 @@ async def test_openai_responses_stream_incomplete_maps_length() -> None:
             delta="partial",
         ),
     ]
-    incomplete_events = [
-        SimpleNamespace(
-            type="response.incomplete",
-            response=SimpleNamespace(
-                status="incomplete",
-                output=[
-                    SimpleNamespace(
-                        type="message",
-                        content=[SimpleNamespace(type="output_text", text="partial")],
-                    )
-                ],
-            ),
-        ),
-        SimpleNamespace(type="response.incomplete"),
+    response = SimpleNamespace(
+        status="incomplete",
+        incomplete_details=SimpleNamespace(reason=reason),
+        output=[
+            SimpleNamespace(
+                type="message",
+                content=[SimpleNamespace(type="output_text", text="partial")],
+            )
+        ],
+    )
+    terminal = SimpleNamespace(type="response.incomplete", response=response)
+    events = [
+        event async for event in converter.convert_stream(_aiter([*header, terminal]))
     ]
+    done = events[-1]
+    assert done.type == "done"
+    assert done.response is not None
+    assert done.response == converter.convert_response(response)
+    choice = done.response.choices[0]
+    assert choice.finish_reason == expected
+    assert choice.finish_reason_detail == (reason or "incomplete")
+    assert choice.message.content == "partial"
 
-    for terminal in incomplete_events:
+    if reason is None:
+        terminal = SimpleNamespace(type="response.incomplete")
         events = [
             event
             async for event in converter.convert_stream(_aiter([*header, terminal]))
         ]
-        done = next(event for event in events if event.type == "done")
-        assert done.response is not None
-        assert done.response.choices[0].finish_reason == FinishReason.LENGTH
-        assert done.response.choices[0].message.content == "partial"
+        assert events[-1].response == done.response
 
 
 async def test_openai_responses_provider_creates_via_responses_api() -> None:
@@ -2012,7 +2057,7 @@ def test_openai_responses_converter_response_refusal_and_reasoning() -> None:
 
 
 def test_openai_responses_converter_status_maps_finish_reason() -> None:
-    """Incomplete/failed/cancelled statuses map to length/error finish reasons."""
+    """Failed and cancelled statuses map to an error finish reason."""
     converter = OpenAIResponsesConverter()
 
     def _response(status: str) -> SimpleNamespace:
@@ -2027,10 +2072,6 @@ def test_openai_responses_converter_status_maps_finish_reason() -> None:
             usage=None,
         )
 
-    assert (
-        converter.convert_response(_response("incomplete")).choices[0].finish_reason
-        == FinishReason.LENGTH
-    )
     assert (
         converter.convert_response(_response("failed")).choices[0].finish_reason
         == FinishReason.ERROR
@@ -2065,6 +2106,19 @@ async def test_openai_responses_converter_streams_reasoning_summary() -> None:
             output_index=0,
             item=SimpleNamespace(type="reasoning"),
         ),
+        SimpleNamespace(
+            type="response.completed",
+            response=SimpleNamespace(
+                status="completed",
+                output=[
+                    SimpleNamespace(
+                        type="reasoning",
+                        summary=[SimpleNamespace(text="Plan: do it.")],
+                    )
+                ],
+                usage=None,
+            ),
+        ),
     ]
 
     events = [event async for event in converter.convert_stream(_aiter(stream_events))]
@@ -2082,7 +2136,6 @@ async def test_openai_responses_converter_streams_reasoning_summary() -> None:
         ("reasoning", 0),
         ("thinking_end", 0),
     ]
-    # No response.completed -> converter synthesizes a done from accumulated parts.
     done = next(event for event in events if event.type == "done")
     assert done.response is not None
     assert done.response.choices[0].message.reasoning_content == "Plan: do it."
@@ -2284,10 +2337,117 @@ async def test_anthropic_stream_captures_cache_tokens_from_message_start() -> No
     assert done is not None and done.response is not None
     usage = done.response.usage
     assert usage is not None
-    assert usage.prompt_tokens == 100
+    assert usage.prompt_tokens == 180
     assert usage.completion_tokens == 5
     assert usage.prompt_tokens_details is not None
     assert usage.prompt_tokens_details.cached_tokens == 80
+
+
+async def test_anthropic_stream_captures_cache_write_tokens_from_message_start() -> (
+    None
+):
+    """cache_creation_input_tokens is read in message_start and folded into prompt."""
+
+    async def _events():
+        yield SimpleNamespace(
+            type="message_start",
+            message=SimpleNamespace(
+                usage=SimpleNamespace(
+                    input_tokens=10,
+                    cache_read_input_tokens=70,
+                    cache_creation_input_tokens=20,
+                )
+            ),
+        )
+        yield SimpleNamespace(
+            type="message_delta",
+            delta=SimpleNamespace(stop_reason="end_turn"),
+            usage=SimpleNamespace(output_tokens=5),
+        )
+        yield SimpleNamespace(type="message_stop")
+
+    converter = AnthropicConverter()
+    done = None
+    async for event in converter.convert_stream(_events()):
+        if event.type == "done":
+            done = event
+
+    assert done is not None and done.response is not None
+    usage = done.response.usage
+    assert usage is not None
+    assert usage.prompt_tokens == 100
+    assert usage.total_tokens == 105
+    assert usage.prompt_tokens_details is not None
+    assert usage.prompt_tokens_details.cached_tokens == 70
+    assert usage.prompt_tokens_details.cache_write_tokens == 20
+
+
+async def test_anthropic_stream_second_delta_without_usage_keeps_output_tokens() -> (
+    None
+):
+    """A trailing message_delta with usage=None must not zero output_tokens."""
+
+    async def _events():
+        yield SimpleNamespace(
+            type="message_start",
+            message=SimpleNamespace(
+                usage=SimpleNamespace(input_tokens=10, cache_read_input_tokens=5)
+            ),
+        )
+        yield SimpleNamespace(
+            type="message_delta",
+            delta=SimpleNamespace(stop_reason="end_turn"),
+            usage=SimpleNamespace(output_tokens=7),
+        )
+        yield SimpleNamespace(
+            type="message_delta",
+            delta=SimpleNamespace(stop_reason="end_turn"),
+            usage=None,
+        )
+        yield SimpleNamespace(type="message_stop")
+
+    converter = AnthropicConverter()
+    done = None
+    async for event in converter.convert_stream(_events()):
+        if event.type == "done":
+            done = event
+
+    assert done is not None and done.response is not None
+    usage = done.response.usage
+    assert usage is not None
+    assert usage.completion_tokens == 7
+    assert usage.prompt_tokens == 15
+
+
+async def test_anthropic_stream_delta_with_none_output_tokens_keeps_count() -> None:
+    """A delta carrying usage but output_tokens=None must not zero the count."""
+
+    async def _events():
+        yield SimpleNamespace(
+            type="message_start",
+            message=SimpleNamespace(usage=SimpleNamespace(input_tokens=10)),
+        )
+        yield SimpleNamespace(
+            type="message_delta",
+            delta=SimpleNamespace(stop_reason="end_turn"),
+            usage=SimpleNamespace(output_tokens=7),
+        )
+        yield SimpleNamespace(
+            type="message_delta",
+            delta=SimpleNamespace(stop_reason="end_turn"),
+            usage=SimpleNamespace(output_tokens=None),
+        )
+        yield SimpleNamespace(type="message_stop")
+
+    converter = AnthropicConverter()
+    done = None
+    async for event in converter.convert_stream(_events()):
+        if event.type == "done":
+            done = event
+
+    assert done is not None and done.response is not None
+    assert done.response.usage is not None
+    assert done.response.usage.completion_tokens == 7
 
 
 async def test_anthropic_stream_preserves_truncated_tool_call_args() -> None:
@@ -2677,13 +2837,13 @@ def test_provider_config_rejects_invalid_reasoning_value() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_anthropic_request_options_none_reasoning_no_thinking(monkeypatch) -> None:
+def test_anthropic_request_options_none_reasoning_disabled(monkeypatch) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     client = create_client("anthropic@claude-opus-4-8")
 
     opts = client.request_options(reasoning=ReasoningLevel.NONE)
 
-    assert "thinking" not in opts
+    assert opts == {"thinking": {"type": "disabled"}}
 
 
 def test_anthropic_request_options_high_reasoning_returns_thinking_block(
@@ -2694,7 +2854,10 @@ def test_anthropic_request_options_high_reasoning_returns_thinking_block(
 
     opts = client.request_options(reasoning=ReasoningLevel.HIGH)
 
-    assert opts == {"thinking": {"type": "enabled", "budget_tokens": 4096}}
+    assert opts == {
+        "thinking": {"type": "adaptive", "display": "summarized"},
+        "output_config": {"effort": "high"},
+    }
 
 
 def test_anthropic_request_options_max_tokens_passes_through(monkeypatch) -> None:
@@ -2703,7 +2866,173 @@ def test_anthropic_request_options_max_tokens_passes_through(monkeypatch) -> Non
 
     opts = client.request_options(reasoning=ReasoningLevel.NONE, max_tokens=8000)
 
-    assert opts == {"max_tokens": 8000}
+    assert opts == {"thinking": {"type": "disabled"}, "max_tokens": 8000}
+
+
+@pytest.mark.asyncio
+async def test_google_create_maps_max_tokens_to_max_output_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class _FakeModels:
+        async def generate_content(self, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return SimpleNamespace(
+                candidates=[
+                    SimpleNamespace(
+                        content=SimpleNamespace(
+                            parts=[google_types.Part.from_text(text="hi")]
+                        ),
+                        finish_reason=google_types.FinishReason.STOP,
+                    )
+                ]
+            )
+
+    fake_client = SimpleNamespace(aio=SimpleNamespace(models=_FakeModels()))
+    monkeypatch.setattr(
+        "sake.provider.clients.google.genai.Client", lambda **_: fake_client
+    )
+    client = create_client("google@gemini-flash-latest", api_key="test-key")
+
+    await client.create_chat_completion(
+        [{"role": "user", "content": "hi"}],
+        **client.request_options(max_tokens=123),
+    )
+
+    config = captured["config"]
+    assert config.max_output_tokens == 123
+    assert "max_tokens" not in config.model_dump()
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_maps_max_tokens_to_clamped_max_output_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = create_client("openai-responses@gpt-5.5", api_key="test-key")
+    calls: list[dict[str, Any]] = []
+
+    class _FakeResponses:
+        async def create(self, **kwargs: Any) -> Any:
+            calls.append(dict(kwargs))
+            if kwargs.get("stream"):
+
+                async def _stream() -> Any:
+                    yield SimpleNamespace(
+                        type="response.completed",
+                        response={
+                            "status": "completed",
+                            "output": [
+                                {
+                                    "type": "message",
+                                    "content": [
+                                        {"type": "output_text", "text": "streamed"}
+                                    ],
+                                }
+                            ],
+                        },
+                    )
+
+                return _stream()
+            return {
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "done"}],
+                    }
+                ],
+            }
+
+    monkeypatch.setattr(client, "client", SimpleNamespace(responses=_FakeResponses()))
+
+    await client.create_chat_completion(
+        [{"role": "user", "content": "hi"}],
+        **client.request_options(max_tokens=5),
+    )
+    [
+        event
+        async for event in client.stream_chat_completion(
+            [{"role": "user", "content": "hi"}],
+            **client.request_options(max_tokens=32),
+        )
+    ]
+
+    assert calls[0]["max_output_tokens"] == 16
+    assert calls[1]["max_output_tokens"] == 32
+    assert all("max_tokens" not in call for call in calls)
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected_key"),
+    [
+        (None, "max_completion_tokens"),
+        ("https://api.openai.com/v1", "max_completion_tokens"),
+        ("https://gateway.example.com/v1", "max_tokens"),
+    ],
+    ids=["no-base-url", "official-base-url", "custom-base-url"],
+)
+@pytest.mark.asyncio
+async def test_openai_chat_maps_max_tokens_by_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+    base_url: str | None,
+    expected_key: str,
+) -> None:
+    client = create_client("openai@gpt-5.5", api_key="test-key")
+    client.config.base_url = base_url
+    calls: list[dict[str, Any]] = []
+
+    class _FakeCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            calls.append(dict(kwargs))
+            if kwargs.get("stream"):
+                return _aiter(
+                    [
+                        _make_openai_chunk(content="Hi"),
+                        _make_openai_chunk(finish_reason="stop"),
+                    ]
+                )
+            return SimpleNamespace(
+                model_dump=lambda **_kwargs: {
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": None,
+                    "model": "gpt-5.5",
+                }
+            )
+
+    class _FakeChat:
+        completions = _FakeCompletions()
+
+    class _FakeSDKClient:
+        chat = _FakeChat()
+
+    monkeypatch.setattr(client, "client", _FakeSDKClient())
+
+    await client.create_chat_completion(
+        [{"role": "user", "content": "hi"}],
+        **client.request_options(max_tokens=77),
+    )
+    [
+        event
+        async for event in client.stream_chat_completion(
+            [{"role": "user", "content": "hi"}],
+            **client.request_options(max_tokens=77),
+        )
+    ]
+
+    other_key = (
+        "max_tokens"
+        if expected_key == "max_completion_tokens"
+        else "max_completion_tokens"
+    )
+    assert calls[0][expected_key] == 77
+    assert calls[1][expected_key] == 77
+    assert all(other_key not in call for call in calls)
 
 
 def test_model_registry_resolve_alias() -> None:
@@ -2711,7 +3040,7 @@ def test_model_registry_resolve_alias() -> None:
     from sake.provider import model_registry
 
     assert model_registry.resolve_alias("opus") == "claude-opus-4-8"
-    assert model_registry.resolve_alias("sonnet") == "claude-sonnet-4-8"
+    assert model_registry.resolve_alias("sonnet") == "claude-sonnet-4-6"
     # Concrete ids and profile-less unknowns are returned verbatim.
     assert model_registry.resolve_alias("gpt-4o-mini") == "gpt-4o-mini"
     assert model_registry.resolve_alias("claude-opus-4-8") == "claude-opus-4-8"
@@ -2731,8 +3060,534 @@ def test_anthropic_request_options_high_with_max_tokens(monkeypatch) -> None:
         reasoning=ReasoningLevel.HIGH, max_tokens=registry_max
     )
 
-    assert opts["thinking"]["budget_tokens"] == 4096
+    assert opts["output_config"] == {"effort": "high"}
     assert opts["max_tokens"] == registry_max
+
+
+@pytest.mark.parametrize(
+    "token_kwargs", [{}, {"max_tokens": None}], ids=["omitted", "none"]
+)
+@pytest.mark.parametrize("reasoning", [ReasoningLevel.NONE, ReasoningLevel.HIGH])
+async def test_anthropic_opus_nonstreaming_uses_safe_default(
+    monkeypatch: pytest.MonkeyPatch,
+    token_kwargs: dict[str, Any],
+    reasoning: ReasoningLevel,
+) -> None:
+    provider = create_client("anthropic@claude-opus-4-20250514", api_key="test-key")
+    post = AsyncMock(
+        return_value=anthropic.types.Message(
+            id="msg_1",
+            type="message",
+            role="assistant",
+            model="claude-opus-4-20250514",
+            content=[anthropic.types.TextBlock(type="text", text="ok")],
+            stop_reason="end_turn",
+            usage=anthropic.types.Usage(input_tokens=1, output_tokens=1),
+        )
+    )
+    monkeypatch.setattr(provider.client.messages, "_post", post)
+
+    response = await provider.create_chat_completion(
+        [{"role": "user", "content": "hi"}],
+        **provider.request_options(reasoning=reasoning),
+        **token_kwargs,
+    )
+
+    assert response.choices[0].message.content == "ok"
+    body = post.call_args.kwargs["body"]
+    assert body["max_tokens"] == 4096
+    if reasoning == ReasoningLevel.HIGH:
+        assert body["thinking"]["budget_tokens"] == 3072
+    else:
+        assert body["thinking"] is anthropic.omit
+
+
+async def test_anthropic_large_sonnet_nonstreaming_respects_general_sdk_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = create_client("anthropic@claude-sonnet-4-6", api_key="test-key")
+    provider.config.max_tokens = 32_768
+    post = AsyncMock(
+        return_value=anthropic.types.Message(
+            id="msg_1",
+            type="message",
+            role="assistant",
+            model="claude-sonnet-4-6",
+            content=[anthropic.types.TextBlock(type="text", text="ok")],
+            stop_reason="end_turn",
+            usage=anthropic.types.Usage(input_tokens=1, output_tokens=1),
+        )
+    )
+    monkeypatch.setattr(provider.client.messages, "_post", post)
+
+    response = await provider.create_chat_completion(
+        [{"role": "user", "content": "hi"}],
+        model="claude-sonnet-4-6",
+    )
+
+    assert response.choices[0].message.content == "ok"
+    assert post.call_args.kwargs["body"]["max_tokens"] == 21_333
+
+
+@pytest.mark.parametrize(
+    ("model", "max_tokens", "expected_tokens", "expected_budget"),
+    [
+        ("claude-opus-4-20250514", 4097, 4097, 3073),
+        ("claude-opus-4-5-20251101", 70000, 64000, 4096),
+    ],
+)
+async def test_anthropic_thinking_respects_call_model_and_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    max_tokens: int,
+    expected_tokens: int,
+    expected_budget: int,
+) -> None:
+    provider = create_client("anthropic@claude-opus-4-8", api_key="test-key")
+    create = AsyncMock(return_value=_aiter([]))
+    monkeypatch.setattr(provider.client.messages, "create", create)
+    options = provider.request_options(
+        reasoning=ReasoningLevel.HIGH, max_tokens=max_tokens
+    )
+    async for _ in provider.stream_chat_completion(
+        [{"role": "user", "content": "hi"}], model=model, **options
+    ):
+        pass
+
+    sent = create.call_args.kwargs
+    assert sent["model"] == model
+    assert sent["max_tokens"] == expected_tokens
+    assert sent["thinking"]["budget_tokens"] == expected_budget
+    assert sent["thinking"]["display"] == "summarized"
+    assert "output_config" not in sent
+    assert options["output_config"] == {"effort": "high"}
+
+
+async def test_anthropic_adaptive_model_sends_effort_not_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = create_client("anthropic@claude-opus-4-8", api_key="test-key")
+    create = AsyncMock(return_value=_aiter([]))
+    monkeypatch.setattr(provider.client.messages, "create", create)
+    options = provider.request_options(reasoning=ReasoningLevel.HIGH)
+    async for _ in provider.stream_chat_completion(
+        [{"role": "user", "content": "hi"}], **options
+    ):
+        pass
+
+    sent = create.call_args.kwargs
+    assert sent["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert sent["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize(
+    ("model", "expect_disabled"),
+    [("claude-opus-4-8", True), ("claude-opus-4-20250514", False)],
+    ids=["known-reasoning-model", "unknown-reasoning-model"],
+)
+async def test_anthropic_none_sends_disabled_only_for_reasoning_models(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    expect_disabled: bool,
+) -> None:
+    provider = create_client(f"anthropic@{model}", api_key="test-key")
+    create = AsyncMock(return_value=_aiter([]))
+    monkeypatch.setattr(provider.client.messages, "create", create)
+    options = provider.request_options(reasoning=ReasoningLevel.NONE)
+    async for _ in provider.stream_chat_completion(
+        [{"role": "user", "content": "hi"}], model=model, **options
+    ):
+        pass
+
+    sent = create.call_args.kwargs
+    if expect_disabled:
+        assert sent["thinking"] == {"type": "disabled"}
+    else:
+        assert "thinking" not in sent
+
+
+async def test_anthropic_xhigh_on_opus_4_6_sends_high(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = create_client("anthropic@claude-opus-4-6", api_key="test-key")
+    create = AsyncMock(return_value=_aiter([]))
+    monkeypatch.setattr(provider.client.messages, "create", create)
+    options = provider.request_options(reasoning=ReasoningLevel.XHIGH)
+    async for _ in provider.stream_chat_completion(
+        [{"role": "user", "content": "hi"}], **options
+    ):
+        pass
+
+    sent = create.call_args.kwargs
+    assert sent["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert sent["output_config"] == {"effort": "high"}
+    assert options["output_config"] == {"effort": "xhigh"}
+
+
+async def test_openai_chat_max_unknown_model_sends_xhigh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = create_client("openai@totally-unknown-model", api_key="test-key")
+    calls: list[dict[str, Any]] = []
+
+    class _FakeCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            calls.append(dict(kwargs))
+            return SimpleNamespace(
+                model_dump=lambda **_kwargs: {
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": None,
+                    "model": "totally-unknown-model",
+                }
+            )
+
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    monkeypatch.setattr(client, "client", fake)
+
+    await client.create_chat_completion(
+        [{"role": "user", "content": "hi"}],
+        **client.request_options(reasoning=ReasoningLevel.MAX),
+    )
+
+    assert calls[0]["reasoning_effort"] == "xhigh"
+
+
+@pytest.mark.parametrize(
+    ("base_url", "model", "expect_effort"),
+    [
+        ("https://api.z.ai/api/paas/v4", "glm-5", False),
+        ("https://api.openai.com/v1", "glm-5", True),
+        ("https://gateway.example.com/v1", "gpt-5.5", True),
+    ],
+    ids=[
+        "gateway-unknown-efforts-omitted",
+        "official-unknown-efforts-kept",
+        "gateway-known-efforts-kept",
+    ],
+)
+async def test_openai_chat_reasoning_effort_gated_by_host_and_registry(
+    monkeypatch: pytest.MonkeyPatch,
+    base_url: str,
+    model: str,
+    expect_effort: bool,
+) -> None:
+    client = create_client(f"openai@{model}", api_key="test-key")
+    client.config.base_url = base_url
+    calls: list[dict[str, Any]] = []
+
+    class _FakeCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            calls.append(dict(kwargs))
+            return SimpleNamespace(
+                model_dump=lambda **_kwargs: {
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": None,
+                    "model": model,
+                }
+            )
+
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    monkeypatch.setattr(client, "client", fake)
+
+    await client.create_chat_completion(
+        [{"role": "user", "content": "hi"}],
+        **client.request_options(reasoning=ReasoningLevel.LOW),
+    )
+
+    if expect_effort:
+        assert calls[0]["reasoning_effort"] == "low"
+    else:
+        assert "reasoning_effort" not in calls[0]
+
+
+@pytest.mark.parametrize(
+    ("model", "expect_none_effort"),
+    [("gpt-5.5", True), ("gpt-5", False)],
+    ids=["registry-lists-none", "registry-unknown"],
+)
+async def test_openai_chat_none_sends_none_effort_only_when_registry_lists_it(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    expect_none_effort: bool,
+) -> None:
+    client = create_client(f"openai@{model}", api_key="test-key")
+    calls: list[dict[str, Any]] = []
+
+    class _FakeCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            calls.append(dict(kwargs))
+            return SimpleNamespace(
+                model_dump=lambda **_kwargs: {
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": None,
+                    "model": model,
+                }
+            )
+
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    monkeypatch.setattr(client, "client", fake)
+
+    await client.create_chat_completion(
+        [{"role": "user", "content": "hi"}],
+        **client.request_options(reasoning=ReasoningLevel.NONE),
+    )
+
+    if expect_none_effort:
+        assert calls[0]["reasoning_effort"] == "none"
+    else:
+        assert "reasoning_effort" not in calls[0]
+
+
+async def test_openai_responses_max_unknown_model_sends_xhigh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = create_client("openai-responses@totally-unknown-model", api_key="test-key")
+    calls: list[dict[str, Any]] = []
+
+    class _FakeResponses:
+        async def create(self, **kwargs: Any) -> Any:
+            calls.append(dict(kwargs))
+            return {
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "done"}],
+                    }
+                ],
+            }
+
+    monkeypatch.setattr(client, "client", SimpleNamespace(responses=_FakeResponses()))
+
+    await client.create_chat_completion(
+        [{"role": "user", "content": "hi"}],
+        **client.request_options(reasoning=ReasoningLevel.MAX),
+    )
+
+    assert calls[0]["reasoning"] == {"effort": "xhigh", "summary": "auto"}
+
+
+async def test_openai_responses_preserves_caller_reasoning_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = create_client("openai-responses@gpt-5.5", api_key="test-key")
+    calls: list[dict[str, Any]] = []
+
+    class _FakeResponses:
+        async def create(self, **kwargs: Any) -> Any:
+            calls.append(dict(kwargs))
+            return {
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "done"}],
+                    }
+                ],
+            }
+
+    monkeypatch.setattr(client, "client", SimpleNamespace(responses=_FakeResponses()))
+
+    await client.create_chat_completion(
+        [{"role": "user", "content": "hi"}],
+        reasoning={"effort": "low", "summary": "detailed"},
+    )
+
+    assert calls[0]["reasoning"] == {"effort": "low", "summary": "detailed"}
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [("gpt-5.5", {"effort": "none"}), ("gpt-5", None)],
+    ids=["registry-lists-none", "registry-unknown"],
+)
+async def test_openai_responses_none_sends_none_effort_only_when_registry_lists_it(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    expected: dict[str, str] | None,
+) -> None:
+    client = create_client(f"openai-responses@{model}", api_key="test-key")
+    calls: list[dict[str, Any]] = []
+
+    class _FakeResponses:
+        async def create(self, **kwargs: Any) -> Any:
+            calls.append(dict(kwargs))
+            return {
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "done"}],
+                    }
+                ],
+            }
+
+    monkeypatch.setattr(client, "client", SimpleNamespace(responses=_FakeResponses()))
+
+    await client.create_chat_completion(
+        [{"role": "user", "content": "hi"}],
+        **client.request_options(reasoning=ReasoningLevel.NONE),
+    )
+
+    if expected is None:
+        assert "reasoning" not in calls[0]
+    else:
+        assert calls[0]["reasoning"] == expected
+
+
+@pytest.mark.parametrize(
+    ("model", "reasoning", "level", "budget"),
+    [
+        (
+            "gemini-3.1-pro-preview",
+            ReasoningLevel.MEDIUM,
+            google_types.ThinkingLevel.MEDIUM,
+            None,
+        ),
+        ("gemini-2.5-pro", ReasoningLevel.HIGH, None, 32768),
+    ],
+)
+async def test_google_reasoning_maps_by_model(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    reasoning: ReasoningLevel,
+    level: Any,
+    budget: Any,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class _FakeModels:
+        async def generate_content(self, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return SimpleNamespace(
+                candidates=[
+                    SimpleNamespace(
+                        content=SimpleNamespace(
+                            parts=[google_types.Part.from_text(text="hi")]
+                        ),
+                        finish_reason=google_types.FinishReason.STOP,
+                    )
+                ]
+            )
+
+    fake_client = SimpleNamespace(aio=SimpleNamespace(models=_FakeModels()))
+    monkeypatch.setattr(
+        "sake.provider.clients.google.genai.Client", lambda **_: fake_client
+    )
+    client = create_client(f"google@{model}", api_key="test-key")
+
+    await client.create_chat_completion(
+        [{"role": "user", "content": "hi"}],
+        **client.request_options(reasoning=reasoning),
+    )
+
+    thinking = captured["config"].thinking_config
+    assert thinking.thinking_level == level
+    assert thinking.thinking_budget == budget
+    assert thinking.include_thoughts is True
+
+
+@pytest.mark.parametrize(
+    ("model", "level", "budget"),
+    [
+        ("gemini-2.5-pro", None, 0),
+        ("gemini-3.1-pro-preview", google_types.ThinkingLevel.LOW, None),
+        ("gemini-3-unknown-preview", None, None),
+    ],
+    ids=["budget-zero", "lowest-listed-level", "unknown-level-model-omitted"],
+)
+async def test_google_none_disables_thinking_per_registry(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    level: Any,
+    budget: Any,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class _FakeModels:
+        async def generate_content(self, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return SimpleNamespace(
+                candidates=[
+                    SimpleNamespace(
+                        content=SimpleNamespace(
+                            parts=[google_types.Part.from_text(text="hi")]
+                        ),
+                        finish_reason=google_types.FinishReason.STOP,
+                    )
+                ]
+            )
+
+    fake_client = SimpleNamespace(aio=SimpleNamespace(models=_FakeModels()))
+    monkeypatch.setattr(
+        "sake.provider.clients.google.genai.Client", lambda **_: fake_client
+    )
+    client = create_client(f"google@{model}", api_key="test-key")
+
+    await client.create_chat_completion(
+        [{"role": "user", "content": "hi"}],
+        **client.request_options(reasoning=ReasoningLevel.NONE),
+    )
+
+    thinking = captured["config"].thinking_config
+    if level is None and budget is None:
+        assert thinking is None
+    else:
+        assert thinking.thinking_level == level
+        assert thinking.thinking_budget == budget
+
+
+async def test_anthropic_drops_sampling_parameters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = create_client("anthropic@claude-opus-4-8", api_key="test-key")
+    create = AsyncMock(return_value=_aiter([]))
+    monkeypatch.setattr(provider.client.messages, "create", create)
+    async for _ in provider.stream_chat_completion(
+        [{"role": "user", "content": "hi"}], temperature=0, top_p=0.9
+    ):
+        pass
+
+    sent = create.call_args.kwargs
+    assert "temperature" not in sent
+    assert "top_p" not in sent
+
+
+async def test_anthropic_profile_cap_at_minimum_thinking_budget_fails() -> None:
+    provider = create_client("anthropic@claude-opus-4-20250514", api_key="test-key")
+    provider.config.max_tokens = 1024
+
+    with pytest.raises(BadRequestError, match=r"max_tokens \(1024\).*thinking budget"):
+        await provider.complete_simple("hi", reasoning=ReasoningLevel.LOW)
+
+
+async def test_anthropic_streaming_uses_larger_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = create_client("anthropic@claude-opus-4-20250514", api_key="test-key")
+    create = AsyncMock(return_value=_aiter([SimpleNamespace(type="message_stop")]))
+    monkeypatch.setattr(provider.client.messages, "create", create)
+
+    events = [event async for event in provider.stream_simple("hi")]
+
+    assert events[-1].type == "done"
+    assert create.call_args.kwargs["max_tokens"] == 16384
+    assert create.call_args.kwargs["stream"] is True
 
 
 def test_model_info_r2_defaults_are_conservative() -> None:
@@ -2761,7 +3616,6 @@ def test_model_info_r2_defaults_are_conservative() -> None:
     # Optional metadata — every one defaults None.
     for field in (
         "provider_kind",
-        "deprecated_at",
         "input_cost_per_token",
         "output_cost_per_token",
         "cache_read_input_token_cost",
@@ -2799,13 +3653,14 @@ def test_model_info_r2_fields_are_keyword_constructible() -> None:
     assert info.input_cost_per_token == 1.5e-07
 
 
-def test_openai_request_options_none_reasoning_empty(monkeypatch) -> None:
+def test_openai_request_options_none_reasoning_none_effort(monkeypatch) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     client = create_client("openai@gpt-5")
 
     opts = client.request_options(reasoning=ReasoningLevel.NONE)
 
-    assert opts == {}
+    # Neutral marker; the wire gate drops it unless the registry lists "none".
+    assert opts == {"reasoning_effort": "none"}
 
 
 def test_openai_request_options_high_reasoning_effort(monkeypatch) -> None:
@@ -2824,3 +3679,483 @@ def test_openai_request_options_max_tokens_passes_through(monkeypatch) -> None:
     opts = client.request_options(reasoning=ReasoningLevel.HIGH, max_tokens=16000)
 
     assert opts == {"reasoning_effort": "high", "max_tokens": 16000}
+
+
+def _assert_adapter_cost_state(model: str, usage: Any, *, complete: bool) -> None:
+    tape = InMemoryTape()
+    emit_aux_llm_call(
+        tape,
+        source="side_query",
+        caller="test",
+        model=model,
+        provider="test",
+        usage=usage,
+        is_error=False,
+        started=0.0,
+    )
+    (record,) = [entry.payload["data"] for entry in tape.entries]
+    assert record["cost_unknown"] is (not complete)
+    totals, _ = collect_usage(tape.entries)
+    assert totals.cost_complete is complete
+
+
+@pytest.mark.parametrize(
+    ("usage", "prompt_tokens", "completion_tokens", "complete"),
+    [
+        (SimpleNamespace(input_tokens=100), 100, None, False),
+        (SimpleNamespace(output_tokens=5), None, 5, False),
+        (SimpleNamespace(input_tokens=100, output_tokens=0), 100, 0, True),
+    ],
+)
+async def test_anthropic_adapter_preserves_missing_usage_counts(
+    monkeypatch: pytest.MonkeyPatch,
+    usage: Any,
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+    complete: bool,
+) -> None:
+    client = create_client("anthropic@claude-sonnet-4-6", api_key="test-key")
+
+    class _FakeMessages:
+        async def create(self, **_kwargs: Any) -> Any:
+            return SimpleNamespace(
+                stop_reason="end_turn",
+                usage=usage,
+                content=[SimpleNamespace(type="text", text="hi")],
+            )
+
+    monkeypatch.setattr(client, "client", SimpleNamespace(messages=_FakeMessages()))
+    response = await client.create_chat_completion(
+        [{"role": "user", "content": "hi"}], max_tokens=512
+    )
+
+    assert response.usage is not None
+    assert response.usage.prompt_tokens == prompt_tokens
+    assert response.usage.completion_tokens == completion_tokens
+    _assert_adapter_cost_state("claude-sonnet-4-6", response.usage, complete=complete)
+
+
+@pytest.mark.parametrize(
+    ("delta_usage", "completion_tokens", "complete"),
+    [
+        (None, None, False),
+        (SimpleNamespace(output_tokens=0), 0, True),
+    ],
+)
+async def test_anthropic_stream_adapter_preserves_missing_output_usage(
+    monkeypatch: pytest.MonkeyPatch,
+    delta_usage: Any,
+    completion_tokens: int | None,
+    complete: bool,
+) -> None:
+    client = create_client("anthropic@claude-sonnet-4-6", api_key="test-key")
+
+    async def _events() -> AsyncIterator[Any]:
+        yield SimpleNamespace(
+            type="message_start",
+            message=SimpleNamespace(usage=SimpleNamespace(input_tokens=100)),
+        )
+        yield SimpleNamespace(
+            type="content_block_start",
+            index=0,
+            content_block=SimpleNamespace(type="text"),
+        )
+        yield SimpleNamespace(
+            type="content_block_delta",
+            index=0,
+            delta=SimpleNamespace(type="text_delta", text="hi"),
+        )
+        yield SimpleNamespace(type="content_block_stop", index=0)
+        if delta_usage is not None:
+            yield SimpleNamespace(
+                type="message_delta",
+                delta=SimpleNamespace(stop_reason="end_turn"),
+                usage=delta_usage,
+            )
+        yield SimpleNamespace(type="message_stop")
+
+    class _FakeMessages:
+        async def create(self, **_kwargs: Any) -> Any:
+            return _events()
+
+    monkeypatch.setattr(client, "client", SimpleNamespace(messages=_FakeMessages()))
+    events = [
+        event
+        async for event in client.stream_chat_completion(
+            [{"role": "user", "content": "hi"}], max_tokens=512
+        )
+    ]
+
+    done = next(event for event in events if event.type == "done")
+    assert done.response is not None
+    assert done.response.usage is not None
+    assert done.response.usage.prompt_tokens == 100
+    assert done.response.usage.completion_tokens == completion_tokens
+    _assert_adapter_cost_state(
+        "claude-sonnet-4-6", done.response.usage, complete=complete
+    )
+
+
+@pytest.mark.parametrize(
+    ("response_extra", "prompt_tokens", "completion_tokens", "complete"),
+    [
+        ({}, None, None, False),
+        ({"usage_metadata": None}, None, None, False),
+        (
+            {"usage_metadata": SimpleNamespace(prompt_token_count=100)},
+            100,
+            None,
+            False,
+        ),
+        (
+            {
+                "usage_metadata": SimpleNamespace(
+                    prompt_token_count=100, candidates_token_count=0
+                )
+            },
+            100,
+            0,
+            True,
+        ),
+    ],
+)
+async def test_google_adapter_preserves_missing_usage_counts(
+    monkeypatch: pytest.MonkeyPatch,
+    response_extra: dict[str, Any],
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+    complete: bool,
+) -> None:
+    class _FakeModels:
+        async def generate_content(self, **_kwargs: Any) -> Any:
+            return SimpleNamespace(
+                candidates=[
+                    SimpleNamespace(
+                        content=SimpleNamespace(
+                            parts=[google_types.Part.from_text(text="hi")]
+                        ),
+                        finish_reason=google_types.FinishReason.STOP,
+                    )
+                ],
+                **response_extra,
+            )
+
+    fake_client = SimpleNamespace(aio=SimpleNamespace(models=_FakeModels()))
+    monkeypatch.setattr(
+        "sake.provider.clients.google.genai.Client", lambda **_: fake_client
+    )
+    client = create_client("google@gemini-flash-latest", api_key="test-key")
+    response = await client.create_chat_completion([{"role": "user", "content": "hi"}])
+
+    assert response.usage is not None
+    assert response.usage.prompt_tokens == prompt_tokens
+    assert response.usage.completion_tokens == completion_tokens
+    _assert_adapter_cost_state("gemini-flash-latest", response.usage, complete=complete)
+
+
+@pytest.mark.parametrize(
+    ("usage_metadata", "prompt_tokens", "completion_tokens", "complete"),
+    [
+        (None, None, None, False),
+        (SimpleNamespace(prompt_token_count=100), 100, None, False),
+        (
+            SimpleNamespace(prompt_token_count=100, candidates_token_count=0),
+            100,
+            0,
+            True,
+        ),
+    ],
+)
+async def test_google_stream_adapter_preserves_missing_usage_counts(
+    monkeypatch: pytest.MonkeyPatch,
+    usage_metadata: Any,
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+    complete: bool,
+) -> None:
+    class _FakeModels:
+        async def generate_content_stream(self, **_kwargs: Any) -> Any:
+            return _aiter(
+                [
+                    SimpleNamespace(
+                        candidates=[
+                            SimpleNamespace(
+                                content=SimpleNamespace(
+                                    parts=[google_types.Part.from_text(text="hi")]
+                                ),
+                                finish_reason=google_types.FinishReason.STOP,
+                            )
+                        ],
+                        usage_metadata=usage_metadata,
+                    )
+                ]
+            )
+
+    fake_client = SimpleNamespace(aio=SimpleNamespace(models=_FakeModels()))
+    monkeypatch.setattr(
+        "sake.provider.clients.google.genai.Client", lambda **_: fake_client
+    )
+    client = create_client("google@gemini-flash-latest", api_key="test-key")
+    events = [
+        event
+        async for event in client.stream_chat_completion(
+            [{"role": "user", "content": "hi"}]
+        )
+    ]
+
+    done = next(event for event in events if event.type == "done")
+    assert done.response is not None
+    assert done.response.usage is not None
+    assert done.response.usage.prompt_tokens == prompt_tokens
+    assert done.response.usage.completion_tokens == completion_tokens
+    _assert_adapter_cost_state(
+        "gemini-flash-latest", done.response.usage, complete=complete
+    )
+
+
+def test_google_converter_extracts_thoughts_tokens_and_reconciles_cost() -> None:
+    from sake.agent.runtime.telemetry import estimate_call_cost
+    from sake.provider import model_registry
+
+    converter = GoogleConverter()
+    candidate = SimpleNamespace(
+        content=SimpleNamespace(parts=[google_types.Part.from_text(text="42")]),
+        finish_reason=google_types.FinishReason.STOP,
+    )
+    response = SimpleNamespace(
+        candidates=[candidate],
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=100,
+            candidates_token_count=20,
+            thoughts_token_count=80,
+            cached_content_token_count=10,
+            total_token_count=None,
+        ),
+    )
+
+    completion = converter.convert_response(response)
+    usage = completion.usage
+    assert usage is not None
+    assert usage.prompt_tokens == 100
+    assert usage.completion_tokens == 100
+    assert usage.total_tokens == 200
+    assert usage.completion_tokens_details is not None
+    assert usage.completion_tokens_details.reasoning_tokens == 80
+    assert usage.prompt_tokens_details is not None
+    assert usage.prompt_tokens_details.cached_tokens == 10
+
+    model = "gemini-2.5-pro"
+    info = model_registry.lookup(model)
+    assert info.input_cost_per_token is not None
+    assert info.output_cost_per_token is not None
+    cache_price = (
+        info.cache_read_input_token_cost
+        if info.cache_read_input_token_cost is not None
+        else info.input_cost_per_token
+    )
+    expected_cost = (
+        90 * info.input_cost_per_token
+        + 10 * cache_price
+        + (20 + 80) * info.output_cost_per_token
+    )
+    actual_cost = estimate_call_cost(
+        model,
+        usage.prompt_tokens,
+        usage.prompt_tokens_details.cached_tokens or 0,
+        usage.completion_tokens,
+    )
+    assert actual_cost == pytest.approx(expected_cost)
+    assert actual_cost > estimate_call_cost(model, 100, 10, 20)
+
+
+@pytest.mark.parametrize(
+    (
+        "usage_metadata",
+        "expected_completion",
+        "expected_reasoning",
+        "expected_total",
+    ),
+    [
+        (
+            SimpleNamespace(prompt_token_count=50, thoughts_token_count=30),
+            30,
+            30,
+            80,
+        ),
+        (
+            SimpleNamespace(
+                prompt_token_count=50,
+                candidates_token_count=10,
+                thoughts_token_count=None,
+            ),
+            10,
+            None,
+            60,
+        ),
+        (
+            SimpleNamespace(prompt_token_count=50),
+            None,
+            None,
+            None,
+        ),
+        (
+            SimpleNamespace(
+                prompt_token_count=50,
+                candidates_token_count=0,
+                thoughts_token_count=0,
+            ),
+            0,
+            0,
+            50,
+        ),
+    ],
+)
+def test_google_converter_thoughts_tokens_missing_and_zero_cases(
+    usage_metadata: Any,
+    expected_completion: int | None,
+    expected_reasoning: int | None,
+    expected_total: int | None,
+) -> None:
+    converter = GoogleConverter()
+    response = SimpleNamespace(
+        candidates=[
+            SimpleNamespace(
+                content=SimpleNamespace(parts=[google_types.Part.from_text(text="ok")]),
+                finish_reason=google_types.FinishReason.STOP,
+            )
+        ],
+        usage_metadata=usage_metadata,
+    )
+
+    completion = converter.convert_response(response)
+    usage = completion.usage
+    assert usage is not None
+    assert usage.completion_tokens == expected_completion
+    assert usage.total_tokens == expected_total
+    if expected_reasoning is None:
+        assert usage.completion_tokens_details is None
+    else:
+        assert usage.completion_tokens_details is not None
+        assert usage.completion_tokens_details.reasoning_tokens == expected_reasoning
+
+
+@pytest.mark.asyncio
+async def test_google_stream_extracts_thoughts_tokens_and_preserves_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeModels:
+        async def generate_content_stream(self, **_kwargs: Any) -> Any:
+            return _aiter(
+                [
+                    SimpleNamespace(
+                        candidates=[
+                            SimpleNamespace(
+                                content=SimpleNamespace(
+                                    parts=[
+                                        SimpleNamespace(text="plan", thought=True),
+                                    ]
+                                ),
+                                finish_reason=None,
+                            )
+                        ],
+                        usage_metadata=None,
+                    ),
+                    SimpleNamespace(
+                        candidates=[
+                            SimpleNamespace(
+                                content=SimpleNamespace(
+                                    parts=[google_types.Part.from_text(text="answer")]
+                                ),
+                                finish_reason=google_types.FinishReason.STOP,
+                            )
+                        ],
+                        usage_metadata=SimpleNamespace(
+                            prompt_token_count=40,
+                            candidates_token_count=12,
+                            thoughts_token_count=28,
+                            total_token_count=None,
+                        ),
+                    ),
+                    SimpleNamespace(
+                        candidates=[],
+                        usage_metadata=None,
+                    ),
+                ]
+            )
+
+    fake_client = SimpleNamespace(aio=SimpleNamespace(models=_FakeModels()))
+    monkeypatch.setattr(
+        "sake.provider.clients.google.genai.Client", lambda **_: fake_client
+    )
+    client = create_client("google@gemini-2.5-pro", api_key="test-key")
+    events = [
+        event
+        async for event in client.stream_chat_completion(
+            [{"role": "user", "content": "hi"}]
+        )
+    ]
+
+    done = next(event for event in events if event.type == "done")
+    assert done.response is not None
+    usage = done.response.usage
+    assert usage is not None
+    assert usage.prompt_tokens == 40
+    assert usage.completion_tokens == 40
+    assert usage.total_tokens == 80
+    assert usage.completion_tokens_details is not None
+    assert usage.completion_tokens_details.reasoning_tokens == 28
+
+
+def test_anthropic_provider_forwards_timeout_and_bearer_header() -> None:
+    client = create_client(
+        "anthropic@claude-sonnet-4-5", api_key="sk-test", timeout=12.5
+    )
+
+    assert client.client.timeout == 12.5
+    assert client.client.default_headers["Authorization"] == "Bearer sk-test"
+
+
+def test_google_provider_builds_http_options_in_ms_and_base_url() -> None:
+    from sake.provider.clients.google import GoogleProvider
+    from sake.provider.types.provider_config import ProviderConfig
+
+    kwargs = GoogleProvider._build_client_kwargs(
+        ProviderConfig(
+            api_key="k",
+            timeout=60,
+            base_url="https://gateway.example",
+        )
+    )
+    assert kwargs == {
+        "api_key": "k",
+        "http_options": {
+            "timeout": 60000,
+            "base_url": "https://gateway.example",
+        },
+    }
+    assert GoogleProvider._build_client_kwargs(
+        ProviderConfig(api_key="k", timeout=0.5)
+    )["http_options"] == {"timeout": 500}
+    assert GoogleProvider._build_client_kwargs(
+        ProviderConfig(api_key="k", timeout=0.0001)
+    )["http_options"] == {"timeout": 1}
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [-5, 0, float("nan"), float("inf"), float("-inf"), True],
+)
+def test_provider_config_and_overrides_reject_invalid_timeout(
+    bad_timeout: object,
+) -> None:
+    from sake.provider.types.provider_config import ProviderConfig
+
+    with pytest.raises(ValidationError):
+        ProviderConfig(timeout=bad_timeout)
+    with pytest.raises(ValidationError):
+        create_client("openai@gpt-5", timeout=bad_timeout)
+    with pytest.raises(ValidationError):
+        ProviderClientFactory.from_config(
+            {"provider": "openai", "timeout": 5},
+            timeout=bad_timeout,
+        )

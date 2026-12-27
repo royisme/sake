@@ -11,6 +11,8 @@ from typing import Any
 
 from rich.cells import cell_len
 
+from sake.agent.runtime.compaction.extract import completed_file_effects
+
 
 class TurnState(StrEnum):
     """Lifecycle state of one user turn."""
@@ -52,6 +54,9 @@ class StepRecord:
     full_output: str = ""
     error_reason: str | None = None
     wrote_file: str | None = None
+    dispatch_count: int | None = None
+    progress_lines: list[str] = field(default_factory=list)
+    diff: dict[str, Any] | None = None
 
 
 @dataclass
@@ -359,6 +364,7 @@ class TurnStateMachine:
         duration_s: float | None = None,
         error_reason: str | None = None,
         wrote_file: str | None = None,
+        diff: dict[str, Any] | None = None,
         now: float | None = None,
     ) -> StepRecord | None:
         """Mark a step done/failed and record any file it wrote."""
@@ -394,7 +400,16 @@ class TurnStateMachine:
                 and wrote_file not in self.current_turn.files_written
             ):
                 self.current_turn.files_written.append(wrote_file)
+        if diff is not None:
+            step.diff = diff
         return step
+
+    def record_effects(self, metadata: dict[str, Any]) -> None:
+        """Add the files a ``run_code`` receipt proves were written."""
+        written = self.current_turn.files_written if self.current_turn else []
+        for _, path in completed_file_effects(metadata):
+            if path not in written:
+                written.append(path)
 
     def _duration(self, duration_s: float | None, now: float | None) -> float | None:
         if duration_s is not None:

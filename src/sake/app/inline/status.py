@@ -46,6 +46,7 @@ class InlineStatusSnapshot:
     cost: float | None = None
     run_state: str | None = None
     run_reason: str | None = None
+    permission_mode: str | None = None
 
 
 def _clip(text: str, width: int) -> str:
@@ -201,6 +202,7 @@ def build_inline_status(
         cost=cost,
         run_state=run_state,
         run_reason=run_reason,
+        permission_mode=getattr(runtime, "effective_permission_mode", None),
     )
 
 
@@ -225,6 +227,8 @@ def _metric_row(snapshot: InlineStatusSnapshot, width: int) -> Row:
     wide = width >= WIDE_WIDTH
     sep = _WIDE_SEP if wide else _SEP
     row: Row = []
+    if snapshot.permission_mode:
+        row += [("accent", snapshot.permission_mode), ("dim", sep)]
     if snapshot.ctx_pct is not None and snapshot.ctx_used != 0:
         pct = snapshot.ctx_pct
         tone = "err" if pct >= 90 else "warn" if pct >= 70 else "dim"

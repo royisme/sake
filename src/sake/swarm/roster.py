@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Literal
 
 from sake.swarm.types import (
@@ -89,4 +90,5 @@ class SwarmRoster:
         """Permanently tombstone a member."""
         member = self.require(name)
         member.state = MemberState.KILLED
+        member.state_changed_at = time.time()
         return member

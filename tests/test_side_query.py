@@ -197,7 +197,7 @@ async def test_side_query_propagates_cancellation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_session_side_query_does_not_write_tape_or_emit_bus_events(
+async def test_session_side_query_only_traces_usage_and_emits_no_bus_events(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -220,13 +220,16 @@ async def test_session_side_query_does_not_write_tape_or_emit_bus_events(
     runtime.role_models["fast"] = "fast-model"
     runtime.session.tape.append(TapeEntryKind.USER, {"content": "hi"})
     before_count = len(runtime.session.tape.entries)
+    before_projection = runtime.session.tape.provider_entries()
     bus_events: list[Any] = []
     runtime.session.bus.subscribe(bus_events.append)
 
     result = await runtime.side_query("next prompt?", caller="prompt_suggest")
 
     assert result == "run pytest"
-    assert len(runtime.session.tape.entries) == before_count
+    added = runtime.session.tape.entries[before_count:]
+    assert [e.payload.get("type") for e in added] == ["trace.aux_llm_call"]
+    assert runtime.session.tape.provider_entries() == before_projection
     assert bus_events == []
     ledger = runtime.run_state.side_query_ledger
     stats = ledger.snapshot()["prompt_suggest"]

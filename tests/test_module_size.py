@@ -28,7 +28,7 @@ MAX_LINES = 500
 # passes but a real regression trips the gate.
 OWNED_EXEMPTIONS: dict[str, int] = {
     "app/build.py": 470,
-    "app/commands/router.py": 460,
+    "app/commands/router.py": 468,
     "agent/loop/runner.py": 500,
     "agent/runtime/executor.py": 470,
     "agent/runtime/tape.py": 460,

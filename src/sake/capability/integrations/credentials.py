@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import Protocol
 
 CREDENTIAL_REFERENCE = re.compile(r"\$\{credential:([^}]+)\}")
+ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 REDACTED = "[REDACTED]"
 
 
@@ -62,6 +63,31 @@ def expand_credentials(
         return value
 
     return CREDENTIAL_REFERENCE.sub(substitute, template), secrets
+
+
+def expand_env_vars(
+    template: str,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, list[str]]:
+    """Replace every ``${VAR}`` in ``template`` from ``env`` (default ``os.environ``).
+
+    ``${credential:<name>}`` references never match ``ENV_REFERENCE`` (the
+    ``:`` ends the name), so they are left for :func:`expand_credentials`.
+    Returns the expanded text plus the substituted values so callers can
+    scrub them like other resolved values.
+    """
+    source = os.environ if env is None else env
+    values: list[str] = []
+
+    def substitute(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name not in source:
+            raise CredentialResolutionError(f"environment variable '{name}' is not set")
+        value = source[name]
+        values.append(value)
+        return value
+
+    return ENV_REFERENCE.sub(substitute, template), values
 
 
 def scrub_resolved_secrets(text: str, resolved_values: Sequence[str]) -> str:

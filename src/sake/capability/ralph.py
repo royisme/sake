@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from pathlib import Path
 from typing import Literal
 
@@ -21,6 +23,8 @@ from sake.capability.workflow_verification import (
     run_verification,
 )
 from sake.provider.client import ProviderClient
+
+_log = logging.getLogger(__name__)
 
 MAX_REPORT_CHARS = 16_384
 REPORT_INSTRUCTION = (
@@ -106,8 +110,20 @@ async def _run_round(
         )
     )
     session.loop_config = session.loop_config.model_copy(update={"stream": False})
-    result = await session.submit_user(prompt)
-    return result.assistant_text or ""
+    try:
+        result = await session.submit_user(prompt)
+        return result.assistant_text or ""
+    finally:
+        for attr in ("codemode", "context_mode"):
+            closer = getattr(getattr(session, attr, None), "aclose", None)
+            if closer is None:
+                continue
+            try:
+                await closer()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _log.warning("failed to close %s controller", attr, exc_info=True)
 
 
 def _verification_lines(results: list[VerificationResult]) -> list[str]:

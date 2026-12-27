@@ -1,5 +1,6 @@
 """Shared helpers for core tool implementations."""
 
+import contextlib
 from pathlib import Path
 from typing import TypeVar
 
@@ -11,6 +12,8 @@ T = TypeVar("T", bound=BaseModel)
 def resolve_path(root: Path, path: str) -> str:
     """Resolve a tool path against the workspace root."""
     candidate = Path(path)
+    with contextlib.suppress(RuntimeError):
+        candidate = candidate.expanduser()
     return str(candidate if candidate.is_absolute() else root / candidate)
 
 

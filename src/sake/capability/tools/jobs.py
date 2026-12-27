@@ -9,6 +9,7 @@ from typing import TypeVar
 from pydantic import BaseModel, Field
 
 from sake.agent.tools.types import (
+    PathAction,
     ToolContext,
     ToolDefinition,
     ToolExecutionError,
@@ -126,13 +127,18 @@ def create_job_tools(
         ToolDefinition(
             name="job_start",
             description=(
-                "Start a background shell job and return its job_id and status."
+                "Start a shell command as a background job and return its job_id "
+                "and status at once. Use it for commands that outlast bash's "
+                "timeout (30 s by default) or that should run while you do other "
+                "work: dev servers, watchers, long builds. Read output with "
+                "job_output, wait with job_wait, stop with job_kill."
             ),
             input_model=JobStartInput,
             handler=job_start,
             side_effect=ToolSideEffect.WRITE,
             permission=ToolPermission.RUN_SHELL,
             paths=lambda a: [a.cwd] if a.cwd else [],
+            path_action=PathAction.CWD,
         ),
         ToolDefinition(
             name="job_output",

@@ -1,25 +1,25 @@
 # Model registry data — provenance
 
-This directory holds a frozen snapshot of LiteLLM's model price + context
-window catalogue, used by :mod:`sake.provider.model_registry` to populate
-context windows, output caps, and capability bits.
+This directory holds a frozen snapshot of models.dev's model catalogue,
+used by :mod:`sake.provider.model_registry` to populate context windows,
+output caps, reasoning efforts, capability bits, and pricing.
 
 ## Source
 
-- Upstream URL: <https://raw.githubusercontent.com/BerriAI/litellm/main/litellm/model_prices_and_context_window_backup.json>
-- Upstream commit: _unavailable_ (rate-limited or offline)
-- Captured: `2026-06-19T03:42:00Z`
-- Filter: `mode=chat`, providers ∈ {anthropic, cerebras, cohere_chat, deepseek, gemini, groq, mistral, moonshot, openai, openrouter, perplexity, xai, zai}
-- Entries: 430
-- Size: 195939 bytes
+- Upstream URL: <https://models.dev/api.json>
+- Captured: `2026-12-18T05:24:37Z`
+- Filter: providers ∈ {anthropic, openai, google, zai, deepseek, xai, mistral, moonshotai, openrouter, groq, cerebras, cohere, perplexity} (tool-calling chat models only;
+  keyed by raw model id, first-party wins collisions)
+- Entries: 475
+- Size: 163591 bytes
 
 ## License
 
-Upstream LiteLLM is **MIT** licensed
-(<https://github.com/BerriAI/litellm/blob/main/LICENSE>). MIT permits
-redistribution with attribution; this `SOURCE.md` carries the attribution.
-The redistributed file is a filtered subset (chat-mode, sake-relevant
-providers, sake-relevant fields) — a derivative work, still permitted.
+models.dev is **MIT** licensed. MIT permits redistribution with
+attribution; this `SOURCE.md` carries the attribution. The redistributed
+file is a filtered subset (allowlisted providers, context/output limits,
+capability bits, reasoning efforts, per-token costs) — a derivative work,
+still permitted.
 
 ## Regenerating
 

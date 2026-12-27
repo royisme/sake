@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from sake.agent.runtime.roots import AccessRoots, PathAction
 from sake.agent.tools.types import (
     ToolDefinition,
     ToolExecutionError,
@@ -126,11 +127,19 @@ class LspStdioClient:
             env=None,
             cwd=str(self._workspace),
         )
-        await self._rpc.request(
-            "initialize",
-            {"processId": None, "rootUri": root_uri, "capabilities": LSP_CAPABILITIES},
-        )
-        await self._rpc.notify("initialized", {})
+        try:
+            await self._rpc.request(
+                "initialize",
+                {
+                    "processId": None,
+                    "rootUri": root_uri,
+                    "capabilities": LSP_CAPABILITIES,
+                },
+            )
+            await self._rpc.notify("initialized", {})
+        except BaseException:
+            await self.close()
+            raise
 
     async def definition(
         self, path: Path, line: int, character: int
@@ -341,11 +350,8 @@ def create_lsp_tools(router: LspRouter, workspace: Path) -> list[ToolDefinition]
 
 
 def _confined(workspace: Path, path: str) -> Path:
-    candidate = Path(path)
-    candidate = (
-        candidate if candidate.is_absolute() else workspace / candidate
-    ).resolve()
-    if not candidate.is_relative_to(workspace):
+    candidate = AccessRoots(primary=workspace).check(path, action=PathAction.READ)
+    if candidate is None:
         raise ToolExecutionError(f"path escapes workspace: {path}")
     return candidate
 

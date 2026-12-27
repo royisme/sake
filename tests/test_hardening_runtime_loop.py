@@ -125,7 +125,7 @@ async def test_pre_stop_nudge_continues_until_tool_terminate(tmp_path: Path) -> 
     [
         ("fatal_tool_result", LoopStatus.TOOL_ERROR, 1),
         ("provider_error", LoopStatus.PROVIDER_ERROR, 1),
-        ("loop_gate", LoopStatus.TOOL_ERROR, 3),
+        ("loop_gate", LoopStatus.TOOL_ERROR, 4),
     ],
 )
 @pytest.mark.asyncio

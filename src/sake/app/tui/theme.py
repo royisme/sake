@@ -11,10 +11,13 @@ from typing import Any, Literal
 
 from textual.theme import Theme
 
-ThemeMode = Literal["dark", "light"]
+ThemeMode = Literal["ink", "paper", "dark", "light"]
 
+SAKE_INK_THEME: str = "sake-ink"
+SAKE_PAPER_THEME: str = "sake-paper"
 SAKE_DARK_THEME: str = "sake-dark"
 SAKE_LIGHT_THEME: str = "sake-light"
+DEFAULT_THEME: str = SAKE_INK_THEME
 
 
 @dataclass(frozen=True)
@@ -45,7 +48,7 @@ class SakeTheme:
     """Resolved semantic colors for one mode, honoring ``NO_COLOR``."""
 
     def __init__(
-        self, mode: ThemeMode = "dark", *, no_color: bool | None = None
+        self, mode: ThemeMode = "ink", *, no_color: bool | None = None
     ) -> None:
         self.mode: ThemeMode = mode
         self.no_color: bool = is_no_color() if no_color is None else no_color
@@ -111,8 +114,8 @@ class SakeTheme:
         return float(self._tokens["states"]["context_warn"]["threshold"])
 
 
-def get_theme(mode: ThemeMode = "dark", *, no_color: bool | None = None) -> SakeTheme:
-    """Create a theme for ``mode`` (defaults to dark)."""
+def get_theme(mode: ThemeMode = "ink", *, no_color: bool | None = None) -> SakeTheme:
+    """Create a theme for ``mode`` (defaults to ink)."""
     return SakeTheme(mode, no_color=no_color)
 
 
@@ -121,18 +124,32 @@ def theme_for_app(app: Any) -> SakeTheme:
     dark = getattr(app, "current_theme", None)
     is_dark: bool | None = getattr(dark, "dark", None) if dark is not None else None
     name = str(getattr(app, "theme", "") or "")
-    if is_dark is False or (is_dark is None and ("light" in name or "day" in name)):
-        mode: ThemeMode = "light"
+    exact: dict[str, ThemeMode] = {
+        SAKE_INK_THEME: "ink",
+        SAKE_PAPER_THEME: "paper",
+        SAKE_DARK_THEME: "dark",
+        SAKE_LIGHT_THEME: "light",
+    }
+    if name in exact:
+        return SakeTheme(exact[name])
+    if is_dark is False or "light" in name or "day" in name or "paper" in name:
+        mode: ThemeMode = "paper"
     else:
-        mode = "dark"
+        mode = "ink"
     return SakeTheme(mode)
 
 
-def build_textual_themes() -> tuple[Theme, Theme]:
-    """Build the ``(sake-dark, sake-light)`` Textual themes from tokens."""
+def build_textual_themes() -> tuple[Theme, ...]:
+    """Build all four Textual themes from tokens."""
     tokens = load_tokens()
     built: list[Theme] = []
-    for mode, name in (("dark", SAKE_DARK_THEME), ("light", SAKE_LIGHT_THEME)):
+    modes: tuple[tuple[ThemeMode, str, bool], ...] = (
+        ("ink", SAKE_INK_THEME, True),
+        ("paper", SAKE_PAPER_THEME, False),
+        ("dark", SAKE_DARK_THEME, True),
+        ("light", SAKE_LIGHT_THEME, False),
+    )
+    for mode, name, dark in modes:
         colors: dict[str, str] = tokens["themes"][mode]
         built.append(
             Theme(
@@ -148,7 +165,7 @@ def build_textual_themes() -> tuple[Theme, Theme]:
                 surface=colors["surface"],
                 panel=colors["bg_deep"],
                 boost=colors["raised"],
-                dark=(mode == "dark"),
+                dark=dark,
                 variables={
                     "text-muted": colors["muted"],
                     "border": colors["border"],
@@ -158,15 +175,37 @@ def build_textual_themes() -> tuple[Theme, Theme]:
                     "scrollbar-background": colors["surface"],
                     "block-cursor-background": colors["fg"],
                     "block-cursor-foreground": colors["on_accent"],
+                    "border-strong": colors["border_strong"],
+                    "text-secondary": colors["fg2"],
+                    "link-color": colors["blue"],
+                    "link-style": "underline",
+                    "markdown-h1-color": colors["fg"],
+                    "markdown-h1-background": "transparent",
+                    "markdown-h1-text-style": "bold",
+                    "markdown-h2-color": colors["fg"],
+                    "markdown-h2-background": "transparent",
+                    "markdown-h2-text-style": "bold",
+                    "markdown-h3-color": colors["fg"],
+                    "markdown-h3-background": "transparent",
+                    "markdown-h3-text-style": "bold",
+                    "markdown-h4-color": colors["fg2"],
+                    "markdown-h4-text-style": "bold",
+                    "markdown-h5-color": colors["fg2"],
+                    "markdown-h5-text-style": "bold",
+                    "markdown-h6-color": colors["muted"],
+                    "markdown-h6-text-style": "bold",
                 },
             )
         )
-    return built[0], built[1]
+    return tuple(built)
 
 
 __all__ = [
+    "DEFAULT_THEME",
     "SAKE_DARK_THEME",
+    "SAKE_INK_THEME",
     "SAKE_LIGHT_THEME",
+    "SAKE_PAPER_THEME",
     "SakeTheme",
     "StateVisual",
     "ThemeMode",

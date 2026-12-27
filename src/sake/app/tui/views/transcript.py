@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING, Any
 from textual.containers import VerticalScroll
 from textual.widgets.markdown import MarkdownStream
 
+from sake.app.motion.reveal import RevealBuffer
+from sake.app.tui.segment_stream import SegmentStream
 from sake.app.tui.tool_views import ToolCallView
 from sake.app.tui.turn_state import TurnStateMachine
 from sake.app.tui.turn_view import ActivityGroupView, ThinkingBlock, TurnHeader
@@ -41,8 +43,7 @@ class TranscriptView:
 
     def __init__(self, controller: SessionController) -> None:
         self._controller = controller
-        self._active_assistant: AssistantMessageView | None = None
-        self._active_stream: MarkdownStream | None = None
+        self._segment: SegmentStream | None = None
         self._active_spinner: ActionSpinner | None = None
         self._streamed_any = False
         self._turn_had_assistant = False
@@ -55,25 +56,59 @@ class TranscriptView:
         self.last_user_prompt = ""
         self._last_user_images: tuple[Any, ...] = ()
 
-    # The helpers (streaming.py / tool_events.py) read/write these via the
-    # controller's ``app.<field>`` duck-typed access, which lands here through
-    # the controller's property delegations.
+    @property
+    def segment(self) -> SegmentStream | None:
+        return self._segment
+
+    @segment.setter
+    def segment(self, value: SegmentStream | None) -> None:
+        self._segment = value
 
     @property
     def active_assistant(self) -> AssistantMessageView | None:
-        return self._active_assistant
+        segment = self._segment
+        return segment.assistant if segment is not None else None
 
     @active_assistant.setter
     def active_assistant(self, value: AssistantMessageView | None) -> None:
-        self._active_assistant = value
+        if self._segment is not None:
+            self._segment.assistant = value
 
     @property
     def active_stream(self) -> MarkdownStream | None:
-        return self._active_stream
+        segment = self._segment
+        return segment.stream if segment is not None else None
 
     @active_stream.setter
     def active_stream(self, value: MarkdownStream | None) -> None:
-        self._active_stream = value
+        if value is None:
+            if self._segment is not None:
+                self._segment.stream = None
+            return
+        if self._segment is None:
+            self._segment = SegmentStream(value, None, owner=self._controller)
+        else:
+            self._segment.stream = value
+
+    @property
+    def reveal_buffer(self) -> RevealBuffer | None:
+        segment = self._segment
+        return segment.buffer if segment is not None else None
+
+    @reveal_buffer.setter
+    def reveal_buffer(self, value: RevealBuffer | None) -> None:
+        if self._segment is not None:
+            self._segment.buffer = value
+
+    @property
+    def reveal_task(self) -> Any | None:
+        segment = self._segment
+        return segment.pump_task if segment is not None else None
+
+    @reveal_task.setter
+    def reveal_task(self, value: Any | None) -> None:
+        if self._segment is not None:
+            self._segment.pump_task = value
 
     @property
     def active_spinner(self) -> ActionSpinner | None:
@@ -116,9 +151,18 @@ class TranscriptView:
         transcript = self._controller.query_one("#transcript", VerticalScroll)
         await transcript.mount(widget)
 
+    def _seal_segment(self) -> None:
+        segment = self._segment
+        if segment is not None:
+            # Seal stops the pump synchronously; schedule_close finishes the
+            # async stream stop so no Textual task outlives this reset.
+            segment.seal()
+            segment.schedule_close()
+        self._segment = None
+
     def reset_for_turn(self) -> None:
         """Clear per-turn state at the start of a new agent turn."""
-        self._active_assistant = None
+        self._seal_segment()
         self._streamed_any = False
         self._turn_had_assistant = False
         self.active_turn_header = None
@@ -129,8 +173,7 @@ class TranscriptView:
     def clear(self) -> None:
         """Reset all transcript state (used by ``/clear``)."""
         self.state_machine.reset()
-        self._active_assistant = None
-        self._active_stream = None
+        self._seal_segment()
         self._active_spinner = None
         self._streamed_any = False
         self._turn_had_assistant = False

@@ -81,10 +81,17 @@ async def on_prompt_suggestion(app: Any, event: PromptSuggestion) -> None:
     if dock is None:
         return
     composer = getattr(dock, "composer", None)
-    if composer is None or composer.text or composer.input_history_browsing:
+    attach_bar = getattr(dock, "attachment_bar", None)
+    if (
+        composer is None
+        or composer.text
+        or composer.input_history_browsing
+        or (attach_bar is not None and attach_bar.has_attachments())
+    ):
         return
     if (
         getattr(getattr(dock, "slash_complete", None), "display", False)
+        or getattr(getattr(dock, "file_complete", None), "display", False)
         or getattr(getattr(dock, "dock_picker", None), "is_open", False)
         or getattr(getattr(dock, "approval_panel", None), "is_open", False)
     ):

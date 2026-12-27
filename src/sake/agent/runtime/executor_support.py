@@ -3,16 +3,37 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
-import time
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
-from sake.agent.runtime.spill import SpillPolicy, SpillRef, persist
+from sake.agent.runtime.executor_errors import (
+    HookRewriteInvalid,
+    denied_result,
+    duration_ms,
+    effective_max_output_bytes,
+    error_result,
+    escaped_result,
+    failure_result,
+    handle_execution_error,
+    spilled_result,
+    timeout_partial_result,
+    validation_error_result,
+)
+from sake.agent.runtime.executor_results import interrupted_result
+from sake.agent.runtime.roots import AccessRoots, PathAction
+from sake.agent.runtime.spill import (
+    PERSIST_GATE,
+    SESSION_ID_PROVIDER,
+    SpillPolicy,
+    SpillStore,
+    persist,
+)
 from sake.agent.runtime.types import ToolExecutionStatus
 from sake.agent.tools import (
     ToolContext,
@@ -23,6 +44,39 @@ from sake.agent.tools import (
     ToolSideEffect,
 )
 from sake.provider.types import ChatCompletionMessageToolCall
+
+GUARD_GRACE_SECONDS = 5.0
+
+__all__ = [
+    "GUARD_GRACE_SECONDS",
+    "HookRewriteInvalid",
+    "absolute_paths",
+    "arguments_summary",
+    "base_timeout_for",
+    "batch_has_side_effects",
+    "batch_is_concurrent",
+    "call_handler",
+    "cap_text",
+    "decode_arguments",
+    "denied_result",
+    "duration_ms",
+    "effective_max_output_bytes",
+    "error_result",
+    "escape_denied",
+    "escaped_result",
+    "failure_result",
+    "first_escape",
+    "handle_execution_error",
+    "interrupted_result",
+    "resolve_call",
+    "run_guarded_handler",
+    "run_tool_batch",
+    "spilled_result",
+    "stash_overflow",
+    "timeout_for",
+    "timeout_partial_result",
+    "validation_error_result",
+]
 
 
 def batch_has_side_effects(
@@ -199,137 +253,58 @@ def resolve_call(
     try:
         return definition, definition.input_model.model_validate(raw_arguments)
     except ValidationError as exc:
-        return error_result(
-            tool_call,
-            ToolExecutionStatus.INVALID_ARGUMENTS,
-            {"error": "validation_error", "message": str(exc)},
-            started=started,
+        result = validation_error_result(
+            tool_call.id, tool_call.function.name, definition, exc
+        )
+        return result.model_copy(
+            update={
+                "metadata": {**result.metadata, "duration_ms": duration_ms(started)}
+            }
         )
 
 
-def error_result(
-    tool_call: ChatCompletionMessageToolCall,
-    status: ToolExecutionStatus,
-    content: dict[str, Any],
-    *,
-    metadata: dict[str, Any] | None = None,
-    fatal: bool = False,
-    started: float,
-) -> ToolResult:
-    data = dict(metadata or {})
-    data["duration_ms"] = duration_ms(started)
-    return ToolResult(
-        tool_call_id=tool_call.id,
-        tool_name=tool_call.function.name,
-        status=status.value,
-        content=json.dumps(content, sort_keys=True),
-        metadata=data,
-        fatal=fatal,
-    )
+def _requested_timeout(arguments: Any) -> float | None:
+    requested = getattr(arguments, "timeout_seconds", None)
+    if (
+        isinstance(requested, (int, float))
+        and not isinstance(requested, bool)
+        and requested > 0
+    ):
+        return float(requested)
+    return None
 
 
-def escaped_result(
-    tool_call: ChatCompletionMessageToolCall, path: str, started: float
-) -> ToolResult:
-    return error_result(
-        tool_call,
-        ToolExecutionStatus.DENIED,
-        {
-            "error": "path_escapes_workspace",
-            "path": path,
-            "tool": tool_call.function.name,
-        },
-        started=started,
-    )
+def _resolved_timeout(definition: ToolDefinition, arguments: Any) -> float | None:
+    if definition.timeout_resolver is None:
+        return None
+    resolved = definition.timeout_resolver(arguments)
+    if (
+        isinstance(resolved, (int, float))
+        and not isinstance(resolved, bool)
+        and resolved > 0
+    ):
+        return float(resolved)
+    return None
 
 
-def denied_result(
-    tool_call: ChatCompletionMessageToolCall, decision: Any, started: float
-) -> ToolResult:
-    return error_result(
-        tool_call,
-        ToolExecutionStatus.DENIED,
-        {
-            "error": "tool_call_denied",
-            "reason": decision.reason,
-            "tool": tool_call.function.name,
-        },
-        metadata=decision.metadata,
-        fatal=decision.fatal,
-        started=started,
-    )
+def base_timeout_for(
+    definition: ToolDefinition, arguments: Any, default_seconds: float
+) -> float:
+    """Return the tool's own timeout budget without outer guard grace.
 
-
-def failure_result(
-    tool_call: ChatCompletionMessageToolCall, exc: Exception, started: float
-) -> ToolResult:
-    timed_out = isinstance(exc, TimeoutError)
-    return error_result(
-        tool_call,
-        ToolExecutionStatus.TIMEOUT if timed_out else ToolExecutionStatus.ERROR,
-        {
-            "error": "tool_timeout" if timed_out else type(exc).__name__,
-            "message": str(exc),
-        },
-        metadata=getattr(exc, "metadata", None),
-        fatal=getattr(exc, "fatal", False),
-        started=started,
-    )
-
-
-def spilled_result(
-    tool_call: ChatCompletionMessageToolCall,
-    output: ToolOutput,
-    content: str,
-    ref: SpillRef | None,
-    max_bytes: int,
-    started: float,
-) -> ToolResult:
-    metadata = dict(output.metadata)
-    metadata["duration_ms"] = duration_ms(started)
-    if ref is not None:
-        metadata.update(ref.model_dump())
-        metadata["spill_ref"] = ref.model_dump()
-        metadata["max_bytes"] = max_bytes
-    status = ToolExecutionStatus.OK
-    if tool_call.function.name == "bash" and metadata.get("exit_code") not in (0, None):
-        status = ToolExecutionStatus.ERROR
-    return ToolResult(
-        tool_call_id=tool_call.id,
-        tool_name=tool_call.function.name,
-        status=status.value,
-        content=content,
-        metadata=metadata,
-        images=list(output.images),
-        terminate=output.terminate,
-    )
-
-
-def interrupted_result(tool_call: ChatCompletionMessageToolCall) -> ToolResult:
-    """Build a synthetic result for a call cancelled before it produced one.
-
-    The tape must never end a batch with an assistant ``tool_calls`` entry that
-    has no matching ``role="tool"`` reply: providers reject such a history, so a
-    cancelled batch still gets one result per call id.
+    A definition ``timeout_resolver`` budget is authoritative when it
+    resolves: configuration owns the ceiling, so a ``timeout_seconds``
+    argument cannot raise it. Without a resolver, fall back to the static
+    definition budget, raised by a positive ``timeout_seconds`` argument.
     """
-    return ToolResult(
-        tool_call_id=tool_call.id,
-        tool_name=tool_call.function.name,
-        status=ToolExecutionStatus.ERROR.value,
-        content=json.dumps(
-            {
-                "error": "cancelled",
-                "message": "tool call interrupted before completion",
-                "tool": tool_call.function.name,
-            },
-            sort_keys=True,
-        ),
-        metadata={"duration_ms": 0},
-    )
-
-
-def duration_ms(started: float) -> int:
-    return int((time.monotonic() - started) * 1000)
+    resolved = _resolved_timeout(definition, arguments)
+    if resolved is not None:
+        return resolved
+    timeout = float(definition.timeout_seconds or default_seconds)
+    requested = _requested_timeout(arguments)
+    if requested is not None:
+        return max(timeout, requested)
+    return timeout
 
 
 def timeout_for(
@@ -337,27 +312,59 @@ def timeout_for(
 ) -> float:
     """Return the executor guard timeout for one call.
 
-    The guard must never pre-empt the tool's own timeout: a model may ask
-    bash for more than the definition's default, and cancelling early would
-    abandon the child process bash itself would have killed.
+    Self-timed tools — those carrying a positive ``timeout_seconds``
+    argument or a ``timeout_resolver`` — enforce their own timeout and
+    cleanup, so add ``GUARD_GRACE_SECONDS`` and let the outer guard act only
+    as a backstop after the tool's own timeout and partial-output capture.
     """
-    timeout = float(definition.timeout_seconds or default_seconds)
-    requested = getattr(arguments, "timeout_seconds", None)
-    if isinstance(requested, (int, float)) and requested > 0:
-        timeout = max(timeout, float(requested))
-    return timeout
+    budget = base_timeout_for(definition, arguments, default_seconds)
+    if (
+        definition.timeout_resolver is not None
+        or _requested_timeout(arguments) is not None
+    ):
+        return budget + GUARD_GRACE_SECONDS
+    return budget
 
 
 def first_escape(
-    definition: ToolDefinition, arguments: Any, workspace: Path | None
+    definition: ToolDefinition,
+    arguments: Any,
+    roots: AccessRoots | Path | None,
 ) -> str | None:
-    """Return the first argument path that escapes the workspace, else None."""
-    if definition.paths is None or workspace is None:
+    """Return the first argument path rejected by ``roots``, else None."""
+    if definition.paths is None or roots is None:
         return None
+    access = roots if isinstance(roots, AccessRoots) else AccessRoots(primary=roots)
+    action = definition.path_action or PathAction.READ
     for candidate in definition.paths(arguments):
-        if not _within_workspace(workspace, candidate):
+        if access.check(candidate, action=action) is None:
             return candidate
     return None
+
+
+def escape_denied(
+    tool_call: ChatCompletionMessageToolCall,
+    definition: ToolDefinition,
+    arguments: Any,
+    roots: AccessRoots,
+    started: float,
+    *,
+    allow_read_grant: bool,
+    can_add_read_dir: bool = False,
+) -> ToolResult | None:
+    """Return a denied ToolResult if any argument path escapes ``roots``."""
+    escape = first_escape(definition, arguments, roots)
+    if escape is None:
+        return None
+    return escaped_result(
+        tool_call,
+        escape,
+        started,
+        roots=roots,
+        action=definition.path_action or PathAction.READ,
+        allow_read_grant=allow_read_grant,
+        can_add_read_dir=can_add_read_dir,
+    )
 
 
 def absolute_paths(
@@ -373,10 +380,13 @@ def absolute_paths(
 
 def _normalize(workspace: Path, candidate: str) -> str:
     path = Path(candidate)
+    with contextlib.suppress(RuntimeError):
+        path = path.expanduser()
     return str((path if path.is_absolute() else workspace / path).resolve())
 
 
 def arguments_summary(arguments: Any) -> str:
+    """Return a bounded JSON summary of validated tool arguments."""
     if hasattr(arguments, "model_dump"):
         data = arguments.model_dump(mode="json")
     else:
@@ -388,6 +398,7 @@ def arguments_summary(arguments: Any) -> str:
 
 
 def cap_text(text: str, max_bytes: int) -> tuple[str, bool]:
+    """Truncate UTF-8 text to ``max_bytes``, returning ``(text, truncated)``."""
     encoded = text.encode("utf-8")
     if len(encoded) <= max_bytes:
         return text, False
@@ -399,12 +410,61 @@ def stash_overflow(workspace: Path, call_id: str, text: str) -> Path | None:
     return persist(workspace, call_id, text, None, SpillPolicy())
 
 
-def _within_workspace(workspace: Path, candidate: str) -> bool:
-    root = workspace.resolve()
-    target = Path(candidate)
-    target = target if target.is_absolute() else root / target
+async def run_guarded_handler(
+    spill: SpillStore,
+    workspace: Path,
+    tool_call: ChatCompletionMessageToolCall,
+    definition: ToolDefinition,
+    arguments: Any,
+    started: float,
+    *,
+    default_timeout_seconds: float,
+    on_update: Callable[[str, dict[str, Any] | None], Any],
+    allow_spill: bool = True,
+    max_result_bytes: int | None = None,
+) -> ToolOutput | ToolResult:
+    """Run one handler with split tool budget and outer guard timeout."""
+    tool_budget = base_timeout_for(definition, arguments, default_timeout_seconds)
+    guard_timeout = timeout_for(definition, arguments, default_timeout_seconds)
+    cancel_event = asyncio.Event()
+    context = ToolContext(
+        tool_call_id=tool_call.id,
+        on_update=on_update,
+        cancel_event=cancel_event,
+        timeout_seconds=tool_budget,
+    )
+    token = PERSIST_GATE.set(spill.gate())
+    sid_token = SESSION_ID_PROVIDER.set(spill.session_provider())
     try:
-        target.resolve().relative_to(root)
-    except ValueError:
-        return False
-    return True
+        task = asyncio.create_task(call_handler(definition.handler, arguments, context))
+    finally:
+        SESSION_ID_PROVIDER.reset(sid_token)
+        PERSIST_GATE.reset(token)
+    try:
+        try:
+            done, _ = await asyncio.wait({task}, timeout=guard_timeout)
+            if task not in done:
+                # Signal cancel_event before task.cancel() so handlers inspecting
+                # it inside CancelledError cleanup observe the timeout signal.
+                cancel_event.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise TimeoutError(f"tool timed out after {guard_timeout:g}s")
+            return task.result()
+        except asyncio.CancelledError:
+            cancel_event.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+    except Exception as exc:
+        return await handle_execution_error(
+            spill,
+            workspace,
+            tool_call,
+            definition,
+            arguments,
+            exc,
+            started,
+            allow_spill=allow_spill,
+            max_result_bytes=max_result_bytes,
+        )

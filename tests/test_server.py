@@ -14,6 +14,7 @@ from sake.app.commands import SlashCommandRouter
 from sake.host import HostTurnResult
 from sake.host.context import bind_session
 from sake.host.types import Source
+from sake.provider.exceptions import APIConnectionError
 from sake.provider.types import (
     ChatCompletionMessageToolCall,
     Choice,
@@ -23,6 +24,7 @@ from sake.provider.types import (
     Message,
     MessageInput,
     Role,
+    StreamError,
     StreamEvent,
 )
 from sake.server import (
@@ -104,7 +106,7 @@ def _tool_call(
     )
 
 
-async def _dispatch_command(runtime: Any, text: str) -> Any:
+async def _dispatch_command(runtime: Any, text: str, _host: Any) -> Any:
     """Test-side command dispatcher, mirroring what ``cli.py serve`` injects."""
     return await SlashCommandRouter(runtime, auto_deny).run(text)
 
@@ -582,6 +584,61 @@ async def test_dispatch_sends_agent_message_chunk(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_acp_retry_starts_a_new_message_after_partial_text(
+    tmp_path: Path,
+) -> None:
+    class RetryingProvider(FakeProvider):
+        failed = False
+
+        async def stream_chat_completion(
+            self,
+            messages: list[MessageInput],
+            model: str | None = None,
+            **kwargs: Any,
+        ) -> AsyncIterator[StreamEvent]:
+            if not self.failed:
+                self.failed = True
+                yield StreamEvent(type="text", delta="partial text")
+                yield StreamEvent(
+                    type="error",
+                    error=StreamError.from_exception(
+                        APIConnectionError("connection lost", retry_after_seconds=0)
+                    ),
+                )
+                return
+            async for event in super().stream_chat_completion(
+                messages, model, **kwargs
+            ):
+                yield event
+
+    client = FakeClient()
+    channel = AcpChannel(
+        default_workspace=tmp_path,
+        store=FileTapeStore(tmp_path / "sessions"),
+        provider=RetryingProvider([_response("hi there")]),
+        session_factory=build_app_runtime,
+    )
+    channel.agent.on_connect(client)
+    try:
+        new = await channel.agent.new_session(cwd=str(tmp_path))
+        result = await channel.agent.prompt(
+            prompt=[schema.TextContentBlock(type="text", text="hello")],
+            session_id=new.session_id,
+            message_id="initial",
+        )
+    finally:
+        await channel.stop()
+
+    assert result.stop_reason == "end_turn"
+    partial, notice, completed = [update for _, update in client.updates]
+    assert partial.content.text == "partial text"
+    assert partial.message_id == "initial"
+    assert "Retrying" in notice.content.text
+    assert completed.content.text == "hi there"
+    assert len({partial.message_id, notice.message_id, completed.message_id}) == 3
+
+
+@pytest.mark.asyncio
 async def test_cancel_marks_session_cancelled(tmp_path: Path) -> None:
     channel = _channel(tmp_path, replies=1, client=FakeClient())
     new = await channel.agent.new_session(cwd=str(tmp_path))
@@ -965,3 +1022,51 @@ async def test_acp_shared_host_starts_exactly_once(tmp_path: Path) -> None:
     assert svc.starts == 1  # no duplicate service start from ACP
     await host.stop()
     assert svc.stops == 1
+
+
+@pytest.mark.asyncio
+async def test_server_session_cancelled_turn_when_only_submission_cancelled(
+    tmp_path: Path,
+) -> None:
+    from sake.host import HostSubmission
+
+    manager = _manager(tmp_path)
+    child = asyncio.create_task(asyncio.sleep(3600))
+    child.cancel()
+
+    async def _submit(*args: Any, **kwargs: Any) -> HostSubmission:
+        return HostSubmission(child)
+
+    manager.host.submit = _submit  # type: ignore[method-assign]
+    result = await manager.handle(Envelope(channel="acp", chat_id="c1", content="yo"))
+    assert result.admission.decision == AdmissionDecision.PROCESS
+    assert any(
+        e.content == "Turn cancelled." and e.metadata.get("kind") == "info"
+        for e in result.envelopes
+    )
+
+
+@pytest.mark.asyncio
+async def test_server_session_handle_reraises_when_caller_cancelled(
+    tmp_path: Path,
+) -> None:
+    from sake.host import HostSubmission
+
+    manager = _manager(tmp_path)
+    child = asyncio.create_task(asyncio.sleep(3600))
+    started = asyncio.Event()
+
+    async def _submit(*args: Any, **kwargs: Any) -> HostSubmission:
+        started.set()
+        return HostSubmission(child)
+
+    manager.host.submit = _submit  # type: ignore[method-assign]
+    task = asyncio.create_task(
+        manager.handle(Envelope(channel="acp", chat_id="c1", content="yo"))
+    )
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.gather(child, return_exceptions=True)

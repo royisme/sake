@@ -1,18 +1,4 @@
-"""Tests for the R3 layered model registry: snapshot + overrides + aliases.
-
-Covers:
-- Layered lookup: snapshot data merged with override's non-default fields.
-- Override precedence (provider_label='zai' on glm-* preserves snapshot).
-- Snapshot-only model (gpt-4o-mini): hits snapshot, falls through.
-- Override-only model (sake-private bare ids): no snapshot row, override
-  carries everything.
-- Unknown model: UNKNOWN, no exceptions.
-- Fail-soft loader: missing file / malformed JSON / non-dict root → empty.
-- ``known_model_ids()`` union of snapshot + overrides, sorted, no dupes.
-- ``resolve_alias`` round-trip + alias + lookup.
-- Drift sanity: every override key with a snapshot peer keeps its
-  curated values (the regression lock R4 will lean on).
-"""
+"""Tests for the layered model registry: models.dev data + overrides + aliases."""
 
 from __future__ import annotations
 
@@ -20,14 +6,15 @@ import json
 import logging
 from unittest.mock import patch
 
-from sake.provider import model_registry
+from sake.provider import models_dev
 from sake.provider.model_registry import (
     _OVERRIDES,
     UNKNOWN,
     ModelInfo,
-    _entry_to_model_info,
-    _load_snapshot,
+    _load_models_dev,
     _merge,
+    _models_dev_to_model_info,
+    clamp_reasoning,
     known_model_ids,
     lookup,
     resolve_alias,
@@ -35,54 +22,55 @@ from sake.provider.model_registry import (
 
 
 class TestLayeredLookup:
-    def test_snapshot_only_model(self) -> None:
-        # gpt-5 is in both snapshot and overrides; pick a snapshot-only
-        # model that we definitely don't override (the snapshot
-        # carries ~430 ids, overrides only ~10).
-        snap = _load_snapshot()
-        snap_only = next(mid for mid in snap if mid not in _OVERRIDES)
-        info = lookup(snap_only)
+    def test_data_only_model(self) -> None:
+        data = _load_models_dev()
+        data_only = next(mid for mid in data if mid not in _OVERRIDES)
+        info = lookup(data_only)
         assert info is not UNKNOWN
-        # At minimum the snapshot must carry context_window or capabilities;
-        # we don't assert exact values (upstream changes), just non-default.
         assert (
             info.context_window is not None
             or info.supports_function_calling
             or info.input_cost_per_token is not None
         )
 
-    def test_override_only_model(self) -> None:
-        # gemini-2.5-flash is a sake bare id; LiteLLM ships the
-        # provider-prefixed ``gemini/gemini-2.5-flash`` instead, so the
-        # bare id has no snapshot peer and the override carries the
-        # whole record.
-        snap = _load_snapshot()
-        assert "gemini-2.5-flash" not in snap
-        info = lookup("gemini-2.5-flash")
-        assert info.context_window == 1_000_000
-        assert info.max_tokens == 16_000
-
-    def test_override_layers_over_snapshot(self) -> None:
-        # gpt-4o is in the snapshot AND has an override that pins
-        # max_tokens=16_000 (vs snapshot's 16_384). The override wins on
-        # max_tokens; capability bits flow through from the snapshot.
-        snap = _load_snapshot()
-        assert "gpt-4o" in snap, "drift: gpt-4o dropped from upstream"
+    def test_bare_values_flow_through(self) -> None:
+        data = _load_models_dev()
+        assert "gpt-4o" in data, "drift: gpt-4o dropped from upstream"
         info = lookup("gpt-4o")
-        assert info.max_tokens == 16_000  # override wins
-        # supports_function_calling is True in the snapshot but False in
-        # the override (default) — the override is "default" here, so
-        # snapshot wins.
+        assert info.max_tokens == 16_384
         assert info.supports_function_calling is True
+        assert info.provider_kind == "openai"
 
-    def test_override_provider_label_preserves_snapshot_data(self) -> None:
-        # glm-4.6 has an override with provider_label="zai" only; the
-        # rest of the snapshot data (if present) must flow through.
+    def test_gateway_raw_ids(self) -> None:
+        # Callers pass the raw configured id: OpenRouter models arrive as
+        # "openai/gpt-4o", Groq models as bare ids.
+        info = lookup("openai/gpt-4o")
+        assert info.context_window == 128_000
+        assert info.max_tokens == 16_384
+        assert info.provider_kind == "openrouter"
+        assert lookup("llama-3.3-70b-versatile").provider_kind == "groq"
+        assert lookup("openrouter/openai/gpt-4o") is UNKNOWN
+
+    def test_override_provider_label_preserves_models_dev_data(self) -> None:
         info = lookup("glm-4.6")
         assert info.provider_label == "zai"
-        # context_window is set by the override (128_000); merge picks
-        # the override since it's non-default.
-        assert info.context_window == 128_000
+        assert info.context_window == 202_752
+
+    def test_models_dev_bare_ids(self) -> None:
+        opus = lookup("claude-opus-5-5")
+        assert opus.context_window == 1_000_000
+        assert opus.max_tokens == 128_000
+        assert opus.reasoning_efforts == ("low", "medium", "high", "xhigh", "max")
+        assert lookup("claude-opus-4-8").context_window == 1_000_000
+        assert lookup("claude-opus-4-8").max_tokens == 128_000
+        assert lookup("gemini-2.5-pro").context_window == 1_048_576
+        assert lookup("gemini-2.5-pro").max_tokens == 65_536
+        glm = lookup("glm-5.1")
+        assert glm.context_window == 202_752
+        assert glm.max_tokens == 131_072
+        assert glm.provider_label == "zai"
+        assert "claude-opus-5-5" in known_model_ids()
+        assert "glm-5.1" in known_model_ids()
 
     def test_unknown_model(self) -> None:
         assert lookup("totally-fake-model") is UNKNOWN
@@ -93,33 +81,29 @@ class TestLayeredLookup:
 class TestMerge:
     def test_merge_keeps_base_when_over_default(self) -> None:
         base = ModelInfo(context_window=128_000, max_tokens=16_384)
-        out = _merge(base, ModelInfo())  # all defaults → no overrides
+        out = _merge(base, ModelInfo())
         assert out == base
 
     def test_merge_takes_override_field(self) -> None:
         base = ModelInfo(context_window=128_000, max_tokens=16_384)
-        over = ModelInfo(max_tokens=16_000)  # override max_tokens only
+        over = ModelInfo(max_tokens=16_000)
         out = _merge(base, over)
-        assert out.context_window == 128_000  # base preserved
-        assert out.max_tokens == 16_000  # override won
+        assert out.context_window == 128_000
+        assert out.max_tokens == 16_000
 
     def test_merge_does_not_clobber_with_none(self) -> None:
-        # An override that *omits* a field (default None) must NOT
-        # overwrite the base's non-None value with None.
         base = ModelInfo(context_window=128_000, supports_function_calling=True)
-        over = ModelInfo(provider_label="zai")  # other fields default
+        over = ModelInfo(provider_label="zai")
         out = _merge(base, over)
         assert out.context_window == 128_000
         assert out.supports_function_calling is True
         assert out.provider_label == "zai"
 
     def test_merge_explicit_false_turns_capability_off(self) -> None:
-        # Passing the field default explicitly is still an override: it must
-        # be able to turn a snapshot capability off.
         base = ModelInfo(supports_function_calling=True, supports_vision=True)
         out = _merge(base, ModelInfo(supports_vision=False))
         assert out.supports_vision is False
-        assert out.supports_function_calling is True  # omitted → inherited
+        assert out.supports_function_calling is True
 
     def test_merge_explicit_none_turns_limit_off(self) -> None:
         base = ModelInfo(max_tokens=16_384, context_window=128_000)
@@ -128,11 +112,11 @@ class TestMerge:
         assert out.context_window == 128_000
 
 
-class TestOverrideCanDisableSnapshotFacts:
-    """The override layer must be able to turn a snapshot value off."""
+class TestOverrideCanDisableDataFacts:
+    def test_override_sets_supports_false_over_data(self, monkeypatch) -> None:
+        from sake.provider import model_registry
 
-    def test_override_sets_supports_false_over_snapshot(self, monkeypatch) -> None:
-        assert _load_snapshot()["gpt-4o"].supports_function_calling is True
+        assert _load_models_dev()["gpt-4o"].supports_function_calling is True
         monkeypatch.setitem(
             model_registry._OVERRIDES,
             "gpt-4o",
@@ -140,124 +124,134 @@ class TestOverrideCanDisableSnapshotFacts:
         )
         assert lookup("gpt-4o").supports_function_calling is False
 
-    def test_override_sets_max_tokens_none_over_snapshot(self, monkeypatch) -> None:
-        assert _load_snapshot()["gpt-4o"].max_tokens is not None
+    def test_override_sets_max_tokens_none_over_data(self, monkeypatch) -> None:
+        from sake.provider import model_registry
+
+        assert _load_models_dev()["gpt-4o"].max_tokens is not None
         monkeypatch.setitem(
             model_registry._OVERRIDES, "gpt-4o", ModelInfo(max_tokens=None)
         )
         assert lookup("gpt-4o").max_tokens is None
 
 
-class TestSnapshotLoaderFailSoft:
+class _FakeJoinpath:
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def read_text(self, *_args, **_kwargs) -> str:
+        return self._text
+
+
+class _FakeFiles:
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def joinpath(self, _name: str) -> _FakeJoinpath:
+        return _FakeJoinpath(self._text)
+
+
+class TestModelsDevLoaderFailSoft:
     def setup_method(self) -> None:
-        # The loader is @cache'd; clear before each test so monkeypatched
-        # behaviour actually takes effect.
-        _load_snapshot.cache_clear()
+        models_dev.clear_models_dev_cache()
 
     def teardown_method(self) -> None:
-        _load_snapshot.cache_clear()
+        models_dev.clear_models_dev_cache()
 
     def test_missing_file(self, caplog) -> None:
         with patch.object(
-            model_registry.resources,
+            models_dev.resources,
             "files",
             side_effect=FileNotFoundError("no such file"),
         ):
             caplog.set_level(logging.WARNING)
-            assert _load_snapshot() == {}
-        assert any("snapshot not found" in r.message for r in caplog.records)
+            assert models_dev.load_models_dev() == {}
+        assert any("not found" in r.message for r in caplog.records)
 
     def test_malformed_json(self, caplog) -> None:
-        # Patch the read_text path to return invalid JSON.
-        class _Joinpath:
-            def read_text(self, *_args, **_kwargs) -> str:
-                return "not json {"
-
-        class _Files:
-            def joinpath(self, _name: str) -> _Joinpath:
-                return _Joinpath()
-
-        with patch.object(model_registry.resources, "files", return_value=_Files()):
+        with patch.object(
+            models_dev.resources, "files", return_value=_FakeFiles("not json {")
+        ):
             caplog.set_level(logging.WARNING)
-            assert _load_snapshot() == {}
+            assert models_dev.load_models_dev() == {}
         assert any("malformed" in r.message for r in caplog.records)
 
     def test_non_dict_root(self, caplog) -> None:
-        class _Joinpath:
-            def read_text(self, *_args, **_kwargs) -> str:
-                return json.dumps([1, 2, 3])
-
-        class _Files:
-            def joinpath(self, _name: str) -> _Joinpath:
-                return _Joinpath()
-
-        with patch.object(model_registry.resources, "files", return_value=_Files()):
+        with patch.object(
+            models_dev.resources,
+            "files",
+            return_value=_FakeFiles(json.dumps([1, 2, 3])),
+        ):
             caplog.set_level(logging.WARNING)
-            assert _load_snapshot() == {}
+            assert models_dev.load_models_dev() == {}
 
     def test_skips_malformed_entries_keeps_others(self) -> None:
-        class _Joinpath:
-            def read_text(self, *_args, **_kwargs) -> str:
-                return json.dumps(
-                    {
-                        "good": {
-                            "litellm_provider": "openai",
-                            "max_input_tokens": 128_000,
-                            "supports_function_calling": True,
-                        },
-                        "broken-string-entry": "not a dict",
-                        "broken-bad-types": {
-                            "litellm_provider": 42,  # wrong type
-                            "max_input_tokens": "huge",  # wrong type
-                        },
-                        "another-good": {
-                            "litellm_provider": "anthropic",
-                            "max_input_tokens": 200_000,
-                        },
-                    }
-                )
-
-        class _Files:
-            def joinpath(self, _name: str) -> _Joinpath:
-                return _Joinpath()
-
-        with patch.object(model_registry.resources, "files", return_value=_Files()):
-            snap = _load_snapshot()
-
-        assert "good" in snap
-        assert "another-good" in snap
-        assert snap["good"].context_window == 128_000
-        assert snap["good"].supports_function_calling is True
-        # "broken-bad-types" produces an entry with no usable fields
-        # (both rejected) → returns None and is skipped.
-        assert "broken-bad-types" not in snap
-        assert "broken-string-entry" not in snap
-
-
-class TestEntryToModelInfo:
-    def test_drops_unknown_fields(self) -> None:
-        info = _entry_to_model_info(
+        payload = json.dumps(
             {
-                "max_input_tokens": 128_000,
-                "irrelevant_field": "ignored",
-                "supported_regions": ["us-west-2"],
+                "good": {
+                    "provider_kind": "openai",
+                    "context": 128_000,
+                    "supports_function_calling": True,
+                },
+                "broken-string-entry": "not a dict",
+                "another-good": {"provider_kind": "anthropic", "context": 200_000},
             }
+        )
+        with patch.object(
+            models_dev.resources, "files", return_value=_FakeFiles(payload)
+        ):
+            data = models_dev.load_models_dev()
+
+        assert "good" in data
+        assert "another-good" in data
+        assert "broken-string-entry" not in data
+
+
+class TestModelsDevEntryToModelInfo:
+    def test_drops_unknown_fields(self) -> None:
+        info = _models_dev_to_model_info(
+            {"context": 128_000, "irrelevant_field": "ignored"}
         )
         assert info is not None
         assert info.context_window == 128_000
 
     def test_returns_none_when_no_kept_fields(self) -> None:
-        assert _entry_to_model_info({"irrelevant_field": "ignored"}) is None
-        assert _entry_to_model_info({}) is None
+        assert _models_dev_to_model_info({"irrelevant_field": "ignored"}) is None
+        assert _models_dev_to_model_info({}) is None
 
     def test_field_type_guards(self) -> None:
-        # Wrong type for context_window → field skipped, not crash.
-        info = _entry_to_model_info(
-            {"max_input_tokens": "huge", "litellm_provider": "openai"}
+        info = _models_dev_to_model_info(
+            {"context": "huge", "provider_kind": "openai", "vision": "yes"}
         )
         assert info is not None
-        assert info.context_window is None  # rejected
-        assert info.provider_kind == "openai"  # accepted
+        assert info.context_window is None
+        assert info.provider_kind == "openai"
+        assert "supports_vision" not in info._explicit
+
+    def test_maps_capabilities_and_costs(self) -> None:
+        info = _models_dev_to_model_info(
+            {
+                "context": 100_000,
+                "output": 4096,
+                "provider_kind": "anthropic",
+                "supports_function_calling": True,
+                "supports_response_schema": False,
+                "supports_reasoning": True,
+                "supports_prompt_caching": True,
+                "input_cost_per_token": 5e-06,
+                "cache_read_input_token_cost": 5e-07,
+                "vision": True,
+                "efforts": ["low", "high"],
+            }
+        )
+        assert info is not None
+        assert info.max_tokens == 4096
+        assert info.supports_response_schema is False
+        assert info.supports_reasoning is True
+        assert info.supports_prompt_caching is True
+        assert info.input_cost_per_token == 5e-06
+        assert info.cache_read_input_token_cost == 5e-07
+        assert info.supports_vision is True
+        assert info.reasoning_efforts == ("low", "high")
 
 
 class TestKnownModelIds:
@@ -266,10 +260,12 @@ class TestKnownModelIds:
         for mid in ("claude-opus-4-8", "gpt-4o", "gemini-2.5-flash", "glm-5.1"):
             assert mid in ids
 
-    def test_includes_snapshot_ids(self) -> None:
+    def test_includes_data_ids(self) -> None:
         ids = known_model_ids()
-        # Pick a snapshot-only id we know LiteLLM ships.
-        assert "deepseek-chat" in ids
+        assert "deepseek-v4-pro" in ids
+        assert "grok-4.7" in ids
+        assert "openai/gpt-4o" in ids
+        assert "openrouter/openai/gpt-4o" not in ids
 
     def test_sorted_no_duplicates(self) -> None:
         ids = known_model_ids()
@@ -282,7 +278,7 @@ class TestAliases:
         concrete = resolve_alias("opus")
         assert concrete == "claude-opus-4-8"
         info = lookup(concrete)
-        assert info.context_window == 200_000
+        assert info.context_window == 1_000_000
 
     def test_alias_passthrough(self) -> None:
         assert resolve_alias("nope") == "nope"
@@ -290,23 +286,17 @@ class TestAliases:
 
 
 class TestRegressionLock:
-    """Existing values for the 11 hand-curated ids must not drift after R3.
-
-    R4 will rely on this contract when it migrates the 5 consumers.
-    """
-
     def test_existing_curated_models_keep_values(self) -> None:
         expected = {
-            "gpt-4o": (128_000, 16_000),
-            "gpt-4o-mini": (128_000, 16_000),
-            "gpt-5": (400_000, 32_000),
-            "claude-opus-4-8": (200_000, 16_000),
-            "claude-sonnet-4-8": (200_000, 16_000),
-            "gemini-2.5-flash": (1_000_000, 16_000),
-            "gemini-2.5-pro": (2_000_000, 16_000),
-            "glm-4.6": (128_000, None),
-            "glm-5": (128_000, None),
-            "glm-5.1": (128_000, None),
+            "gpt-4o": (128_000, 16_384),
+            "gpt-4o-mini": (128_000, 16_384),
+            "gpt-5.5": (1_050_000, 128_000),
+            "claude-opus-4-8": (1_000_000, 128_000),
+            "gemini-2.5-flash": (1_048_576, 65_536),
+            "gemini-2.5-pro": (1_048_576, 65_536),
+            "glm-4.6": (202_752, 131_072),
+            "glm-5": (202_752, 131_072),
+            "glm-5.1": (202_752, 131_072),
         }
         for mid, (cw, mt) in expected.items():
             info = lookup(mid)
@@ -316,3 +306,28 @@ class TestRegressionLock:
     def test_glm_provider_label_preserved(self) -> None:
         for mid in ("glm-4.6", "glm-5", "glm-5.1"):
             assert lookup(mid).provider_label == "zai"
+
+
+class TestClampReasoning:
+    def test_supported_level_passes_through(self) -> None:
+        assert clamp_reasoning("claude-opus-5-5", "xhigh") == "xhigh"
+        assert clamp_reasoning("claude-opus-4-6", "max") == "max"
+
+    def test_unsupported_level_clamps_to_highest_below(self) -> None:
+        assert clamp_reasoning("claude-opus-4-6", "xhigh") == "high"
+        assert clamp_reasoning("gemini-3.1-pro-preview", "max") == "high"
+
+    def test_level_below_all_supported_clamps_to_lowest(self) -> None:
+        assert clamp_reasoning("claude-opus-4-6", "minimal") == "low"
+
+    def test_unknown_model_passes_through(self) -> None:
+        assert clamp_reasoning("totally-fake-model", "max") == "max"
+
+
+def test_default_reasoning_is_low_for_reasoning_models_only() -> None:
+    from sake.provider.model_registry import default_reasoning
+    from sake.provider.types import ReasoningLevel
+
+    assert default_reasoning("claude-opus-5-5") is ReasoningLevel.LOW
+    assert default_reasoning("totally-fake-model") is ReasoningLevel.NONE
+    assert default_reasoning(None) is ReasoningLevel.NONE

@@ -167,10 +167,12 @@ def test_prompt_suggest_disabled_registers_nothing(tmp_path: Path) -> None:
     result = manager.reload()
 
     assert result.diagnostics == []
-    assert result.event_handlers == []
+    # prompt_suggest disabled itself; only cache_efficiency registers a handler.
+    assert len(result.event_handlers) == 1
     assert [ctx.name for ctx in result.contexts] == [
         "prompt_suggest",
         "memory_extractor",
+        "cache_efficiency",
     ]
 
 
@@ -227,7 +229,8 @@ async def test_prompt_suggest_none_with_fast_emits_without_taping(
             text="Run ruff check",
         )
     ]
-    assert len(runtime.record.tape.entries) == entries_after_loop_finish
+    added = runtime.record.tape.entries[entries_after_loop_finish:]
+    assert [e.payload.get("type") for e in added] == ["trace.aux_llm_call"]
 
 
 @pytest.mark.asyncio
@@ -438,9 +441,10 @@ def test_build_app_runtime_loads_builtin_when_untrusted_without_workspace_dir(
     assert [ctx.name for ctx in runtime.extension_manager.contexts] == [
         "prompt_suggest",
         "memory_extractor",
+        "cache_efficiency",
     ]
     assert runtime.extension_manager.diagnostics == []
-    assert len(runtime.extension_manager.event_handlers) == 1
+    assert len(runtime.extension_manager.event_handlers) == 2
     assert not (workspace / ".sake").exists()
 
     isolated = build_app_runtime(

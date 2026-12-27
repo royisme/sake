@@ -1,8 +1,10 @@
 import asyncio
 import os
 import shlex
+import signal
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import BaseModel
@@ -15,6 +17,7 @@ from sake.agent.tools import (
     ToolOutput,
     ToolTimeoutError,
 )
+from sake.agent.tools.types import ToolContext
 from sake.capability.tools import (
     BashInput,
     EditInput,
@@ -27,6 +30,7 @@ from sake.capability.tools import (
     read_tool,
     write_tool,
 )
+from sake.capability.tools.bash import BashDetach
 from sake.provider.types import ChatCompletionMessageToolCall, Function
 
 
@@ -150,6 +154,8 @@ async def test_read_returns_line_range_and_respects_output_cap(tmp_path) -> None
 
     assert ranged.content == "two\nthree\n"
     assert capped.content == "one\nt"
+    assert len(capped.content.encode("utf-8")) <= 5
+    assert capped.metadata["next_start_line"] == 2
     assert capped.metadata["truncated"] is True
 
 
@@ -307,6 +313,64 @@ async def test_bash_cancellation_kills_process_group(tmp_path: Path) -> None:
         await task
 
     _assert_process_gone(pid)
+
+
+@pytest.mark.asyncio
+async def test_bash_update_error_kills_process_group(tmp_path: Path) -> None:
+    pid_file = tmp_path / "error.pid"
+
+    async def on_update(text: str, _meta: dict) -> None:
+        if "TRIGGER" in text:
+            raise RuntimeError("callback boom")
+
+    ctx = ToolContext(
+        tool_call_id="c1", on_update=on_update, cancel_event=asyncio.Event()
+    )
+    cmd = f"sleep 30 & echo $! > {shlex.quote(str(pid_file))}; echo TRIGGER; sleep 30"
+
+    with pytest.raises(RuntimeError, match="callback boom"):
+        await asyncio.wait_for(
+            bash_tool(BashInput(cmd=cmd, timeout_seconds=30), ctx), timeout=5
+        )
+
+    pid = await _wait_for_pid_file(pid_file)
+    _assert_process_gone(pid)
+
+
+@pytest.mark.asyncio
+async def test_bash_successful_adopt_leaves_process_running(tmp_path: Path) -> None:
+    ready = asyncio.Event()
+    adopted: list[asyncio.subprocess.Process] = []
+
+    async def on_update(text: str, _meta: dict) -> None:
+        if "READY" in text:
+            ready.set()
+
+    async def adopt(process, _cmd, _initial):
+        adopted.append(process)
+        return SimpleNamespace(job_id="job-1", pid=process.pid, spill_path=None)
+
+    ctx = ToolContext(
+        tool_call_id="c1", on_update=on_update, cancel_event=asyncio.Event()
+    )
+    detach = BashDetach(event=ready, adopt=adopt)
+
+    output = await asyncio.wait_for(
+        bash_tool(
+            BashInput(cmd="echo READY; sleep 30", timeout_seconds=30),
+            ctx,
+            detach=detach,
+        ),
+        timeout=5,
+    )
+
+    assert output.metadata["background"] is True
+    [process] = adopted
+    try:
+        os.kill(process.pid, 0)
+    finally:
+        os.killpg(process.pid, signal.SIGKILL)
+        await process.wait()
 
 
 def test_bash_input_accepts_command_alias_for_cmd() -> None:

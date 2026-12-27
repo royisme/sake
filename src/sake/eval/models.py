@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -64,7 +65,10 @@ EvalGroup = Literal["golden", "regression", "holdout"]
 
 
 class EvalCase(BaseModel):
-    """Declarative benchmark case for isolated worktree evaluation."""
+    """Declarative benchmark case for isolated worktree evaluation.
+
+    The modes are exact: a trial runs in them whatever the environment or prefs say.
+    """
 
     id: str
     group: EvalGroup = "golden"
@@ -74,8 +78,11 @@ class EvalCase(BaseModel):
     checks: list[DeterministicCheck] = Field(default_factory=list)
     judge_rubric: str | None = None
     budget: EvalBudget = Field(default_factory=EvalBudget)
+    expected_canonical_model: str | None = None
     k: int = Field(default=1, ge=1)
     tags: list[str] = Field(default_factory=list)
+    codemode: Literal["off", "on", "only"] = "off"
+    context_mode: Literal["off", "on"] = "off"
 
 
 class EvalSuite(BaseModel):
@@ -87,25 +94,59 @@ class EvalSuite(BaseModel):
     cases: list[EvalCase] = Field(default_factory=list)
 
 
-class CaseTrialResult(BaseModel):
-    """Outcome and telemetry summary of one benchmark trial."""
+class UsageTotals(BaseModel):
+    """Summable call, token, and byte accounting.
+
+    ``tool_*`` count what the model called; ``nested_*`` count calls made inside
+    ``run_code`` and are never folded into them. ``None`` means nobody reported the
+    value. A sum covers only the calls or runs that did report it, and ``coverage``
+    says how many, against the ``llm_calls`` and ``worker_runs`` denominators.
+    ``input_tokens`` already includes the cached and cache-write tokens. Tokens cover
+    the main loop only; ``aux_cost_usd`` is the share of cost spent off it, and
+    ``cost_complete`` is false when any call's cost is unknown.
+    """
+
+    tool_calls: int = Field(default=0, ge=0)
+    tool_errors: int = Field(default=0, ge=0)
+    tool_result_bytes: int | None = Field(default=None, ge=0)
+    nested_tool_calls: int | None = Field(default=None, ge=0)
+    nested_tool_errors: int | None = Field(default=None, ge=0)
+    nested_write_effects: int | None = Field(default=None, ge=0)
+    nested_unknown_effects: int | None = Field(default=None, ge=0)
+    input_tokens: int | None = Field(default=None, ge=0)
+    output_tokens: int | None = Field(default=None, ge=0)
+    cached_read_tokens: int | None = Field(default=None, ge=0)
+    cache_write_tokens: int | None = Field(default=None, ge=0)
+    worker_output_bytes: int | None = Field(default=None, ge=0)
+    worker_stdout_bytes: int | None = Field(default=None, ge=0)
+    aux_cost_usd: float | None = Field(default=None, ge=0)
+    cost_complete: bool = True
+    coverage: dict[str, int] = Field(default_factory=dict)
+
+
+class CaseTrialResult(UsageTotals):
+    """Outcome and telemetry summary of one benchmark trial.
+
+    ``sandbox_backend`` is set only once the requested modes were verified live.
+    """
 
     case_id: str
     trial_index: int = Field(ge=0)
     passed: bool
+    codemode: Literal["off", "on", "only"] | None = None
+    context_mode: Literal["off", "on"] | None = None
+    sandbox_backend: str | None = None
     steps: int = Field(default=0, ge=0)
     prompt_tokens: int = Field(default=0, ge=0)
     completion_tokens: int = Field(default=0, ge=0)
     cost_usd: float = Field(default=0.0, ge=0.0)
     latency_ms: float = Field(default=0.0, ge=0.0)
-    tool_calls: int = Field(default=0, ge=0)
-    tool_errors: int = Field(default=0, ge=0)
     check_results: dict[str, bool] = Field(default_factory=dict)
     failure_tags: list[FailureTag] = Field(default_factory=list)
     error: str | None = None
 
 
-class CaseSummary(BaseModel):
+class CaseSummary(UsageTotals):
     """Aggregated statistics and pass@k estimates for one benchmark case."""
 
     case_id: str
@@ -120,7 +161,7 @@ class CaseSummary(BaseModel):
     failure_counts: dict[str, int] = Field(default_factory=dict)
 
 
-class EvalReport(BaseModel):
+class EvalReport(UsageTotals):
     """Full JSON-serializable report for an evaluation suite run."""
 
     run_id: str
@@ -145,10 +186,11 @@ class BaselineDiff(BaseModel):
     golden_regressions: list[str] = Field(default_factory=list)
     holdout_regressions: list[str] = Field(default_factory=list)
     improved_cases: list[str] = Field(default_factory=list)
-    pass_rate_delta: float
-    avg_steps_ratio: float
-    cost_ratio: float
-    tool_error_rate_delta: float
+    n_matched_cases: int = Field(default=0, ge=0)
+    pass_rate_delta: float | None = None
+    avg_steps_ratio: float | None = None
+    cost_ratio: float | None = None
+    tool_error_rate_delta: float | None = None
     per_case_delta: dict[str, float] = Field(default_factory=dict)
 
 
@@ -166,6 +208,32 @@ class ReplayExpectation(BaseModel):
     candidate_cut_index: int | None = None
     expected_balanced_cut_index: int | None = None
     expected_failure_kinds: list[FailureKind] = Field(default_factory=list)
+    expected_canonical_model: str | None = None
+
+
+def recorded_served_models(entries: Sequence[Any]) -> list[str]:
+    """Return explicit served_model values recorded on USAGE and trace.llm_call."""
+    out: list[str] = []
+    for entry in entries:
+        payload = getattr(entry, "payload", None)
+        if not isinstance(payload, dict):
+            continue
+        kind = getattr(entry, "kind_value", getattr(entry, "kind", None))
+        kind = getattr(kind, "value", kind)
+        served: Any = None
+        if kind == "usage":
+            served = payload.get("served_model")
+        elif kind == "event" and payload.get("type") == "trace.llm_call":
+            data = payload.get("data")
+            if (
+                isinstance(data, dict)
+                and data.get("is_error") is not True
+                and not data.get("error_code")
+            ):
+                served = data.get("served_model")
+        if isinstance(served, str) and served:
+            out.append(served)
+    return out
 
 
 class ReplayScenario(BaseModel):

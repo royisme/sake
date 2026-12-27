@@ -24,6 +24,7 @@ from sake.app.tui.chrome import APP_CSS
 from sake.app.tui.dock_picker import DockPicker
 from sake.app.tui.key_hints import KeyHintBar
 from sake.app.tui.pending_queue_bar import PendingQueueBar
+from sake.app.tui.screens.modals.shortcuts import ShortcutsModal
 from sake.app.tui.session_bar import SessionBar, SessionBarData
 from sake.app.tui.statusbar import StatusBar, StatusBarData
 from sake.app.tui.step_format import format_turn_divider
@@ -160,24 +161,27 @@ async def test_idle_wide_snapshot(
         ).plain
         assert "✦ sake" in session_text
         assert leaf in session_text
-        assert "/model" in session_text
+        assert "/model" not in session_text
+        assert "test-model" in session_text
 
         status = _plain(pilot.app.query_one("#status-line", StatusBar))
         assert "○ Ready" in status
-        assert leaf.split("/")[-1] in status or "ctx" in status
-        assert "ctx" in status
+        assert leaf.split("/")[-1] not in status
+        assert "ctx" not in status
+        assert "F1 Help" in status
 
-        hints = _plain(pilot.app.query_one("#key-hints", KeyHintBar))
-        for token in ("Enter", "Ctrl+J", "↑", "Ctrl+V", "F1"):
-            assert token in hints
-        assert "F1 Shortcuts" in hints
-        assert "? Shortcuts" not in hints
+        hints_widget = pilot.app.query_one("#key-hints", KeyHintBar)
+        hints = _plain(hints_widget)
+        assert hints == ""
+        assert hints_widget.display is False
 
         composer = pilot.app.query_one("#prompt-input", Composer)
         assert composer.placeholder == ""
         assert pilot.app.query_one("#input-bar", Horizontal).styles.display != "none"
 
-        dark_theme, light_theme = build_textual_themes()
+        _by_name = {theme.name: theme for theme in build_textual_themes()}
+        dark_theme = _by_name["sake-dark"]
+        light_theme = _by_name["sake-light"]
         assert dark_theme.name == "sake-dark"
         assert light_theme.name == "sake-light"
         pilot.app.register_theme(dark_theme)
@@ -507,7 +511,8 @@ async def test_context_warning_at_80_percent(
     theme = get_theme()
     data = StatusBarData(pwd="/tmp/mybot", turn_state="idle", ctx_pct=86.0)
     text = StatusBar._build_text(data, 120, theme=theme)
-    assert "▰" in text.plain
+    assert "ctx 86%" in text.plain
+    assert "▰" not in text.plain
     yellow = theme.get("yellow")
     assert any(yellow and yellow in str(span.style) for span in text.spans)
 
@@ -530,6 +535,7 @@ async def test_narrow_terminal_80x24(
             80,
         ).plain
         assert "/model" not in session_text
+        assert "test-model" in session_text
 
         step = StepRecord(
             "c1",
@@ -553,18 +559,24 @@ async def test_narrow_terminal_80x24(
 
         status_text = _plain(pilot.app.query_one("#status-line", StatusBar))
         assert "○" in status_text
-        assert "Ready" in status_text
-        assert "ctx" in status_text
+        assert "Ask" in status_text
+        assert "ctx" not in status_text
 
         narrow_status = StatusBar._build_text(
-            StatusBarData(pwd="/tmp/mybot", turn_state="running", ctx_pct=42.0),
+            StatusBarData(
+                pwd="/tmp/mybot",
+                branch="main",
+                turn_state="running",
+                ctx_pct=42.0,
+                permission_mode="auto",
+            ),
             80,
             theme=get_theme(),
         )
-        assert "●" in narrow_status.plain
-        assert "Run" in narrow_status.plain
-        assert "mybot" in narrow_status.plain
-        assert "ctx" in narrow_status.plain
+        assert "● Auto" in narrow_status.plain
+        assert "⎇ main" in narrow_status.plain
+        assert "mybot" not in narrow_status.plain
+        assert "ctx 42%" in narrow_status.plain
 
         assert "AssistantMessageView" in APP_CSS
         assert "max-width: 100" in APP_CSS
@@ -577,7 +589,9 @@ async def test_theme_switch_dark_light_nord(
     app = _build_app(tmp_path, monkeypatch)
     async with app.run_test(size=(120, 30)) as pilot:
         await pilot.pause()
-        dark_theme, light_theme = build_textual_themes()
+        _by_name = {theme.name: theme for theme in build_textual_themes()}
+        dark_theme = _by_name["sake-dark"]
+        light_theme = _by_name["sake-light"]
         pilot.app.register_theme(dark_theme)
         pilot.app.register_theme(light_theme)
         pilot.app.theme = "sake-light"
@@ -699,8 +713,13 @@ async def test_keyboard_navigation_up_enter_escape_question(
         await pilot.pause()
         await pilot.press("?")
         await pilot.pause()
+        assert isinstance(pilot.app.screen, ShortcutsModal)
+        await pilot.press("escape")
         await pilot.pause()
-        assert composer.text == "?"
+        assert composer.text == ""
+        await pilot.press("a", "?")
+        await pilot.pause()
+        assert composer.text == "a?"
 
 
 def test_snapshot_helpers_smoke() -> None:
@@ -824,8 +843,12 @@ async def test_live_theme_switch_repaints_turn_widgets_with_light_hex(
         divider = app.query_one(TurnDivider)
         dark = get_theme("dark")
         light = get_theme("light")
+        app.theme = "sake-dark"
+        await pilot.pause()
         assert any(_rgb(dark.raw("teal")) in s for s in _span_styles(header))
-        dark_theme, light_theme = build_textual_themes()
+        _by_name = {theme.name: theme for theme in build_textual_themes()}
+        dark_theme = _by_name["sake-dark"]
+        light_theme = _by_name["sake-light"]
         app.register_theme(dark_theme)
         app.register_theme(light_theme)
         app.theme = "sake-light"
@@ -1023,7 +1046,7 @@ async def test_typing_r_f_question_in_failed_composer_inserts_text(
         composer.focus()
         await pilot.pause()
         assert app.focused is composer
-        for phrase in ("run tests", "fix it", "? question"):
+        for phrase in ("run tests", "fix it", "why? question"):
             composer.text = ""
             keys = ["space" if ch == " " else ch for ch in phrase]
             await pilot.press(*keys)

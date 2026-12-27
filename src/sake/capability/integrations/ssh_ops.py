@@ -3,16 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import codecs
 import math
-import os
 import posixpath
 import re
 import shlex
-import signal
 import time
-from contextlib import suppress
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -23,19 +19,32 @@ from sake.agent.tools.types import (
     ToolTimeoutError,
     ToolUpdateCallback,
 )
-from sake.capability.tools.bash import _format_bash_content
-from sake.capability.tools.io import _apply_exact_edit, _apply_unified_patch
+from sake.capability.integrations.ssh_helpers import (
+    DEFAULT_CAPTURE_MAX_BYTES,
+    SshExecResult,
+    _BoundedStreamBuffer,
+    _cancel_task,
+    _check_exit,
+    _drain,
+    _feed_stdin,
+    _format_partial_output,
+    _kill_and_reap,
+    _norm_abs,
+    _UpdateRelay,
+    format_capture_notice,
+)
+from sake.capability.tools.io import (
+    _apply_exact_edit,
+    _apply_unified_patch,
+    format_read_text,
+)
 from sake.capability.tools.schemas import BashInput, EditInput, ReadInput, WriteInput
+from sake.capability.tools.subprocess_io import (
+    format_bash_content as _format_bash_content,
+)
 from sake.capability.tools.utils import cap_text, coerce_input
 
 _BAD_TOKEN = re.compile(r"^$|^-|[\s\x00]")
-
-
-def _norm_abs(path: str) -> str:
-    if "\x00" in path or not path.startswith("/"):
-        raise ValueError(f"remote_workspace must be an absolute POSIX path: {path!r}")
-    norm = posixpath.normpath(path)
-    return norm[1:] if norm.startswith("//") and not norm.startswith("///") else norm
 
 
 class SshTargetConfig(BaseModel):
@@ -73,16 +82,6 @@ class SshTargetConfig(BaseModel):
         if any("\x00" in arg for arg in self.extra_ssh_args):
             raise ValueError("extra_ssh_args must not contain null bytes")
         return self
-
-
-class SshExecResult(NamedTuple):
-    """Result of one remote SSH command."""
-
-    exit_code: int
-    stdout: str
-    stderr: str
-    duration_seconds: float
-    cwd: str
 
 
 class SshOperations:
@@ -143,6 +142,7 @@ class SshOperations:
         on_update: ToolUpdateCallback | None = None,
         cancel_event: asyncio.Event | None = None,
         stdin_bytes: bytes | None = None,
+        max_capture_bytes: int | None = DEFAULT_CAPTURE_MAX_BYTES,
     ) -> SshExecResult:
         """Run ``cmd`` remotely inside ``cwd``."""
         target = self.resolve_remote_path(cwd) if cwd else self._workspace
@@ -155,6 +155,7 @@ class SshOperations:
             cancel_event=cancel_event,
             stdin_bytes=stdin_bytes,
             label=cmd,
+            max_capture_bytes=max_capture_bytes,
         )
 
     async def read_file(self, path: str) -> str:
@@ -162,7 +163,12 @@ class SshOperations:
         p = self.resolve_remote_path(path)
         q = shlex.quote(p)
         cmd = f"[ -e {q} ] || exit 44; [ -f {q} ] || exit 45; cat -- {q}"
-        res = await self._run(cmd, cwd=self._workspace, label=f"read_file {p}")
+        res = await self._run(
+            cmd,
+            cwd=self._workspace,
+            label=f"read_file {p}",
+            max_capture_bytes=None,
+        )
         _check_exit(res, p, "file")
         return res.stdout
 
@@ -189,6 +195,7 @@ class SshOperations:
             cwd=self._workspace,
             stdin_bytes=payload,
             label=f"write_file {p}",
+            max_capture_bytes=None,
         )
         _check_exit(res, p, "file")
         return len(payload)
@@ -205,7 +212,12 @@ class SshOperations:
             'else s=$(wc -c < "$n" 2>/dev/null | tr -d "[:space:]"); '
             'printf \'file\\t%s\\t%s\\n\' "${s:-0}" "$n"; fi; done'
         )
-        res = await self._run(cmd, cwd=self._workspace, label=f"list_dir {p}")
+        res = await self._run(
+            cmd,
+            cwd=self._workspace,
+            label=f"list_dir {p}",
+            max_capture_bytes=None,
+        )
         _check_exit(res, p, "directory")
         rows = [ln.split("\t", 2) for ln in res.stdout.splitlines() if ln]
         return [
@@ -227,25 +239,17 @@ class SshOperations:
         if data.mode == "image":
             q = shlex.quote(p)
             res = await self._run(
-                f"[ -e {q} ] || exit 44; wc -c < {q}", cwd=self._workspace
+                f"[ -e {q} ] || exit 44; wc -c < {q}",
+                cwd=self._workspace,
+                max_capture_bytes=None,
             )
             _check_exit(res, p, "image")
             return ToolOutput(
                 content=f"image metadata for {p}",
                 metadata={"path": p, "bytes": int(res.stdout.strip() or "0")},
             )
-        lines = (await self.read_file(p)).splitlines(keepends=True)
-        lo = 0 if data.start_line is None else data.start_line - 1
-        hi = len(lines) if data.end_line is None else data.end_line
-        text, trunc = cap_text("".join(lines[lo:hi]), data.max_bytes)
-        meta = {
-            "path": p,
-            "start_line": data.start_line,
-            "end_line": data.end_line,
-            "truncated": trunc,
-            "bytes": len(text.encode("utf-8")),
-        }
-        return ToolOutput(content=text, metadata=meta)
+        decoded = (await self.read_file(p)).removeprefix("\ufeff")
+        return format_read_text(decoded, data, p)
 
     async def write(self, input_data: BaseModel) -> ToolOutput:
         """Create a new remote file without overwriting existing paths."""
@@ -261,16 +265,19 @@ class SshOperations:
         data = coerce_input(input_data, EditInput)
         p = self.resolve_remote_path(data.path)
         original = await self.read_file(p)
+        has_bom = original.startswith("\ufeff")
+        body = original[1:] if has_bom else original
         scoped = data.model_copy(update={"path": p})
-        updated, op = (
-            (_apply_unified_patch(original, scoped.patch), "patch")
+        updated_body, op = (
+            (_apply_unified_patch(body, scoped.patch), "patch")
             if scoped.patch is not None
-            else _apply_exact_edit(original, scoped)
+            else _apply_exact_edit(body, scoped, has_bom=has_bom)
         )
-        if updated == original:
+        if updated_body == body:
             raise ToolExecutionError(
                 "edit produced no changes", metadata={"path": p, "operation": op}
             )
+        updated = ("\ufeff" + updated_body) if has_bom else updated_body
         n = await self.write_file(p, updated, create_parent_dirs=False, overwrite=True)
         return ToolOutput(
             content=f"edited {p}", metadata={"path": p, "operation": op, "bytes": n}
@@ -290,6 +297,12 @@ class SshOperations:
             on_update=context.on_update if context is not None else None,
             cancel_event=context.cancel_event if context is not None else None,
         )
+        notice, capture_meta = format_capture_notice(
+            res.raw_total_bytes, res.omitted_bytes
+        )
+        content = _format_bash_content(res.stdout, res.stderr, res.exit_code)
+        if notice is not None:
+            content = f"{notice}\n{content}" if content else notice
         meta = {
             "cmd": data.cmd,
             "cwd": res.cwd,
@@ -297,11 +310,9 @@ class SshOperations:
             "duration_seconds": res.duration_seconds,
             "stdout": cap_text(res.stdout, data.max_output_bytes)[0],
             "stderr": cap_text(res.stderr, data.max_output_bytes)[0],
+            **capture_meta,
         }
-        return ToolOutput(
-            content=_format_bash_content(res.stdout, res.stderr, res.exit_code),
-            metadata=meta,
-        )
+        return ToolOutput(content=content, metadata=meta)
 
     async def aclose(self) -> None:
         """Close the ControlMaster connection when ``control_path`` is set."""
@@ -352,6 +363,7 @@ class SshOperations:
         cancel_event: asyncio.Event | None = None,
         stdin_bytes: bytes | None = None,
         label: str | None = None,
+        max_capture_bytes: int | None = DEFAULT_CAPTURE_MAX_BYTES,
     ) -> SshExecResult:
         started = time.monotonic()
         limit = self.config.command_timeout_seconds if timeout is None else timeout
@@ -374,118 +386,86 @@ class SshOperations:
             raise ToolExecutionError(
                 f"failed to launch {self.config.ssh_binary}: {exc}", metadata=meta
             ) from exc
-        out_buf, err_buf = bytearray(), bytearray()
+        out_buf = _BoundedStreamBuffer(max_capture_bytes)
+        err_buf = _BoundedStreamBuffer(max_capture_bytes)
+        relay = _UpdateRelay(on_update) if on_update is not None else None
 
         async def _pump() -> None:
             await asyncio.gather(
                 _feed_stdin(proc.stdin, stdin_bytes),
-                _drain(proc.stdout, "stdout", out_buf, on_update),
-                _drain(proc.stderr, "stderr", err_buf, on_update),
+                _drain(proc.stdout, "stdout", out_buf, relay),
+                _drain(proc.stderr, "stderr", err_buf, relay),
                 proc.wait(),
             )
 
         io_task = asyncio.create_task(_pump())
         cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event else None
-        waiters: set[asyncio.Task[Any]] = (
-            {io_task, cancel_task} if cancel_task else {io_task}
-        )
+        waiters: set[asyncio.Task[Any]] = {io_task}
+        if cancel_task is not None:
+            waiters.add(cancel_task)
+        if relay is not None:
+            waiters.add(relay.task)
         try:
             done, _ = await asyncio.wait(
                 waiters, timeout=limit, return_when=asyncio.FIRST_COMPLETED
             )
             elapsed = time.monotonic() - started
             if not done:
-                await _kill_and_reap(proc)
+                await _cancel_task(io_task)
+                if relay is not None:
+                    await relay.cancel()
+                await _kill_and_reap(proc, stdout_buf=out_buf, stderr_buf=err_buf)
+                partial = await asyncio.to_thread(
+                    _format_partial_output, out_buf, err_buf
+                )
                 raise ToolTimeoutError(
                     f"command timed out after {limit:g}s",
                     metadata={
                         **meta,
+                        "backend": "ssh",
+                        "remote_state_unknown": True,
                         "duration_seconds": elapsed,
                         "timeout_seconds": limit,
                     },
+                    partial_output=partial,
                 )
-            if cancel_task in done and io_task not in done:
+            if relay is not None and relay.task in done and io_task not in done:
+                await _cancel_task(io_task)
+                await _kill_and_reap(proc)
+                await relay.task
+            if cancel_task is not None and cancel_task in done and io_task not in done:
+                await _cancel_task(io_task)
+                if relay is not None:
+                    await relay.cancel()
                 await _kill_and_reap(proc)
                 raise ToolExecutionError(
                     "command cancelled",
                     metadata={**meta, "cancelled": True, "duration_seconds": elapsed},
                 )
             await io_task
+            if relay is not None:
+                await relay.finish()
         except asyncio.CancelledError:
+            await _cancel_task(io_task)
+            if relay is not None:
+                await relay.cancel()
             await _kill_and_reap(proc)
             raise
         finally:
-            if proc.returncode is None:
-                await _kill_and_reap(proc)
-            for task in (cancel_task, io_task):
-                if task is not None and not task.done():
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+            try:
+                await _cancel_task(cancel_task)
+                await _cancel_task(io_task)
+                if relay is not None:
+                    await relay.cancel()
+            finally:
+                if proc.returncode is None:
+                    await _kill_and_reap(proc)
         return SshExecResult(
             proc.returncode if proc.returncode is not None else -1,
-            out_buf.decode("utf-8", errors="replace"),
-            err_buf.decode("utf-8", errors="replace"),
+            out_buf.to_bytes().decode("utf-8", errors="replace"),
+            err_buf.to_bytes().decode("utf-8", errors="replace"),
             time.monotonic() - started,
             cwd,
+            out_buf.total_bytes + err_buf.total_bytes,
+            out_buf.omitted_bytes + err_buf.omitted_bytes,
         )
-
-
-def _check_exit(res: SshExecResult, path: str, noun: str) -> None:
-    if res.exit_code == 0:
-        return
-    parent = posixpath.dirname(path)
-    msgs = {
-        44: f"{noun} does not exist: {path}",
-        45: f"path is not a {noun}: {path}",
-        46: f"refusing to overwrite existing file: {path}",
-        47: f"parent directory does not exist: {parent}",
-    }
-    detail = res.stderr.strip() or f"exit code {res.exit_code}"
-    msg = msgs.get(res.exit_code, f"{noun} failed for {path}: {detail}")
-    meta: dict[str, Any] = {"path": path, "exit_code": res.exit_code}
-    if res.exit_code == 47:
-        meta["parent"] = parent
-    raise ToolExecutionError(msg, metadata=meta)
-
-
-async def _feed_stdin(stdin: asyncio.StreamWriter | None, data: bytes | None) -> None:
-    if data is None or stdin is None:
-        return
-    try:
-        stdin.write(data)
-        await stdin.drain()
-    except OSError:
-        pass
-    finally:
-        stdin.close()
-        with suppress(OSError):
-            await stdin.wait_closed()
-
-
-async def _drain(
-    stream: asyncio.StreamReader | None,
-    name: str,
-    buf: bytearray,
-    on_update: ToolUpdateCallback | None,
-) -> None:
-    if stream is None:
-        return
-    dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    while chunk := await stream.read(4096):
-        buf.extend(chunk)
-        if on_update is not None and (text := dec.decode(chunk)):
-            await on_update(text, {"stream": name})
-    if on_update is not None and (tail := dec.decode(b"", final=True)):
-        await on_update(tail, {"stream": name})
-
-
-async def _kill_and_reap(proc: asyncio.subprocess.Process) -> None:
-    if proc.returncode is not None:
-        return
-    killpg = getattr(os, "killpg", None)
-    if killpg is None:  # pragma: no cover
-        proc.kill()
-    else:
-        with suppress(ProcessLookupError, PermissionError):
-            killpg(proc.pid, signal.SIGKILL)
-    await proc.wait()

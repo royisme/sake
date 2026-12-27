@@ -272,6 +272,9 @@ def find_balanced_cut_index(
     return None
 
 
+AUTO_INJECTED_SOURCES: frozenset[str] = frozenset({"pre_stop", "loop_redirect"})
+
+
 def injected_user_sources(
     entries: Sequence[TapeEntry], lineage_ids: set[int]
 ) -> dict[int, str | None]:

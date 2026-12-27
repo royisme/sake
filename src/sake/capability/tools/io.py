@@ -1,29 +1,108 @@
 """Read, write, and edit core tool implementations."""
 
-import re
+import asyncio
+import stat
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel
 
 from sake.agent.tools.types import ToolExecutionError, ToolOutput
-from sake.capability.tools.schemas import EditInput, ReadInput, WriteInput
-from sake.capability.tools.utils import cap_text, coerce_input
-from sake.provider.media import ImageAttachmentError, attach_image_file
-
-_HUNK_HEADER = re.compile(
-    r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
-    r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@"
+from sake.capability.tools.diff import build_file_diff
+from sake.capability.tools.io_edit import (
+    _apply_exact_edit,
+    _apply_unified_patch,
+    _split_lines_keepends,
 )
+from sake.capability.tools.read_image import (
+    ActiveModelFn,
+    ImageQuestionFn,
+    answer_image_question,
+    read_image_file,
+)
+from sake.capability.tools.read_query import (
+    ImageQueryTarget,
+    execute_structured_query,
+    resolve_read_query,
+)
+from sake.capability.tools.schemas import (
+    DEFAULT_MAX_OUTPUT_BYTES,
+    EditInput,
+    ReadInput,
+    WriteInput,
+)
+from sake.capability.tools.utils import cap_text, coerce_input
+from sake.provider.media import is_supported_image_path
+
+_UTF8_BOM = b"\xef\xbb\xbf"
+_HintStyle = Literal["full", "compact", "minimal"]
+
+__all__ = [
+    "_apply_exact_edit",
+    "_apply_unified_patch",
+    "edit_tool",
+    "format_read_text",
+    "read_tool",
+    "write_tool",
+]
 
 
-async def read_tool(input_data: BaseModel) -> ToolOutput:
-    """Read text, directory metadata, or image metadata from the workspace."""
+def _special_file_kind(mode: int) -> str | None:
+    if stat.S_ISCHR(mode):
+        return "character device"
+    if stat.S_ISBLK(mode):
+        return "block device"
+    if stat.S_ISFIFO(mode):
+        return "FIFO (named pipe)"
+    if stat.S_ISSOCK(mode):
+        return "socket"
+    return None
+
+
+def _reject_special_file(path: Path) -> None:
+    try:
+        st = path.stat()
+    except OSError:
+        return
+    kind = _special_file_kind(st.st_mode)
+    if kind is not None:
+        raise ToolExecutionError(
+            f"cannot read {kind}: {path}",
+            metadata={"path": str(path), "file_kind": kind},
+        )
+
+
+async def read_tool(
+    input_data: BaseModel,
+    *,
+    image_question_fn: ImageQuestionFn | None = None,
+    active_model_fn: ActiveModelFn | None = None,
+) -> ToolOutput:
+    """Read text, directory metadata, structured queries, or images."""
     data = coerce_input(input_data, ReadInput)
+    if data.mode != "directory":
+        query_target = resolve_read_query(data.path)
+        if isinstance(query_target, ImageQueryTarget):
+            _reject_special_file(query_target.path)
+            return await answer_image_question(
+                query_target.path,
+                query_target.question,
+                image_question_fn=image_question_fn,
+                max_bytes=data.max_bytes,
+            )
+        if query_target is not None:
+            _reject_special_file(query_target.path)
+            return await asyncio.to_thread(
+                execute_structured_query, query_target, max_bytes=data.max_bytes
+            )
+
     path = Path(data.path)
+    _reject_special_file(path)
     if data.mode == "directory":
         return _read_directory(path, data.max_bytes)
-    if data.mode == "image":
-        return _read_image(path)
+    active_model = active_model_fn() if active_model_fn is not None else None
+    if data.mode == "image" or (data.mode == "text" and is_supported_image_path(path)):
+        return await asyncio.to_thread(read_image_file, path, active_model=active_model)
     return _read_text(path, data)
 
 
@@ -31,22 +110,36 @@ async def write_tool(input_data: BaseModel) -> ToolOutput:
     """Create a new file, refusing to overwrite existing files."""
     data = coerce_input(input_data, WriteInput)
     path = Path(data.path)
-    if path.exists():
+    if data.create_parent_dirs:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    payload = data.content.encode("utf-8")
+    try:
+        # O_CREAT | O_EXCL avoids TOCTOU races and rejects symlinks/directories.
+        with path.open("xb") as fh:
+            fh.write(payload)
+    except (FileExistsError, IsADirectoryError) as exc:
         raise ToolExecutionError(
             f"refusing to overwrite existing file: {path}",
             metadata={"path": str(path)},
-        )
-    if data.create_parent_dirs:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    elif not path.parent.exists():
+        ) from exc
+    except FileNotFoundError as exc:
+        if not data.create_parent_dirs and not path.parent.exists():
+            raise ToolExecutionError(
+                f"parent directory does not exist: {path.parent}",
+                metadata={"path": str(path), "parent": str(path.parent)},
+            ) from exc
         raise ToolExecutionError(
-            f"parent directory does not exist: {path.parent}",
-            metadata={"path": str(path), "parent": str(path.parent)},
-        )
-    path.write_text(data.content, encoding="utf-8")
+            f"failed to create file: {path}",
+            metadata={"path": str(path)},
+        ) from exc
+    diff = build_file_diff(str(path), before=None, after=data.content)
     return ToolOutput(
         content=f"wrote {path}",
-        metadata={"path": str(path), "bytes": len(data.content.encode("utf-8"))},
+        metadata={
+            "path": str(path),
+            "bytes": len(payload),
+            "diff": diff,
+        },
     )
 
 
@@ -59,27 +152,212 @@ async def edit_tool(input_data: BaseModel) -> ToolOutput:
             f"file does not exist: {path}",
             metadata={"path": str(path)},
         )
-    original = path.read_text(encoding="utf-8")
+    original, has_bom = _decode_utf8_text(path.read_bytes(), path)
     if data.patch is not None:
         updated = _apply_unified_patch(original, data.patch)
         operation = "patch"
     else:
-        updated, operation = _apply_exact_edit(original, data)
+        updated, operation = _apply_exact_edit(original, data, has_bom=has_bom)
 
     if updated == original:
         raise ToolExecutionError(
             "edit produced no changes",
             metadata={"path": str(path), "operation": operation},
         )
-    path.write_text(updated, encoding="utf-8")
+    encoded = (_UTF8_BOM if has_bom else b"") + updated.encode("utf-8")
+    path.write_bytes(encoded)
+    diff = build_file_diff(str(path), before=original, after=updated)
     return ToolOutput(
         content=f"edited {path}",
         metadata={
             "path": str(path),
             "operation": operation,
-            "bytes": len(updated.encode("utf-8")),
+            "bytes": len(encoded),
+            "diff": diff,
         },
     )
+
+
+def _decode_utf8_text(raw: bytes, path: Path) -> tuple[str, bool]:
+    has_bom = raw.startswith(_UTF8_BOM)
+    body = raw[len(_UTF8_BOM) :] if has_bom else raw
+    try:
+        return body.decode("utf-8"), has_bom
+    except UnicodeDecodeError as exc:
+        raise ToolExecutionError(
+            f"file is not valid UTF-8: {path}",
+            metadata={"path": str(path)},
+        ) from exc
+
+
+def _next_line_for_body(
+    body: str,
+    *,
+    first_line: int,
+    total_lines: int,
+) -> int | None:
+    complete_lines = body.count("\n")
+    if complete_lines > 0:
+        return first_line + complete_lines
+    if body and first_line < total_lines:
+        return first_line + 1
+    return None
+
+
+def _format_read_truncation_hint(
+    body: str,
+    *,
+    first_line: int,
+    total_lines: int,
+    max_bytes: int,
+    style: _HintStyle = "full",
+) -> tuple[str, int | None]:
+    complete_lines = body.count("\n")
+    sep = "" if not body or body.endswith("\n") else "\n"
+    if complete_lines > 0:
+        last_line = first_line + complete_lines - 1
+        next_line = last_line + 1
+        if style == "full":
+            hint = (
+                f"{sep}[truncated at {max_bytes} bytes "
+                f"(showing through line {last_line} of {total_lines}); "
+                f"call read with start_line={next_line} to continue]"
+            )
+        else:
+            hint = f"{sep}[truncated; start_line={next_line}]"
+        return hint, next_line
+    can_increase = max_bytes < DEFAULT_MAX_OUTPUT_BYTES
+    if first_line < total_lines:
+        next_line = first_line + 1
+        if can_increase:
+            if style == "full":
+                hint = (
+                    f"{sep}[truncated at {max_bytes} bytes within line {first_line} of "
+                    f"{total_lines}; increase max_bytes (up to "
+                    f"{DEFAULT_MAX_OUTPUT_BYTES}) for full line or call read with "
+                    f"start_line={next_line} to continue]"
+                )
+            elif style == "compact":
+                hint = f"{sep}[truncated; increase max_bytes or start_line={next_line}]"
+            else:
+                hint = f"{sep}[truncated; start_line={next_line}]"
+        else:
+            if style == "full":
+                hint = (
+                    f"{sep}[truncated at {max_bytes} bytes within line {first_line} of "
+                    f"{total_lines}; use bash to slice this line or call read with "
+                    f"start_line={next_line} to continue]"
+                )
+            elif style == "compact":
+                hint = f"{sep}[truncated; use bash to slice or start_line={next_line}]"
+            else:
+                hint = f"{sep}[truncated; start_line={next_line}]"
+        return hint, next_line
+    if can_increase:
+        if style == "full":
+            hint = (
+                f"{sep}[truncated at {max_bytes} bytes within line {first_line} of "
+                f"{total_lines}; increase max_bytes (up to {DEFAULT_MAX_OUTPUT_BYTES}) "
+                "to read the rest of this line]"
+            )
+        else:
+            hint = f"{sep}[truncated; increase max_bytes]"
+    else:
+        if style == "full":
+            hint = (
+                f"{sep}[truncated at {max_bytes} bytes within line {first_line} of "
+                f"{total_lines}; use bash to slice the rest of this line]"
+            )
+        else:
+            hint = f"{sep}[truncated; use bash to slice]"
+    return hint, None
+
+
+def _fit_body_and_hint(
+    selected: str,
+    *,
+    first_line: int,
+    total_lines: int,
+    max_bytes: int,
+    style: _HintStyle,
+) -> tuple[str, int | None] | None:
+    budget = max_bytes
+    while budget > 0:
+        raw_body, _ = cap_text(selected, budget)
+        if not raw_body:
+            return None
+        body = raw_body[: raw_body.rfind("\n") + 1] if "\n" in raw_body else raw_body
+        hint, next_line = _format_read_truncation_hint(
+            body,
+            first_line=first_line,
+            total_lines=total_lines,
+            max_bytes=max_bytes,
+            style=style,
+        )
+        content = body + hint
+        if len(content.encode("utf-8")) <= max_bytes:
+            return content, next_line
+        next_budget = max_bytes - len(hint.encode("utf-8"))
+        if next_budget <= 0:
+            return None
+        budget = min(budget - 1, next_budget)
+    return None
+
+
+def _truncate_read_text(
+    selected: str,
+    *,
+    first_line: int,
+    total_lines: int,
+    max_bytes: int,
+) -> tuple[str, int | None]:
+    for style in ("full", "compact", "minimal"):
+        fitted = _fit_body_and_hint(
+            selected,
+            first_line=first_line,
+            total_lines=total_lines,
+            max_bytes=max_bytes,
+            style=style,
+        )
+        if fitted is not None:
+            return fitted
+    body, _ = cap_text(selected, max_bytes)
+    return body, _next_line_for_body(
+        body,
+        first_line=first_line,
+        total_lines=total_lines,
+    )
+
+
+def format_read_text(decoded: str, data: ReadInput, path: str) -> ToolOutput:
+    """Slice decoded text by line range and fit truncation hints within budget."""
+    text = decoded.replace("\r\n", "\n")
+    lines = _split_lines_keepends(text)
+    start = 0 if data.start_line is None else data.start_line - 1
+    end = len(lines) if data.end_line is None else data.end_line
+    selected = "".join(lines[start:end])
+    selected_bytes = len(selected.encode("utf-8"))
+    truncated = selected_bytes > data.max_bytes
+    next_start_line: int | None = None
+    if truncated:
+        content, next_start_line = _truncate_read_text(
+            selected,
+            first_line=start + 1,
+            total_lines=len(lines),
+            max_bytes=data.max_bytes,
+        )
+    else:
+        content = selected
+    metadata: dict[str, object] = {
+        "path": path,
+        "start_line": data.start_line,
+        "end_line": data.end_line,
+        "truncated": truncated,
+        "bytes": len(content.encode("utf-8")),
+    }
+    if next_start_line is not None:
+        metadata["next_start_line"] = next_start_line
+    return ToolOutput(content=content, metadata=metadata)
 
 
 def _read_text(path: Path, data: ReadInput) -> ToolOutput:
@@ -93,22 +371,8 @@ def _read_text(path: Path, data: ReadInput) -> ToolOutput:
             f"path is not a file: {path}",
             metadata={"path": str(path)},
         )
-    text = path.read_text(encoding="utf-8")
-    lines = text.splitlines(keepends=True)
-    start = 0 if data.start_line is None else data.start_line - 1
-    end = len(lines) if data.end_line is None else data.end_line
-    selected = "".join(lines[start:end])
-    capped, truncated = cap_text(selected, data.max_bytes)
-    return ToolOutput(
-        content=capped,
-        metadata={
-            "path": str(path),
-            "start_line": data.start_line,
-            "end_line": data.end_line,
-            "truncated": truncated,
-            "bytes": len(capped.encode("utf-8")),
-        },
-    )
+    decoded, _ = _decode_utf8_text(path.read_bytes(), path)
+    return format_read_text(decoded, data, str(path))
 
 
 def _read_directory(path: Path, max_bytes: int) -> ToolOutput:
@@ -132,178 +396,3 @@ def _read_directory(path: Path, max_bytes: int) -> ToolOutput:
         content=content,
         metadata={"path": str(path), "entries": len(entries), "truncated": truncated},
     )
-
-
-def _read_image(path: Path) -> ToolOutput:
-    if not path.exists():
-        raise ToolExecutionError(
-            f"image does not exist: {path}",
-            metadata={"path": str(path)},
-        )
-    try:
-        attachment = attach_image_file(path)
-    except ImageAttachmentError as exc:
-        raise ToolExecutionError(
-            str(exc),
-            metadata={"path": str(path)},
-        ) from exc
-    details = attachment.summary_details()
-    summary = (
-        f"Read image {path} ({details}, {attachment.media_type})"
-        if details
-        else f"Read image {path} ({attachment.media_type})"
-    )
-    return ToolOutput(
-        content=summary,
-        metadata={
-            "path": str(path),
-            "bytes": attachment.size_bytes,
-            "media_type": attachment.media_type,
-            "width": attachment.width,
-            "height": attachment.height,
-        },
-        images=[attachment],
-    )
-
-
-def _apply_exact_edit(original: str, data: EditInput) -> tuple[str, str]:
-    segment, prefix, suffix = _select_edit_segment(original, data)
-    if data.old is not None:
-        replacement = data.new or ""
-        updated = _replace_once(segment, data.old, replacement, data)
-        return prefix + updated + suffix, "replace"
-    if data.insert_before is not None:
-        updated = _insert_once(
-            segment,
-            data.insert_before,
-            data.content or "",
-            before=True,
-        )
-        return prefix + updated + suffix, "insert_before"
-    if data.insert_after is not None:
-        updated = _insert_once(
-            segment,
-            data.insert_after,
-            data.content or "",
-            before=False,
-        )
-        return prefix + updated + suffix, "insert_after"
-    msg = "unsupported edit operation"
-    raise ToolExecutionError(msg)
-
-
-def _select_edit_segment(original: str, data: EditInput) -> tuple[str, str, str]:
-    if data.start_line is None and data.end_line is None:
-        return original, "", ""
-    lines = original.splitlines(keepends=True)
-    start = 0 if data.start_line is None else data.start_line - 1
-    end = len(lines) if data.end_line is None else data.end_line
-    prefix = "".join(lines[:start])
-    segment = "".join(lines[start:end])
-    suffix = "".join(lines[end:])
-    return segment, prefix, suffix
-
-
-def _replace_once(
-    segment: str,
-    old: str,
-    new: str,
-    data: EditInput,
-) -> str:
-    count = segment.count(old)
-    if count == 0:
-        raise ToolExecutionError(
-            "replacement text not found",
-            metadata={"path": data.path, "operation": "replace"},
-        )
-    if count > 1:
-        raise ToolExecutionError(
-            "replacement text is ambiguous",
-            metadata={"path": data.path, "operation": "replace", "matches": count},
-        )
-    return segment.replace(old, new, 1)
-
-
-def _insert_once(segment: str, anchor: str, content: str, *, before: bool) -> str:
-    count = segment.count(anchor)
-    if count == 0:
-        raise ToolExecutionError("insert anchor not found", metadata={"matches": 0})
-    if count > 1:
-        raise ToolExecutionError(
-            "insert anchor is ambiguous",
-            metadata={"matches": count},
-        )
-    index = segment.index(anchor)
-    if before:
-        return segment[:index] + content + segment[index:]
-    end = index + len(anchor)
-    return segment[:end] + content + segment[end:]
-
-
-def _apply_unified_patch(original: str, patch: str) -> str:
-    original_lines = original.splitlines()
-    output: list[str] = []
-    source_index = 0
-    patch_lines = patch.splitlines()
-    line_index = 0
-    saw_hunk = False
-
-    while line_index < len(patch_lines):
-        line = patch_lines[line_index]
-        if line.startswith(("--- ", "+++ ")):
-            line_index += 1
-            continue
-        match = _HUNK_HEADER.match(line)
-        if not match:
-            raise ToolExecutionError(
-                "unsupported patch format",
-                metadata={"line": line},
-            )
-        saw_hunk = True
-        old_start = int(match.group("old_start")) - 1
-        output.extend(original_lines[source_index:old_start])
-        source_index = old_start
-        line_index += 1
-
-        while line_index < len(patch_lines):
-            patch_line = patch_lines[line_index]
-            if _HUNK_HEADER.match(patch_line):
-                break
-            line_index += 1
-            if patch_line == r"\ No newline at end of file":
-                continue
-            if not patch_line:
-                raise ToolExecutionError("empty patch line is invalid")
-            marker = patch_line[0]
-            value = patch_line[1:]
-            if marker == " ":
-                _assert_patch_line(original_lines, source_index, value)
-                output.append(original_lines[source_index])
-                source_index += 1
-            elif marker == "-":
-                _assert_patch_line(original_lines, source_index, value)
-                source_index += 1
-            elif marker == "+":
-                output.append(value)
-            else:
-                raise ToolExecutionError(
-                    "unsupported patch line",
-                    metadata={"line": patch_line},
-                )
-
-    if not saw_hunk:
-        raise ToolExecutionError("patch contains no hunks")
-    output.extend(original_lines[source_index:])
-    updated = "\n".join(output)
-    if original.endswith("\n"):
-        updated += "\n"
-    return updated
-
-
-def _assert_patch_line(lines: list[str], index: int, expected: str) -> None:
-    if index >= len(lines) or lines[index] != expected:
-        actual = None if index >= len(lines) else lines[index]
-        raise ToolExecutionError(
-            "patch context did not match file",
-            metadata={"expected": expected, "actual": actual, "line_index": index},
-        )

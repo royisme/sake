@@ -20,6 +20,7 @@ from sake.app.build import build_app_runtime
 from sake.app.tui import SakeApp
 from sake.app.tui.live_sessions import replay_session, switch_session
 from sake.app.tui.tape_replay import replay_tape
+from sake.app.tui.turn_state import TurnState
 from sake.app.tui.turn_view import (
     ActivityGroupView,
     ThinkingBlock,
@@ -78,7 +79,7 @@ def test_contract1_single_transcript_mount_and_no_partial_widget_remove() -> Non
     """Only TranscriptView.append mounts to #transcript; no partial .remove() exists."""
     mount_offenders: list[str] = []
     remove_offenders: list[str] = []
-    allowed_remove_files = {"chrome.py", "widgets.py"}
+    allowed_remove_files = {"chrome.py", "transcript_widgets.py"}
 
     for py in sorted(TUI_ROOT.rglob("*.py")):
         rel = str(py.relative_to(TUI_ROOT))
@@ -303,6 +304,67 @@ async def test_live_and_replay_produce_identical_dom_across_complex_flow(
         replay_sig = _dom_signature(app)
 
         assert replay_sig == live_sig
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "reasoning"),
+    [("", None), (None, "Considering options"), ("  \n", None)],
+    ids=["empty", "reasoning-only", "whitespace"],
+)
+async def test_replay_truncated_empty_turn_stays_failed_until_next_turn(
+    tmp_path: Path, content: str | None, reasoning: str | None
+) -> None:
+    truncated = _make_response(content, thinking=reasoning)
+    truncated.choices[0].finish_reason = FinishReason.LENGTH
+    provider = _ScriptedStreamProvider(
+        [
+            (
+                [
+                    StreamEvent(type="thinking_start"),
+                    StreamEvent(type="thinking_delta", delta="Considering options"),
+                ],
+                truncated,
+            ),
+            ([], _make_response("Recovered")),
+        ]
+    )
+    runtime = build_app_runtime(
+        tmp_path,
+        store=FileTapeStore(tmp_path / "sessions"),
+        provider=provider,
+        trusted=True,
+    )
+    app = SakeApp(runtime=runtime)
+
+    async with app.run_test() as pilot:
+        await app.submit_text("first prompt")
+        await pilot.pause()
+        await replay_session(app.controller)
+        sm = app._transcript.state_machine
+        assert sm.current_turn is not None
+        assert sm.state is sm.current_turn.state is TurnState.FAILED
+        error = sm.current_turn.failed_error
+        assert error is not None and "increase max_tokens" in error
+        assert app._transcript.last_user_prompt == "first prompt"
+        assert app._transcript.active_thinking is None
+        assert [b.text for b in app.query(ThinkingBlock)] == (
+            [reasoning] if reasoning else []
+        )
+        assert [a.source for a in app.query(AssistantMessageView)] == [
+            f"**error:** {error}"
+        ]
+
+        await app.submit_text("second prompt")
+        await pilot.pause()
+        await replay_session(app.controller)
+        sm = app._transcript.state_machine
+        assert [turn.state for turn in sm.history] == [TurnState.FAILED]
+        assert sm.state is TurnState.DONE
+        assert [a.source for a in app.query(AssistantMessageView)] == [
+            f"**error:** {error}",
+            "Recovered",
+        ]
 
 
 @pytest.mark.asyncio
@@ -568,3 +630,41 @@ async def test_workspace_boot_replay_multi_turn_mounts_every_assistant_markdown(
             "## Summary\n\n- a\n- b",
         ]
         assert all(len(v.children) > 0 for v in views)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt_in_result", [True, False])
+async def test_replay_restores_files_written_inside_run_code(
+    tmp_path: Path, receipt_in_result: bool
+) -> None:
+    effect = {
+        "seq": 0,
+        "tool": "write",
+        "side_effect": "write",
+        "target": "nested.py",
+        "state": "completed",
+    }
+    store = FileTapeStore(tmp_path / "sessions")
+    record = store.create(cwd=tmp_path, title="replay-effects")
+    tape = record.tape
+    tape.append_user("go")
+    tape.append_assistant_response(
+        _make_response("", tool_calls=[_tc("t1", "run_code", {"code": "pass"})])
+    )
+    tape.append_event("trace.ptc_dispatch", {"parent_call_id": "t1", **effect})
+    tape.append_tool_result(
+        ToolResult(
+            tool_call_id="t1",
+            tool_name="run_code",
+            status="error",
+            content="failed",
+            metadata={"codemode_effects": [effect]} if receipt_in_result else {},
+        )
+    )
+    runtime = build_app_runtime(tmp_path, store=store, session_id=record.meta.id)
+    app = SakeApp(runtime=runtime)
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        turn = app._transcript.state_machine.current_turn
+        assert turn is not None
+        assert turn.files_written == ["nested.py"]

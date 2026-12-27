@@ -92,8 +92,8 @@ class GateVerdict(BaseModel):
     candidate_pass_rate: float
     golden_regressions: list[str] = Field(default_factory=list)
     holdout_regressions: list[str] = Field(default_factory=list)
-    cost_ratio: float = 1.0
-    avg_steps_ratio: float = 1.0
+    cost_ratio: float | None = 1.0
+    avg_steps_ratio: float | None = 1.0
     blocked_paths: list[str] = Field(default_factory=list)
     anti_gaming_hits: list[str] = Field(default_factory=list)
     summary: str = ""

@@ -87,11 +87,10 @@ def test_sanitize_suggestion_handles_multiline_quotes_width_and_slash() -> None:
 
 def test_hints_for_state_places_tab_accept_first_only_when_idle_or_done() -> None:
     idle_left, _ = hints_for_state("idle", suggestion=True)
-    assert idle_left[0] == KeyHint("Tab", "Accept")
-    assert idle_left[1] == KeyHint("Enter", "Send")
+    assert idle_left == [KeyHint("Tab", "Accept")]
 
     done_narrow, _ = hints_for_state("done", narrow=True, suggestion=True)
-    assert done_narrow == [KeyHint("Tab", "Accept"), KeyHint("Enter", "Send")]
+    assert done_narrow == [KeyHint("Tab", "Accept")]
 
     warn_left, _ = hints_for_state("idle", context_warn=True, suggestion=True)
     assert warn_left == [
@@ -558,6 +557,7 @@ async def test_e2e_prompt_suggest_closed_loop_with_fast_slot_untrusted(
             for entry in entries[finish_indices[0] + 1 :]
         ] == [
             (TapeEntryKind.EVENT, "trace.turn_outcome"),
+            (TapeEntryKind.EVENT, "trace.aux_llm_call"),
             (TapeEntryKind.EVENT, "host.run_state"),
         ]
         assert not any(

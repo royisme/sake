@@ -10,6 +10,8 @@ from contextlib import suppress
 from typing import TYPE_CHECKING
 
 from sake.agent.harness import AdmissionDecision, AgentSession, TurnAdmission
+from sake.agent.harness import queues as _queues
+from sake.config import DEFAULT_SESSION_MAX_STEPS
 from sake.host.cycles import continue_goal
 from sake.host.eviction import select_idle_evictions
 from sake.host.persistence import record_transition
@@ -45,12 +47,13 @@ def _cancel_all(host: AgentHost, session_id: str) -> set[asyncio.Task]:
     return targets
 
 
-def session_busy(host: AgentHost, session_id: str) -> bool:
-    """Whether the idle sweep must not evict ``session_id``.
+_BOUNDED_SYNTHETIC_SOURCES = frozenset(
+    {Source.CRON, Source.HEARTBEAT, Source.SUBAGENT, Source.SWARM}
+)
 
-    Busy = a live task in ``_tasks``/``_all_tasks``, a pending capacity
-    reservation, an outstanding cancel/pause intent, or any pin owner.
-    """
+
+def session_busy(host: AgentHost, session_id: str) -> bool:
+    """Whether the idle sweep must not evict ``session_id``."""
     task = host._tasks.get(session_id)
     if task is not None and not task.done():
         return True
@@ -59,6 +62,9 @@ def session_busy(host: AgentHost, session_id: str) -> bool:
     if session_id in host._capacity_waiting:
         return True
     if host._control.is_tracked(session_id):
+        return True
+    session = host._sessions.get(session_id)
+    if session is not None and _queues.has_pending(session):
         return True
     return session_id in host._pins
 
@@ -81,20 +87,37 @@ async def run_turn_body(
         if host.config.turn_timeout_seconds is not None
         else _nullcontext()
     )
-    async with deadline:
-        frontend_result = await on_turn(ctx)
-        if admission.decision == AdmissionDecision.PROCESS:
-            cancel_watch, pause_watch = host._control.watchers(ctx.session_id)
-            frontend_result = await continue_goal(
-                session,
-                frontend_result,
-                config=host.config,
-                snapshots=host._run_snapshots,
-                source=source,
-                cancel_requested=cancel_watch,
-                pause_requested=pause_watch,
-                is_current=is_current,
-            )
+    prev_loop_config = None
+    cur_loop_config = getattr(session, "loop_config", None)
+    if (
+        admission.decision == AdmissionDecision.PROCESS
+        and source in _BOUNDED_SYNTHETIC_SOURCES
+        and cur_loop_config is not None
+        and cur_loop_config.max_steps is None
+    ):
+        # Protect unattended synthetic runs sharing an interactive session.
+        prev_loop_config = cur_loop_config
+        session.loop_config = prev_loop_config.model_copy(
+            update={"max_steps": DEFAULT_SESSION_MAX_STEPS}
+        )
+    try:
+        async with deadline:
+            frontend_result = await on_turn(ctx)
+            if admission.decision == AdmissionDecision.PROCESS:
+                cancel_watch, pause_watch = host._control.watchers(ctx.session_id)
+                frontend_result = await continue_goal(
+                    session,
+                    frontend_result,
+                    config=host.config,
+                    snapshots=host._run_snapshots,
+                    source=source,
+                    cancel_requested=cancel_watch,
+                    pause_requested=pause_watch,
+                    is_current=is_current,
+                )
+    finally:
+        if prev_loop_config is not None:
+            session.loop_config = prev_loop_config
     return frontend_result
 
 
@@ -263,12 +286,32 @@ async def drain_all(host: AgentHost) -> None:
             return
 
 
+def _evict_tasks_for(host: AgentHost) -> set[asyncio.Task[object]]:
+    tasks: set[asyncio.Task[object]] | None = getattr(
+        host, "_evict_cleanup_tasks", None
+    )
+    if tasks is None:
+        tasks = set()
+        host._evict_cleanup_tasks = tasks  # type: ignore[attr-defined]
+    return tasks
+
+
+async def drain_evicted_cleanups(host: AgentHost) -> None:
+    """Await any in-flight resource cleanups scheduled by ``sweep_idle``."""
+    tasks = _evict_tasks_for(host)
+    while tasks:
+        batch = list(tasks)
+        await asyncio.gather(*batch, return_exceptions=True)
+
+
 def sweep_idle(host: AgentHost) -> None:
     """Drop idle, task-free, unpinned sessions from the in-memory registry.
 
     Lazy (called on each ``submit``). Generations/pins/locks survive
     eviction — the generation counter never resets on evict/reopen.
     """
+    from sake.host.lifecycle import close_one_session_resources
+
     sids = list(host._sessions)
     evict = select_idle_evictions(
         sids,
@@ -277,12 +320,20 @@ def sweep_idle(host: AgentHost) -> None:
         idle_threshold_seconds=host.config.idle_evict_seconds,
         is_active=lambda sid: session_busy(host, sid),
     )
+    tasks = _evict_tasks_for(host)
     for sid in evict:
-        host._sessions.pop(sid, None)
+        session = host._sessions.pop(sid, None)
         host._managers.pop(sid, None)
         host._run_snapshots.pop(sid, None)
         host._last_activity.pop(sid, None)
         host._control.clear(sid)
+        if session is not None:
+            with suppress(RuntimeError):
+                task = asyncio.get_running_loop().create_task(
+                    close_one_session_resources(session)
+                )
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
 
 
 __all__ = [

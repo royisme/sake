@@ -14,6 +14,7 @@ from sake.agent.loop import RuntimeContext, ToolExecutionBatch
 from sake.agent.runtime.context import ContextBuilder
 from sake.agent.runtime.events import EventBus, RuntimeEvent
 from sake.agent.runtime.executor import ToolExecutor
+from sake.agent.runtime.roots import AccessRoots
 from sake.agent.runtime.stream import StreamSink
 from sake.agent.runtime.tape import InMemoryTape
 from sake.agent.runtime.tool_events import ToolEvent, ToolEventSink
@@ -40,7 +41,7 @@ class RuntimeSession:
         tool_event_sinks: list[ToolEventSink] | None = None,
         tape: InMemoryTape | None = None,
     ) -> None:
-        self.config = config
+        self._config: RuntimeConfig = config
         self.tape = tape or InMemoryTape()
         self.tools = tools if tools is not None else ToolRegistry()
         self.context_builder = ContextBuilder(config, self.tape, self.tools)
@@ -78,6 +79,26 @@ class RuntimeSession:
             stream_sinks=stream_sinks,
             tool_event_sinks=tool_event_sinks,
         )
+
+    @property
+    def config(self) -> RuntimeConfig:
+        """Current runtime configuration shared by session components."""
+        return self._config
+
+    @config.setter
+    def config(self, config: RuntimeConfig) -> None:
+        self.set_config(config)
+
+    def set_config(self, config: RuntimeConfig) -> None:
+        """Replace runtime config across session, context, executor, and pipeline."""
+        self._config = config
+        self.context_builder.config = config
+        self.executor.config = config
+        self.executor.pipeline.config = config
+
+    def set_roots(self, roots: AccessRoots) -> None:
+        """Replace access roots and keep all runtime components in sync."""
+        self.set_config(self.config.model_copy(update={"roots": roots}))
 
     async def build_context(self) -> RuntimeContext:
         """Build provider-ready messages and tool specs."""

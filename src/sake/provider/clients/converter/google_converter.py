@@ -36,10 +36,12 @@ from sake.provider.types.completion_response import (
 from sake.provider.types.enums import Role
 from sake.provider.types.message import (
     ChatCompletionMessageToolCall,
+    CompletionTokensDetails,
     CompletionUsage,
     Function,
     Message,
     MessageInput,
+    PromptTokensDetails,
 )
 from sake.provider.types.stream import StreamEvent
 from sake.provider.types.tool import ToolInput, normalize_tool_specs
@@ -110,6 +112,11 @@ class GoogleConverter(BaseMessageConverter):
         finish_reason = self._get_finish_reason(candidate)
 
         normalized = CompletionResponse()
+        normalized.served_model = (
+            getattr(response, "model_version", None)
+            or (response.get("model_version") if isinstance(response, dict) else None)
+            or None
+        )
         normalized.choices[0].message = message
         normalized.choices[0].finish_reason = finish_reason
         normalized.usage = self._get_completion_usage(response)
@@ -259,14 +266,36 @@ class GoogleConverter(BaseMessageConverter):
 
     def _get_completion_usage(self, response: Any) -> CompletionUsage:
         """Map Google's usage metadata to the framework usage shape."""
-        usage = response.usage_metadata
-        prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
-        completion_tokens = getattr(usage, "candidates_token_count", 0) or 0
+        usage = getattr(response, "usage_metadata", None)
+        prompt_tokens = getattr(usage, "prompt_token_count", None)
+        candidates_tokens = getattr(usage, "candidates_token_count", None)
+        thoughts_tokens = getattr(usage, "thoughts_token_count", None)
+        if candidates_tokens is not None or thoughts_tokens is not None:
+            completion_tokens: int | None = (candidates_tokens or 0) + (
+                thoughts_tokens or 0
+            )
+        else:
+            completion_tokens = None
+        cached_tokens = getattr(usage, "cached_content_token_count", None)
+        total_tokens = getattr(usage, "total_token_count", None)
+        if (
+            total_tokens is None
+            and prompt_tokens is not None
+            and completion_tokens is not None
+        ):
+            total_tokens = prompt_tokens + completion_tokens
         return CompletionUsage(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
-            total_tokens=getattr(usage, "total_token_count", None)
-            or (prompt_tokens + completion_tokens),
+            total_tokens=total_tokens,
+            completion_tokens_details=CompletionTokensDetails(
+                reasoning_tokens=thoughts_tokens
+            )
+            if thoughts_tokens is not None
+            else None,
+            prompt_tokens_details=PromptTokensDetails(cached_tokens=cached_tokens)
+            if cached_tokens is not None
+            else None,
         )
 
 

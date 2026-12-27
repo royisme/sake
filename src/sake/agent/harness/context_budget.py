@@ -167,6 +167,8 @@ def _latest_prompt_token_anchor(
     static_signature = session.context_builder.last_static_signature
     for index in range(len(entries) - 1, -1, -1):
         entry = entries[index]
+        if entry.kind in (TapeEntryKind.PRUNE, TapeEntryKind.COMPACTION):
+            return None
         if entry.kind != TapeEntryKind.USAGE:
             continue
         payload_model = entry.payload.get("model")

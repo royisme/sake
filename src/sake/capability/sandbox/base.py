@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from pathlib import Path
 from typing import Literal, Protocol
 
 from pydantic import BaseModel
@@ -39,7 +40,12 @@ class SandboxBackend(Protocol):
         ...
 
     async def diagnose(
-        self, output: str, *, returncode: int | None, policy: SandboxPolicy
+        self,
+        output: str,
+        *,
+        returncode: int | None,
+        policy: SandboxPolicy,
+        cwd: Path | None = None,
     ) -> SandboxDenial | None:
         """The refusal that made a wrapped command fail, if its output shows one."""
         ...
@@ -82,7 +88,49 @@ async def _kill(process: asyncio.subprocess.Process) -> None:
 
 def scratch_root() -> str:
     """Canonical temp dir a ``workspace_write`` policy keeps writable."""
-    return os.path.realpath(os.environ.get("TMPDIR") or "/tmp")
+    configured = os.path.realpath(os.environ.get("TMPDIR") or "/tmp")
+    # A TMPDIR at the filesystem root would hand over the whole disk.
+    return os.path.realpath("/tmp") if configured == "/" else configured
+
+
+def writable_roots(policy: SandboxPolicy) -> tuple[str, ...]:
+    """Canonical directories ``policy`` lets a command modify, temp dir included.
+
+    Build tools stage temp files outside the workspace. bwrap hands them a
+    private tmpfs; seatbelt has only the user's real temp dir.
+    """
+    if policy.mode is not SandboxMode.WORKSPACE_WRITE:
+        return ()
+    return (scratch_root(), *(str(root) for root in policy.write_roots))
+
+
+def pinned_ancestors(policy: SandboxPolicy) -> tuple[str, ...]:
+    """Ancestors of denied paths that sit below a writable root.
+
+    A deny rule follows the path, so moving such a directory would carry the
+    denied path out from under it. Backends keep it in place, and diagnostics
+    can then name it when a rename or delete of it is refused.
+    """
+    pinned: set[str] = set()
+    for denied in policy.unreadable_roots:
+        for root in writable_roots(policy):
+            pinned.update(_ancestors_between(str(denied), root))
+    return tuple(sorted(pinned))
+
+
+def _ancestors_between(path: str, root: str) -> Iterator[str]:
+    ancestor = Path(path).parent
+    prefix = f"{root.rstrip('/')}/"
+    root_path = Path(root)
+    while len(ancestor.parts) > len(root_path.parts) and str(ancestor).startswith(
+        prefix
+    ):
+        yield str(ancestor)
+        ancestor = ancestor.parent
+    # The writable root itself is movable too: renaming it carries every
+    # denied path below it out from under its deny rule.
+    if ancestor == root_path and len(root_path.parts) > 1:
+        yield str(root_path)
 
 
 def platform_backends(
@@ -103,7 +151,18 @@ async def probe_reason(
     backend: SandboxBackend, policy: SandboxPolicy, runner: SandboxRunner
 ) -> str | None:
     """Run the wrapped probe; ``None`` when it passes, else why it did not."""
-    returncode, output = await runner(await backend.wrap([PROBE_COMMAND], policy))
+    probe_policy = policy
+    updates: dict[str, object] = {}
+    if policy.allowed_exec_paths:
+        updates["allowed_exec_paths"] = (
+            *policy.allowed_exec_paths,
+            Path(PROBE_COMMAND),
+        )
+    if policy.allow_read_paths or policy.allow_read_files:
+        updates["allow_read_files"] = (*policy.allow_read_files, Path(PROBE_COMMAND))
+    if updates:
+        probe_policy = policy.model_copy(update=updates)
+    returncode, output = await runner(await backend.wrap([PROBE_COMMAND], probe_policy))
     if returncode == 0:
         return None
     denial = await backend.diagnose(output, returncode=returncode, policy=policy)

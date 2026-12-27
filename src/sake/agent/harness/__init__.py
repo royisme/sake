@@ -10,6 +10,7 @@ runner) *injected* so this package imports neither ``sake.capability`` nor
 
 from sake.agent.harness.ask import AskUser, Choice, Question, auto_deny
 from sake.agent.harness.goals import Goal, GoalGateKind
+from sake.agent.harness.queues import BusyMode, PendingSnapshot, PoppedQueueItem
 from sake.agent.harness.run_state import RunState
 from sake.agent.harness.session import AgentSession
 from sake.agent.harness.turn import AdmissionDecision, TurnAdmission, TurnManager
@@ -18,9 +19,12 @@ __all__ = [
     "AdmissionDecision",
     "AgentSession",
     "AskUser",
+    "BusyMode",
     "Choice",
     "Goal",
     "GoalGateKind",
+    "PendingSnapshot",
+    "PoppedQueueItem",
     "Question",
     "RunState",
     "TurnAdmission",

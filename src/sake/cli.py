@@ -12,8 +12,8 @@ import typer
 
 from sake import __version__, auth
 from sake import log as sake_log
-from sake.capability.cli import app as harness_app
 from sake.cli_harness import LiveEvolveHandler, register_harness_cli
+from sake.cli_harness_run import app as harness_app
 from sake.cli_telegram import telegram_app
 from sake.config import TelegramPolicy, load_auth, project_dir
 
@@ -81,11 +81,16 @@ def root(
             help="Launch the primary-buffer inline CLI instead of the full-screen TUI.",
         ),
     ] = False,
+    add_dir: Annotated[
+        list[Path] | None,
+        typer.Option("--add-dir", help="Read-only external file or directory."),
+    ] = None,
 ) -> None:
     """Launch the full-screen Textual TUI unless a subcommand is selected."""
     if ctx.invoked_subcommand is not None:
         return
     workspace = Path.cwd()
+    add_dirs = tuple(add_dir or ())
     env_ui = os.environ.get("SAKE_UI", "").strip().lower()
     if inline or (not tui and env_ui == "inline"):
         from sake.app.inline import run_inline_app
@@ -94,6 +99,7 @@ def root(
             workspace=workspace,
             session_id=resume,
             continue_latest=continue_latest,
+            add_dirs=add_dirs,
         )
         return
     # ponytail: keep Textual's default mouse=True so click-to-focus and
@@ -106,6 +112,7 @@ def root(
         workspace=workspace,
         session_id=resume,
         continue_latest=continue_latest,
+        add_dirs=add_dirs,
     ).run()
 
 
@@ -207,7 +214,7 @@ def serve(
         # injected-host path never reaches.
         attach_scheduler_service(host, ws)
 
-        async def dispatch_command(runtime, text):  # type: ignore[no-untyped-def]
+        async def dispatch_command(runtime, text, host):  # type: ignore[no-untyped-def]
             from sake.app.commands.effects import apply_headless_effect
 
             result = await SlashCommandRouter(

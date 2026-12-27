@@ -58,6 +58,13 @@ class SwitchThemeEffect:
 
 
 @dataclass(frozen=True)
+class ToggleSidebarEffect:
+    """Show or hide the TUI workspace sidebar; ``None`` toggles."""
+
+    mode: str | None = None
+
+
+@dataclass(frozen=True)
 class SyncTranscriptEffect:
     """Re-render the visible transcript from the active tape after ``/rewind``."""
 
@@ -79,6 +86,7 @@ FrontendEffect = (
     | ResumeRunEffect
     | OpenEditorEffect
     | SwitchThemeEffect
+    | ToggleSidebarEffect
     | SyncTranscriptEffect
     | ExpandToolEffect
 )
@@ -121,7 +129,8 @@ def apply_headless_effect(runtime: object, host: object, result: object) -> obje
             title=f"Fork of {old_title}",
             entries=forked,
         )
-        h.open_session(record.meta.id)
-        rt.replace_record(record)
+        # The cached runtime and this one must share a tape: each copy numbers its
+        # own entries, and a duplicate id hides earlier turns on reload.
+        rt.replace_record(h.open_session(record.meta.id).record)
         return CommandResult(f"Forked into new session: {record.meta.id}")
     return result

@@ -5,6 +5,7 @@ from __future__ import annotations
 from rich.cells import cell_len
 from rich.text import Text
 
+from sake.app.motion.env import motion_disabled as _motion_disabled
 from sake.app.tui.motion.pixel_sake import (
     CANVAS_COLS,
     CANVAS_ROWS,
@@ -16,7 +17,6 @@ from sake.app.tui.motion.pixel_sake import (
     grid_to_rich,
     render_grid,
 )
-from sake.app.tui.motion.prefs import motion_disabled
 from sake.app.tui.motion.types import FrameSequence
 from sake.app.welcome import (
     OPEN_CAPTION,
@@ -172,7 +172,7 @@ def welcome_sequence(
     final = settled_welcome(
         mode, accent=accent, width=width, height=height, version=version, dark=dark
     )
-    if motion_disabled() or not _fits_pixel_art(width, height):
+    if _motion_disabled() or not _fits_pixel_art(width, height):
         return FrameSequence(
             frames=(final,), interval=0.05, loop=False, final_frame=final
         )

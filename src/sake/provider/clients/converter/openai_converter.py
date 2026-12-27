@@ -1,6 +1,6 @@
 """Base message converter for OpenAI-compliant providers."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from typing import Any, ClassVar
 
 from sake.provider.clients.converter.base import BaseMessageConverter
@@ -11,6 +11,7 @@ from sake.provider.clients.converter.transform import (
     has_meaningful_text,
     transform_messages,
 )
+from sake.provider.exceptions import APIConnectionError, ErrorClass
 from sake.provider.types.completion_response import (
     Choice,
     CompletionResponse,
@@ -83,6 +84,7 @@ class OpenAICompliantMessageConverter(BaseMessageConverter):
         message = choice["message"]
 
         usage_data = response.get("usage")
+        served_model = response.get("model") if isinstance(response, dict) else None
         return CompletionResponse(
             choices=[
                 Choice(
@@ -91,6 +93,7 @@ class OpenAICompliantMessageConverter(BaseMessageConverter):
                 )
             ],
             usage=self.get_completion_usage(usage_data) if usage_data else None,
+            served_model=served_model or None,
         )
 
     def _build_message(self, message: dict[str, Any]) -> Message:
@@ -108,7 +111,7 @@ class OpenAICompliantMessageConverter(BaseMessageConverter):
         return Message(
             role=message.get("role", Role.ASSISTANT),
             content=message.get("content"),
-            reasoning_content=message.get("reasoning_content"),
+            reasoning_content=_extract_reasoning_text(message),
             refusal=message.get("refusal"),
             tool_calls=tool_calls,
         )
@@ -152,6 +155,7 @@ class OpenAICompliantMessageConverter(BaseMessageConverter):
         tool_call_acc = partial_state.tool_call_acc
         started_tool_calls: set[int] = set()
         finish_reason: str | None = None
+        served_model: str | None = None
         usage_data: dict[str, Any] | None = None
         text_open = False
         reasoning_open = False
@@ -166,6 +170,8 @@ class OpenAICompliantMessageConverter(BaseMessageConverter):
         )
 
         async for chunk in vendor_stream:
+            if served_model is None:
+                served_model = getattr(chunk, "model", None) or None
             # Each chunk may carry usage (stream_options={"include_usage": True})
             if hasattr(chunk, "usage") and chunk.usage is not None:
                 usage_data = (
@@ -174,7 +180,7 @@ class OpenAICompliantMessageConverter(BaseMessageConverter):
                     else chunk.usage
                 )
 
-            if not chunk.choices:
+            if finish_reason or not chunk.choices:
                 continue
 
             choice = chunk.choices[0]
@@ -210,8 +216,7 @@ class OpenAICompliantMessageConverter(BaseMessageConverter):
                     content_index=text_content_index,
                 )
 
-            # Reasoning delta (extended reasoning / thinking models)
-            reasoning_delta = getattr(delta, "reasoning_content", None)
+            reasoning_delta = _extract_reasoning_text(delta)
             if reasoning_delta:
                 partial_state.append_reasoning(reasoning_delta)
                 partial = partial_state.snapshot()
@@ -289,6 +294,12 @@ class OpenAICompliantMessageConverter(BaseMessageConverter):
                             tool_name=acc["name"] or None,
                         )
 
+        if finish_reason is None:
+            raise APIConnectionError(
+                "OpenAI stream ended without finish_reason",
+                error_class=ErrorClass.TRANSIENT,
+            )
+
         final_partial = partial_state.snapshot()
         if text_open:
             yield StreamEvent(
@@ -346,6 +357,8 @@ class OpenAICompliantMessageConverter(BaseMessageConverter):
                 }
             ],
         }
+        if served_model:
+            assembled_response["model"] = served_model
         if usage_data is not None:
             assembled_response["usage"] = usage_data
 
@@ -362,6 +375,30 @@ class OpenAICompliantMessageConverter(BaseMessageConverter):
         "length": FinishReason.LENGTH,
         "content_filter": FinishReason.CONTENT_FILTER,
     }
+
+
+_REASONING_FIELDS: tuple[str, ...] = (
+    "reasoning_content",
+    "reasoning",
+    "reasoning_text",
+)
+
+
+def _extract_reasoning_text(obj: Any) -> str | None:
+    if obj is None:
+        return None
+    is_mapping = isinstance(obj, Mapping)
+    model_extra = None if is_mapping else getattr(obj, "model_extra", None)
+    extra_map = model_extra if isinstance(model_extra, Mapping) else None
+    for field in _REASONING_FIELDS:
+        value = obj.get(field) if is_mapping else getattr(obj, field, None)
+        if isinstance(value, str) and value != "":
+            return value
+        if extra_map is not None:
+            extra_value = extra_map.get(field)
+            if isinstance(extra_value, str) and extra_value != "":
+                return extra_value
+    return None
 
 
 def _serialize_openai_message(msg: Message) -> dict[str, Any] | None:

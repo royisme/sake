@@ -8,10 +8,12 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal, Protocol
 
 from sake.agent.harness.run_state import GoalOutcome, RunState
+from sake.agent.harness.subagents import spec_profile
 from sake.agent.harness.tasks import TaskLedger
 from sake.agent.judge import JudgeService, Verdict
 from sake.agent.loop import LoopConfig
 from sake.agent.runtime import TapeEntryKind
+from sake.agent.runtime.aux_metering import metered_with_retry, no_sdk_retries
 from sake.agent.runtime.events import RuntimeEvent
 from sake.provider.client import ProviderClient
 from sake.provider.types import Message, Role
@@ -133,6 +135,8 @@ async def goal_judge_gate(owner: GoalHost) -> str | None:
             ok=False, judge_failed=True, reason="judge or evidence unavailable"
         )
     else:
+        owner._judge.tape = owner.session.tape
+        owner._judge.profile = spec_profile(owner, "thinking")
         verdict = await owner._judge.evaluate(
             condition=goal.objective,
             transcript=transcript,
@@ -279,8 +283,8 @@ def refresh_goal_context(owner: GoalHost) -> None:
     elif owner.goal.gate_kind == "judge":
         lines.append(
             "Completion will be verified by an LLM judge at stop time: "
-            "do NOT stop until you can cite concrete transcript evidence "
-            "that the goal is met."
+            "before you stop, make sure the transcript holds concrete "
+            "evidence that the goal is met."
         )
     owner.session.config.goal_context = "\n".join(lines)
 
@@ -289,17 +293,26 @@ async def propose_gate(owner: GoalHost, objective: str) -> str | None:
     """Ask the model for a one-command completion gate; return None if unsure."""
     if owner.provider is None:
         return None
-    response = await owner.provider.create_chat_completion(
-        [
-            Message(role=Role.SYSTEM, content=owner.gate_prompt),
-            Message(
-                role=Role.USER,
-                content=(
-                    f"Workspace: {owner.workspace}\nGoal: {objective}\nGate command:"
+    client = no_sdk_retries(owner.provider)
+    response = await metered_with_retry(
+        lambda: client.create_chat_completion(
+            [
+                Message(role=Role.SYSTEM, content=owner.gate_prompt),
+                Message(
+                    role=Role.USER,
+                    content=(
+                        f"Workspace: {owner.workspace}\n"
+                        f"Goal: {objective}\nGate command:"
+                    ),
                 ),
-            ),
-        ],
+            ],
+            model=owner.model,
+        ),
+        owner.session.tape,
+        source="goal_gate",
+        caller="propose_gate",
         model=owner.model,
+        provider=spec_profile(owner, None),
     )
     raw = (response.choices[0].message.content or "").strip()
     first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")

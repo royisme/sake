@@ -12,7 +12,14 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sake.agent.harness import AgentSession, TurnAdmission, TurnManager
+from sake.agent.harness import (
+    AgentSession,
+    BusyMode,
+    PoppedQueueItem,
+    TurnAdmission,
+    TurnManager,
+)
+from sake.agent.harness.run_flow import UNATTENDED_TURN
 from sake.agent.runtime.stream import StreamSink
 from sake.host.control import ControlIntent
 from sake.host.control_ops import (
@@ -165,6 +172,13 @@ class AgentHost:
         """Return the cached session for ``session_id``, or None if not loaded."""
         return self._sessions.get(session_id)
 
+    def runtimes_on(self, session_id: str) -> list[AgentSession]:
+        """Every loaded runtime driving ``session_id``, under any cache key.
+
+        A headless chat keeps its own key after ``/new`` or ``/resume``.
+        """
+        return [s for s in self._sessions.values() if s.record.meta.id == session_id]
+
     def open_session(self, session_id: str | None = None) -> AgentSession:
         """Return the cached session, or build/load it once.
 
@@ -187,6 +201,10 @@ class AgentHost:
                 session_id=session_id,
             )
             session = self._build(session_id=session_id)
+        # One tape per session: a second copy would miss what the first records
+        # and number its own entries alongside it.
+        if live := self.runtimes_on(session_id):
+            session.replace_record(live[0].record)
         self._cache(session)
         return session
 
@@ -238,6 +256,7 @@ class AgentHost:
         on_turn: Callable[[HostTurnContext], Awaitable[HostTurnResult | None]],
         stream_sink: StreamSink | None = None,
         source: Source = Source.USER,
+        busy_mode: BusyMode | None = None,
     ) -> HostSubmission:
         """Admit ``text`` and run the front-end turn body via ``TurnManager``.
 
@@ -275,6 +294,7 @@ class AgentHost:
                 stream_sink,
                 source,
                 images=images,
+                busy_mode=busy_mode,
             )
 
     async def _await_dying_tasks(self, session_id: str) -> None:
@@ -302,9 +322,13 @@ class AgentHost:
         source: Source,
         is_current: Callable[[], bool] | None = None,
     ) -> HostTurnResult | None:
-        return await run_turn_body(
-            self, ctx, on_turn, admission, session, source, is_current
-        )
+        token = UNATTENDED_TURN.set(source is not Source.USER)
+        try:
+            return await run_turn_body(
+                self, ctx, on_turn, admission, session, source, is_current
+            )
+        finally:
+            UNATTENDED_TURN.reset(token)
 
     def steer(self, session_id: str, text: str) -> None:
         """Queue a steering message for the next turn boundary."""
@@ -313,6 +337,21 @@ class AgentHost:
     def follow_up(self, session_id: str, text: str) -> None:
         """Queue a follow-up message after the current run would stop."""
         self.open_session(session_id).follow_up(text)
+
+    def pop_pending(
+        self,
+        session_id: str,
+        *,
+        expected_rev: int | None = None,
+        expected_mode: BusyMode | None = None,
+    ) -> PoppedQueueItem | None:
+        """Pop the bottom displayed pending message if the queue is unchanged."""
+        session = self._sessions.get(session_id)
+        if session is None:
+            return None
+        return session.pop_pending(
+            expected_rev=expected_rev, expected_mode=expected_mode
+        )
 
     async def cancel(self, session_id: str) -> None:
         """Cancel the active run and await its teardown (see ``control_ops``)."""

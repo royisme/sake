@@ -4,6 +4,9 @@ Walks every ``ast.Import``/``ast.ImportFrom`` node — including imports inside
 function bodies and ``if TYPE_CHECKING`` blocks — and enforces the hard
 dependency invariants:
 
+- ``sake.provider.*``, ``sake.agent.*``, ``sake.session.*``, and
+  ``sake.capability.*`` never import ``textual``, ``typer``, or
+  ``prompt_toolkit`` — the core runtime and capability layers stay UI-free.
 - ``sake.agent.*`` never imports ``sake.capability``, ``sake.host``,
   ``sake.swarm``, ``sake.app``, or ``sake.server``.
 - ``sake.host.*`` never imports ``sake.swarm``, ``sake.app``, or ``sake.server``.
@@ -26,8 +29,23 @@ from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "sake"
 
+UI_FRAMEWORKS: tuple[str, ...] = ("textual", "typer", "prompt_toolkit")
+
 FORBIDDEN: dict[str, tuple[str, ...]] = {
+    "sake.provider": (
+        *UI_FRAMEWORKS,
+        "sake.agent",
+        "sake.session",
+        "sake.capability",
+        "sake.host",
+        "sake.swarm",
+        "sake.app",
+        "sake.server",
+        "sake.eval",
+        "sake.evolve",
+    ),
     "sake.agent": (
+        *UI_FRAMEWORKS,
         "sake.capability",
         "sake.host",
         "sake.swarm",
@@ -37,6 +55,7 @@ FORBIDDEN: dict[str, tuple[str, ...]] = {
         "sake.evolve",
     ),
     "sake.session": (
+        *UI_FRAMEWORKS,
         "sake.capability",
         "sake.host",
         "sake.swarm",
@@ -46,6 +65,7 @@ FORBIDDEN: dict[str, tuple[str, ...]] = {
         "sake.evolve",
     ),
     "sake.capability": (
+        *UI_FRAMEWORKS,
         "sake.host",
         "sake.swarm",
         "sake.app",
@@ -227,3 +247,15 @@ def test_inline_ui_never_imports_textual_or_tui() -> None:
         for violation in violations_in(path.read_text(), package="sake.app.inline")
     ]
     assert not offenders, "inline UI must stay Textual-free:\n" + "\n".join(offenders)
+
+
+def test_boundary_check_enforces_ui_free_core() -> None:
+    for core_pkg in (
+        "sake.provider",
+        "sake.agent",
+        "sake.session",
+        "sake.capability",
+    ):
+        for ui_pkg in UI_FRAMEWORKS:
+            assert violations_in(f"import {ui_pkg}\n", package=core_pkg)
+            assert violations_in(f"from {ui_pkg}.app import X\n", package=core_pkg)

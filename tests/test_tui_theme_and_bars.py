@@ -12,8 +12,11 @@ from rich.cells import cell_len
 from sake.app.tui.key_hints import KeyHint, KeyHintBar, hints_for_state
 from sake.app.tui.session_bar import SessionBar, SessionBarData, build_session_bar_data
 from sake.app.tui.theme import (
+    DEFAULT_THEME,
     SAKE_DARK_THEME,
+    SAKE_INK_THEME,
     SAKE_LIGHT_THEME,
+    SAKE_PAPER_THEME,
     build_textual_themes,
     get_theme,
     is_no_color,
@@ -31,13 +34,78 @@ def _clear_no_color(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, No
 def test_load_tokens_reads_bundled_file() -> None:
     tokens = load_tokens()
     assert tokens["typography"]["tui_prose_max_cols"] == 100
-    assert set(tokens["themes"]) == {"dark", "light"}
+    assert set(tokens["themes"]) == {"ink", "paper", "dark", "light"}
+    for palette in tokens["themes"].values():
+        assert len(palette) == 24
+
+
+def test_load_tokens_ink_and_paper_palettes_match_spec() -> None:
+    tokens = load_tokens()
+    assert tokens["themes"]["ink"] == {
+        "bg_deep": "#151716",
+        "bg": "#1D201F",
+        "surface": "#262A28",
+        "raised": "#303431",
+        "border": "#383E3B",
+        "border_strong": "#515B55",
+        "scroll_thumb": "#717C74",
+        "on_accent": "#17211F",
+        "fg": "#D8D4C8",
+        "fg2": "#B9BAAE",
+        "muted": "#9EA397",
+        "blue": "#92B6DF",
+        "cyan": "#89C5D3",
+        "green": "#A6C68E",
+        "magenta": "#C5ABD9",
+        "orange": "#E4AB78",
+        "red": "#F09083",
+        "yellow": "#DCB877",
+        "teal": "#80CBBB",
+        "tint_blue": "#253039",
+        "tint_yellow": "#353026",
+        "tint_red": "#392826",
+        "tint_green": "#273329",
+        "tint_orange": "#382E25",
+    }
+    assert tokens["themes"]["paper"] == {
+        "bg_deep": "#E6DFD0",
+        "bg": "#F3EDDF",
+        "surface": "#ECE5D6",
+        "raised": "#E3DCCB",
+        "border": "#D8CFBC",
+        "border_strong": "#AFA58F",
+        "scroll_thumb": "#8A806F",
+        "on_accent": "#F3EDDF",
+        "fg": "#39372F",
+        "fg2": "#555449",
+        "muted": "#615E54",
+        "blue": "#345785",
+        "cyan": "#245D70",
+        "green": "#42622F",
+        "magenta": "#744E78",
+        "orange": "#954C18",
+        "red": "#9B3831",
+        "yellow": "#795212",
+        "teal": "#17635A",
+        "tint_blue": "#DFE5E5",
+        "tint_yellow": "#EDE1C5",
+        "tint_red": "#EEDAD2",
+        "tint_green": "#E1E7D2",
+        "tint_orange": "#EEDFC8",
+    }
+    assert tokens["roles"]
+    assert tokens["states"]
 
 
 def test_theme_resolves_roles_and_tokens_per_mode() -> None:
     tokens = load_tokens()
+    ink = get_theme("ink")
+    paper = get_theme("paper")
     dark = get_theme("dark")
     light = get_theme("light")
+    assert get_theme().mode == "ink"
+    assert ink.raw("agent_identity") == tokens["themes"]["ink"]["teal"]
+    assert paper.raw("agent_identity") == tokens["themes"]["paper"]["teal"]
     assert dark.raw("agent_identity") == tokens["themes"]["dark"]["teal"]
     assert light.raw("agent_identity") == tokens["themes"]["light"]["teal"]
     assert dark.raw("fg") == tokens["themes"]["dark"]["fg"]
@@ -96,14 +164,44 @@ def test_theme_for_app_detects_light() -> None:
     light_app = SimpleNamespace(current_theme=SimpleNamespace(dark=False), theme="x")
     named = SimpleNamespace(current_theme=None, theme="tokyo-day")
     assert theme_for_app(dark_app).mode == "dark"
-    assert theme_for_app(light_app).mode == "light"
-    assert theme_for_app(named).mode == "light"
+    assert theme_for_app(light_app).mode == "paper"
+    assert theme_for_app(named).mode == "paper"
+
+
+def test_theme_for_app_exact_and_third_party_fallback() -> None:
+    cases = {
+        "sake-ink": (True, "ink"),
+        "sake-paper": (False, "paper"),
+        "sake-dark": (True, "dark"),
+        "sake-light": (False, "light"),
+    }
+    for name, (is_dark, mode) in cases.items():
+        app = SimpleNamespace(current_theme=SimpleNamespace(dark=is_dark), theme=name)
+        assert theme_for_app(app).mode == mode
+    third_party_dark = SimpleNamespace(
+        current_theme=SimpleNamespace(dark=True), theme="nord"
+    )
+    third_party_paper = SimpleNamespace(
+        current_theme=SimpleNamespace(dark=True), theme="washi-paper"
+    )
+    assert theme_for_app(third_party_dark).mode == "ink"
+    assert theme_for_app(third_party_paper).mode == "paper"
 
 
 def test_build_textual_themes_from_tokens() -> None:
     tokens = load_tokens()
-    dark, light = build_textual_themes()
-    assert (dark.name, light.name) == (SAKE_DARK_THEME, SAKE_LIGHT_THEME)
+    built = build_textual_themes()
+    assert [theme.name for theme in built] == [
+        SAKE_INK_THEME,
+        SAKE_PAPER_THEME,
+        SAKE_DARK_THEME,
+        SAKE_LIGHT_THEME,
+    ]
+    by_name = {theme.name: theme for theme in built}
+    dark = by_name[SAKE_DARK_THEME]
+    light = by_name[SAKE_LIGHT_THEME]
+    assert by_name[SAKE_INK_THEME].dark is True
+    assert by_name[SAKE_PAPER_THEME].dark is False
     assert dark.dark is True
     assert light.dark is False
     assert dark.primary == tokens["themes"]["dark"]["blue"]
@@ -114,6 +212,27 @@ def test_build_textual_themes_from_tokens() -> None:
         dark.variables["block-cursor-foreground"]
         == tokens["themes"]["dark"]["on_accent"]
     )
+    assert DEFAULT_THEME == "sake-ink"
+    assert SAKE_INK_THEME == "sake-ink"
+    assert SAKE_PAPER_THEME == "sake-paper"
+    for theme in built:
+        assert "underline" in theme.variables["link-style"]
+        for level in range(1, 7):
+            assert "underline" not in theme.variables[f"markdown-h{level}-text-style"]
+        colors = tokens["themes"][
+            {
+                SAKE_INK_THEME: "ink",
+                SAKE_PAPER_THEME: "paper",
+                SAKE_DARK_THEME: "dark",
+                SAKE_LIGHT_THEME: "light",
+            }[theme.name]
+        ]
+        assert theme.variables["border-strong"] == colors["border_strong"]
+        assert theme.variables["text-secondary"] == colors["fg2"]
+        assert theme.variables["link-color"] == colors["blue"]
+        assert theme.variables["markdown-h1-color"] == colors["fg"]
+        assert theme.variables["markdown-h1-background"] == "transparent"
+        assert theme.variables["markdown-h6-color"] == colors["muted"]
 
 
 def _sample_data(**overrides: Any) -> SessionBarData:
@@ -129,28 +248,31 @@ def _sample_data(**overrides: Any) -> SessionBarData:
 
 
 def test_session_bar_wide_shows_left_and_right() -> None:
-    text = SessionBar.build_text(_sample_data(), 120)
+    text = SessionBar.build_text(_sample_data(title="My Title"), 120)
     plain = text.plain
     assert "✦ sake" in plain
-    assert "mybot" in plain
-    assert "Session #12" in plain
-    assert "Turn 3" in plain
-    assert "/model" in plain
+    assert "mybot / My Title" in plain
+    assert "Session #12" not in plain
+    assert "Turn 3" not in plain
+    assert "/model" not in plain
     assert "claude-sonnet-4-8" in plain
-    assert "via Anthropic" in plain
+    assert "via Anthropic" not in plain
     assert text.cell_len <= 120
 
 
 def test_session_bar_width_zero_shows_both_sides() -> None:
     plain = SessionBar.build_text(_sample_data(), 0).plain
-    assert "/model" in plain
-    assert "Turn 3" in plain
+    assert "/model" not in plain
+    assert "Turn 3" not in plain
+    assert "claude-sonnet-4-8" in plain
 
 
-def test_session_bar_narrow_hides_model_section() -> None:
+def test_session_bar_narrow_shows_compact_model() -> None:
     text = SessionBar.build_text(_sample_data(), 60)
     assert "/model" not in text.plain
+    assert "via Anthropic" not in text.plain
     assert "mybot" in text.plain
+    assert "claude-sonnet-4-8" in text.plain
     assert text.cell_len <= 60
 
 
@@ -214,28 +336,28 @@ def test_build_session_bar_data_session_index_label() -> None:
 
 def test_hints_idle_default_and_narrow() -> None:
     left, right = hints_for_state("idle")
-    assert left == [
-        KeyHint("Enter", "Send"),
-        KeyHint("Ctrl+J", "Newline"),
-        KeyHint("↑", "History"),
-        KeyHint("Ctrl+V", "Paste image"),
-    ]
-    assert right == KeyHint("F1", "Shortcuts")
+    assert left == []
+    assert right is None
     narrow_left, narrow_right = hints_for_state("idle", narrow=True)
-    assert narrow_left == left[:2]
-    assert narrow_right == KeyHint("F1", "Help")
+    assert narrow_left == []
+    assert narrow_right is None
 
 
 def test_hints_context_warn_overrides_idle_and_done() -> None:
     for state in ("idle", "done"):
         left, right = hints_for_state(state, context_warn=True)
         assert left == [KeyHint("/compact", "Compact"), KeyHint("/new", "New session")]
-        assert right == KeyHint("F1", "Shortcuts")
+        assert right == KeyHint("?", "Shortcuts")
 
 
 def test_hints_thinking_and_running() -> None:
     assert hints_for_state("thinking") == (
-        [KeyHint("Esc Esc", "Stop"), KeyHint("Ctrl+O", "Reasoning")],
+        [
+            KeyHint("Esc Esc", "Stop"),
+            KeyHint("Enter", "Steer"),
+            KeyHint("Ctrl+Q", "Queue"),
+            KeyHint("Ctrl+O", "Details"),
+        ],
         None,
     )
     assert hints_for_state("thinking", narrow=True) == (
@@ -244,14 +366,16 @@ def test_hints_thinking_and_running() -> None:
     )
     assert hints_for_state("running") == (
         [
-            KeyHint("Esc Esc", "Interrupt"),
+            KeyHint("Esc Esc", "Stop"),
+            KeyHint("Enter", "Steer"),
+            KeyHint("Ctrl+Q", "Queue"),
             KeyHint("Ctrl+B", "Background"),
-            KeyHint("Ctrl+O", "Full output"),
+            KeyHint("Ctrl+O", "Details"),
         ],
         None,
     )
     assert hints_for_state("running", narrow=True) == (
-        [KeyHint("Esc Esc", "Interrupt")],
+        [KeyHint("Esc Esc", "Stop")],
         KeyHint("?", "Help"),
     )
 
@@ -284,9 +408,9 @@ def test_hints_awaiting_failed_interrupted() -> None:
 
 
 def test_key_hint_bar_text_wide_right_aligns_help() -> None:
-    text = KeyHintBar.build_text("idle", 120)
-    assert "Enter Send" in text.plain
-    assert "F1 Shortcuts" in text.plain
+    text = KeyHintBar.build_text("idle", 120, context_warn=True)
+    assert "/compact Compact" in text.plain
+    assert "? Shortcuts" in text.plain
     assert text.plain.endswith("Shortcuts")
     assert text.cell_len == 120
 
@@ -300,7 +424,7 @@ def test_key_hint_bar_narrow_drops_trailing_hints() -> None:
 def test_key_hint_bar_overflow_drops_items() -> None:
     text = KeyHintBar.build_text("running", 20)
     assert text.cell_len <= 20
-    assert "Interrupt" in text.plain
+    assert "Esc Esc Stop" in text.plain
 
 
 def test_key_hint_bar_context_warn_text() -> None:

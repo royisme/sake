@@ -33,11 +33,13 @@ from sake.agent.runtime import (
     ToolPolicyCallback,
 )
 from sake.agent.runtime.compaction import ExtractCompactor
+from sake.agent.runtime.roots import AccessRoots
 from sake.agent.runtime.stream import StreamSink
 from sake.agent.runtime.tool_events import ToolEventSink
 from sake.agent.tools import ToolDefinition, ToolRegistry
 from sake.agent.tools.operations import Operations
 from sake.capability.jobs import LocalJobManager
+from sake.capability.modes import attach_modes
 from sake.capability.plan_mode import PlanModeController, make_exit_plan_mode_tool
 from sake.capability.prompts import build_system_prompt
 from sake.capability.runtime_hooks import (
@@ -81,6 +83,11 @@ class CodingRuntimeSpec:
     continue_latest: bool = False
     operations: Operations | None = None
     policy: ToolPolicyCallback | None = None
+    # Set only by a composition whose policy asks the user about every unsandboxed
+    # run_code call; a plain policy may allow it without asking.
+    approval_enforced: bool = False
+    # False for a read-only phase: oversized output is previewed, never saved.
+    persist_artifacts: bool = True
     extra_tools: Sequence[ToolDefinition] = ()
     prompt_pack_fragments: Sequence[str] = ()
     extra_system_blocks: Sequence[str] = ()
@@ -91,6 +98,7 @@ class CodingRuntimeSpec:
     trust_decision_fn: Callable[[], bool | None] | None = None
     enable_memory: bool = False
     max_steps: int | None = None
+    interactive: bool = False
     model: str | None = None
     role_models: Mapping[str, str] | None = None
     rewire_session_fn: SessionRewire | None = None
@@ -100,6 +108,9 @@ class CodingRuntimeSpec:
     enable_context_projection: bool = False
     enable_fs_observation_guard: bool = False
     enable_jobs: bool = False
+    add_dirs: Sequence[Path | str] = ()
+    can_add_read_dir: bool = False
+    confine_reads: bool = False
 
 
 def load_prompt_pack_fragments(prompt_dir: Path) -> list[str]:
@@ -114,6 +125,7 @@ def compact_policy_from_prefs(prefs: config.Prefs) -> CompactPolicy:
     defaults = CompactPolicy()
     return CompactPolicy(
         compactor=prefs.compactor or defaults.compactor,
+        mode=prefs.compact_mode or defaults.mode,
         compact_at_context_fraction=(
             prefs.compact_at_context_fraction
             if prefs.compact_at_context_fraction is not None
@@ -161,7 +173,9 @@ def _resolve_model_settings(
     return effective_model, role_models
 
 
-def _build_system_prompt(config_root: Path, spec: CodingRuntimeSpec) -> str:
+def _build_system_prompt(
+    config_root: Path, spec: CodingRuntimeSpec, execution_cwd: Path
+) -> str:
     if spec.prompt_pack_fragments:
         fragments = [f.strip() for f in spec.prompt_pack_fragments if f.strip()]
     else:
@@ -171,7 +185,9 @@ def _build_system_prompt(config_root: Path, spec: CodingRuntimeSpec) -> str:
             else config_root
         )
         fragments = load_prompt_pack_fragments(prompt_dir)
-    prompt = build_system_prompt(config_root, prompt_pack=fragments)
+    prompt = build_system_prompt(
+        config_root, prompt_pack=fragments, execution_cwd=execution_cwd
+    )
     extra = [block.strip() for block in spec.extra_system_blocks if block.strip()]
     if extra:
         prompt = "\n\n".join([prompt.rstrip(), *extra]) + "\n"
@@ -184,11 +200,9 @@ def _resolve_operations(
     *,
     job_manager: LocalJobManager | None = None,
     owner_id: str = "default",
-) -> Operations | None:
+) -> Operations:
     if spec.operations is not None:
         return spec.operations
-    if spec.sandbox_mode is None and job_manager is None:
-        return None
     policy: SandboxPolicy | None = None
     if spec.sandbox_mode is not None:
         root = workspace if workspace.is_absolute() else workspace.resolve()
@@ -292,11 +306,27 @@ def build_coding_runtime(spec: CodingRuntimeSpec) -> AgentSession:
         profile=prefs.profile,
         model=effective_model,
     )
+    rewire_fn = spec.rewire_session_fn or default_rewire_fn(spec.ask_user)
+    trust_fn = spec.trust_decision_fn
+    if trust_fn is None and spec.trusted is None:
+        trust_fn = partial(config.trust_decision, config_root)
+    effective_trusted = (
+        spec.trusted
+        if spec.trusted is not None
+        else (trust_fn() if trust_fn is not None else None)
+    )
+    roots = AccessRoots(primary=workspace_path)
+    if spec.interactive and effective_trusted is True:
+        for raw_path in spec.add_dirs:
+            roots = roots.with_grant(raw_path)
     runtime_config = RuntimeConfig(
         workspace=workspace_path,
-        system_prompt=_build_system_prompt(config_root, spec),
+        system_prompt=_build_system_prompt(config_root, spec, workspace_path),
         compact_policy=compact_policy_from_prefs(prefs),
         enable_fs_observation_guard=spec.enable_fs_observation_guard,
+        roots=roots,
+        can_add_read_dir=spec.can_add_read_dir,
+        confine_reads=spec.confine_reads or effective_trusted is not True,
     )
     if prefs.idle_compact_at_tokens is not None:
         runtime_config = runtime_config.model_copy(
@@ -348,19 +378,11 @@ def build_coding_runtime(spec: CodingRuntimeSpec) -> AgentSession:
     )
     active_profile = None if stale_profile else prefs.profile
     active_model = None if stale_profile and not explicit_model else effective_model
+    default_max_steps = None if spec.interactive else config.DEFAULT_SESSION_MAX_STEPS
     max_steps = (
         spec.max_steps
         if spec.max_steps is not None
-        else config.effective_max_steps(config_root, prefs)
-    )
-    rewire_fn = spec.rewire_session_fn or default_rewire_fn(spec.ask_user)
-    trust_fn = spec.trust_decision_fn
-    if trust_fn is None and spec.trusted is None:
-        trust_fn = partial(config.trust_decision, config_root)
-    effective_trusted = (
-        spec.trusted
-        if spec.trusted is not None
-        else (trust_fn() if trust_fn is not None else None)
+        else config.effective_max_steps(config_root, prefs, default=default_max_steps)
     )
     app = AgentSession(
         workspace=workspace_path,
@@ -388,6 +410,18 @@ def build_coding_runtime(spec: CodingRuntimeSpec) -> AgentSession:
         gate_runner=capability_gate_runner(operations, workspace_path),
         _rebuild_judge=rebuild_judge_fn(),
     )
+    if isinstance(operations, LocalOperations):
+        from sake.agent.harness.side_query import ask_image_question
+        from sake.agent.runtime.nested import current_active_model
+
+        operations.bind_vision_delegate(
+            image_question_fn=lambda img, q: ask_image_question(app, img, q),
+            active_model_fn=lambda: current_active_model() or app.model,
+        )
+    if spec.model and record.meta.model != spec.model:
+        served_by = active_profile or record.meta.profile
+        record.tape.update_meta(profile=served_by, model=spec.model)
+        record.tape.append_model_change(profile=served_by or "", model=spec.model)
     if app.memory_provider is not None and prefs.memory_selector is True:
         app.memory_provider = SelectorMemoryProvider(
             app.memory_provider,
@@ -396,6 +430,18 @@ def build_coding_runtime(spec: CodingRuntimeSpec) -> AgentSession:
         )
         app.bind_memory_resolver()
     app.tasks = TaskLedger.from_tape(session.tape.entries)
+    mode_allowlist = spec.profile.tools if spec.profile is not None else None
+    attach_modes(
+        app,
+        prefs=prefs,
+        operations=operations,
+        tool_allowlist=mode_allowlist,
+        effective_trusted=effective_trusted,
+        trust_fn=trust_fn,
+        interactive=spec.interactive,
+        approval_enforced=spec.approval_enforced,
+        persist_artifacts=spec.persist_artifacts,
+    )
     app.refresh_task_ledger()
     app.goal = goal_from_tape(session.tape.entries)
     app.refresh_goal_context()

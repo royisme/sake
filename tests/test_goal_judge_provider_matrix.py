@@ -61,6 +61,7 @@ class TestOpenAIJudgeCall:
     @pytest.mark.asyncio
     async def test_temperature_zero_and_model_forwarded(self) -> None:
         provider = MagicMock()
+        provider.with_no_sdk_retries = MagicMock(return_value=provider)
         provider.create_chat_completion = AsyncMock(
             return_value=_ok_response('{"ok": true, "reason": "done"}')
         )
@@ -75,6 +76,7 @@ class TestOpenAIJudgeCall:
     @pytest.mark.asyncio
     async def test_message_ordering(self) -> None:
         provider = MagicMock()
+        provider.with_no_sdk_retries = MagicMock(return_value=provider)
         provider.create_chat_completion = AsyncMock(
             return_value=_ok_response('{"ok": true, "reason": "done"}')
         )
@@ -95,6 +97,7 @@ class TestOpenAIJudgeCall:
     @pytest.mark.asyncio
     async def test_provider_exception_is_unverified(self) -> None:
         provider = MagicMock()
+        provider.with_no_sdk_retries = MagicMock(return_value=provider)
         provider.create_chat_completion = AsyncMock(
             side_effect=RuntimeError("openai 5xx")
         )
@@ -114,6 +117,7 @@ class TestAnthropicJudgeCall:
     @pytest.mark.asyncio
     async def test_temperature_zero_and_model_forwarded(self) -> None:
         provider = MagicMock()
+        provider.with_no_sdk_retries = MagicMock(return_value=provider)
         provider.create_chat_completion = AsyncMock(
             return_value=_ok_response('{"ok": false, "reason": "missing"}')
         )
@@ -134,6 +138,7 @@ class TestGoogleJudgeCall:
     @pytest.mark.asyncio
     async def test_temperature_zero_and_model_forwarded(self) -> None:
         provider = MagicMock()
+        provider.with_no_sdk_retries = MagicMock(return_value=provider)
         provider.create_chat_completion = AsyncMock(
             return_value=_ok_response(
                 '{"ok": false, "impossible": true, "reason": "no net"}'
@@ -163,6 +168,7 @@ class TestJudgeCallShapeInvariants:
     @pytest.mark.asyncio
     async def test_temperature_always_zero(self, model: str) -> None:
         provider = MagicMock()
+        provider.with_no_sdk_retries = MagicMock(return_value=provider)
         provider.create_chat_completion = AsyncMock(
             return_value=_ok_response('{"ok": true, "reason": "ok"}')
         )
@@ -178,6 +184,7 @@ class TestJudgeCallShapeInvariants:
         # accidentally forwards the runtime's system_prompt would change
         # the judge's behaviour silently.
         provider = MagicMock()
+        provider.with_no_sdk_retries = MagicMock(return_value=provider)
         provider.create_chat_completion = AsyncMock(
             return_value=_ok_response('{"ok": true, "reason": "ok"}')
         )
@@ -190,6 +197,7 @@ class TestJudgeCallShapeInvariants:
     @pytest.mark.asyncio
     async def test_trailing_user_turn_uses_judge_user_helper(self) -> None:
         provider = MagicMock()
+        provider.with_no_sdk_retries = MagicMock(return_value=provider)
         provider.create_chat_completion = AsyncMock(
             return_value=_ok_response('{"ok": true, "reason": "ok"}')
         )
