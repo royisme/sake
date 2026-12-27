@@ -128,7 +128,7 @@ Extensions receive `ctx.side_query()` for untaped `fast`-slot calls and `ctx.spa
 | `sake serve --channel telegram` | Telegram bot bridge (`sake telegram setup`) |
 | `sake ui --port 8765` | Loopback Web Control Plane for sessions, logs, and settings |
 
-Workspace state stays clean: credentials, trust records, JSONL session tapes, and memory live under `~/.sake/` (override with `SAKE_HOME`). Shell execution supports macOS Seatbelt and Linux Bubblewrap sandboxing (`src/sake/capability/sandbox/`).
+Workspace state stays clean: credentials, trust records, JSONL session tapes, and memory live under `~/.sake/` (override with `SAKE_HOME`). Shell execution supports macOS Seatbelt and Linux Bubblewrap sandboxing (`src/sake/capability/sandbox/`). On Linux, Code Mode needs `bwrap` on PATH, user namespaces, and an x86_64 or aarch64 kernel.
 
 ## Architecture in one picture
 
