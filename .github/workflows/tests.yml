@@ -47,6 +47,6 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
-      # -rs lists every skipped test with its reason.
+      # -rfEs lists failures, errors and every skipped test with its reason.
       - name: Run tests
-        run: uv run --no-sync pytest -rs
+        run: uv run --no-sync pytest -rfEs
