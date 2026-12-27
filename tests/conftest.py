@@ -29,6 +29,16 @@ def _check_no_real_home_leak(
     return None
 
 
+def pytest_xdist_auto_num_workers(config: pytest.Config) -> int | None:
+    """Run in-process when only single tests are named; else one worker per CPU.
+
+    Starting workers takes longer than running a few tests.
+    """
+    if config.args and all("::" in arg for arg in config.args):
+        return 0
+    return None
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Isolate the entire pytest process from the developer's real ~/.sake."""
     global _REAL_PROJECTS_DIR, _BASELINE_PROJECTS_COUNT, _SESSION_TMP_DIR

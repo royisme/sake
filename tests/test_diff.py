@@ -226,9 +226,9 @@ def test_build_file_diff_masks_a_quoted_unfinished_encrypted_key(prefix: str) ->
 
 def test_build_file_diff_scans_a_malformed_key_row_in_linear_time() -> None:
     after = _pem(["+" * 200_000 + "!"], end=False)
-    started = time.perf_counter()
+    started = time.process_time()
     build_file_diff("k.txt", before=None, after=after)
-    assert time.perf_counter() - started < 2
+    assert time.process_time() - started < 2
 
 
 def test_build_file_diff_masks_unchanged_body_when_only_the_header_is_added() -> None:

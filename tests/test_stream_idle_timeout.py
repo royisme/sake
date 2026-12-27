@@ -977,7 +977,7 @@ async def test_wire_lifecycle_events_leave_first_budget_running(
 ) -> None:
     sse.scripts = [_silent_reasoning(vendor)]
 
-    events, error = await _collect(_provider(vendor, sse, first=0.8, idle=0.2))
+    events, error = await _collect(_provider(vendor, sse, first=3.0, idle=0.2))
 
     assert error is None
     assert _final_text(events) == "hello"
@@ -987,7 +987,7 @@ async def test_wire_loop_through_auto_client_survives_silent_reasoning(
     sse: _SseServer, runtime: RuntimeSession
 ) -> None:
     sse.scripts = [_silent_reasoning("responses")]
-    config = _provider("responses", sse, first=0.8, idle=0.2).config
+    config = _provider("responses", sse, first=3.0, idle=0.2).config
 
     result = await _run_loop(OpenAIAutoClient(config), runtime)
 
@@ -1217,15 +1217,15 @@ async def test_wire_consumer_pause_after_start_keeps_first_budget(
     vendor: str, sse: _SseServer
 ) -> None:
     # google-genai sends its request on the first read, after the pause.
-    delay = 0.0 if vendor == "google" else 0.45
+    delay = 0.0 if vendor == "google" else 1.0
     sse.scripts = [_script(delay, *_TEXT[vendor], *_FINISH[vendor])]
     events: list[StreamEvent] = []
 
     async with asyncio.timeout(5):
-        async for event in _provider(vendor, sse, first=0.25).stream_simple("hi"):
+        async for event in _provider(vendor, sse, first=0.5).stream_simple("hi"):
             events.append(event)
             if event.type == "stream_start":
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(0.9)
 
     assert _final_text(events) == "hello"
 

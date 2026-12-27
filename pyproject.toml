@@ -38,6 +38,7 @@ dev = [
     "pytest>=8.3.4",
     "pytest-asyncio>=0.25.0",
     "pytest-cov>=6.0.0",
+    "pytest-xdist>=3.9.0",
     "ruff>=0.8.4",
     "zvec>=0.5.0",  # exercise the zvec recall path in tests
 ]
@@ -79,8 +80,8 @@ line-ending = "auto"
 addopts = [
     "--strict-config",
     "--strict-markers",
-    "--cov=sake",
-    "--cov-report=term-missing",
+    # Run in parallel; tests/conftest.py picks the number of workers.
+    "--numprocesses=auto",
 ]
 testpaths = ["tests"]
 asyncio_mode = "auto"

@@ -303,7 +303,7 @@ async def test_animated_static_advances_then_settles_on_final() -> None:
             final_frame=Text("settled"),
         )
         anim.start(seq)
-        await pilot.pause()
+        # Checked before yielding: a busy machine may advance during a pause.
         assert "one" in _static_text(anim)
         # Finite sequence runs to its final frame and stops the timer.
         await pilot.pause(0.3)
@@ -343,10 +343,10 @@ def test_reveal_combining_marks_capped_and_linear() -> None:
     buffer = RevealBuffer()
     buffer.start(0.0)
     text = "a" + "\u0301" * 20_000
-    started = time.perf_counter()
+    started = time.process_time()
     for pos in range(0, len(text), 8):
         buffer.feed(text[pos : pos + 8])
-    elapsed = time.perf_counter() - started
+    elapsed = time.process_time() - started
     assert elapsed < 2.0
     out = ""
     now = 0.0
