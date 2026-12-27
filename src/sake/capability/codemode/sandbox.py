@@ -81,6 +81,13 @@ def _worker_runtime_read_paths() -> tuple[tuple[Path, ...], tuple[Path, ...]]:
         exe.parent,
         exe.resolve().parent,
     ]
+    file_candidates = [WORKER_SCRIPT]
+    if sys.platform == "linux":
+        # The dynamic loader, its cache, and the local timezone. The spellings
+        # that are symlinks matter too: bwrap recreates them in an empty root.
+        dir_candidates += [Path("/usr/lib64"), Path("/lib"), Path("/lib64")]
+        dir_candidates += [Path("/usr/local/lib")]
+        file_candidates += [Path("/etc/ld.so.cache"), Path("/etc/localtime")]
     dirs: dict[str, Path] = {}
     for path in dir_candidates:
         try:
@@ -89,7 +96,9 @@ def _worker_runtime_read_paths() -> tuple[tuple[Path, ...], tuple[Path, ...]]:
             real = str(path)
         if Path(real).exists():
             dirs.setdefault(real, Path(real))
-    files: dict[str, Path] = {str(WORKER_SCRIPT): WORKER_SCRIPT}
+            if sys.platform == "linux":
+                dirs.setdefault(str(path), path)
+    files = {str(path): path for path in file_candidates if path.exists()}
     pyvenv = prefix / "pyvenv.cfg"
     if pyvenv.exists():
         real_cfg = str(pyvenv.resolve())
@@ -145,9 +154,17 @@ def _unsandboxed_error(detail: str) -> RuntimeError:
         "Code Mode requires an OS sandbox for the run_code worker, but none "
         f"could be established ({detail}). Refusing to run unsandboxed. "
         f"Set {UNSANDBOXED_ENV}=1 to explicitly opt in to an unsandboxed "
-        "worker (nested tool calls still pass policy/approval), or fix the "
-        "sandbox backend (Seatbelt on macOS, bubblewrap on Linux)."
+        f"worker (nested tool calls still pass policy/approval), or {_remedy()}."
     )
+
+
+def _remedy() -> str:
+    if sys.platform == "linux":
+        return (
+            "make the sandbox available: it needs bubblewrap (`bwrap`) on PATH, "
+            "permission to create user namespaces, and an x86_64 or aarch64 kernel"
+        )
+    return "fix the sandbox backend (Seatbelt on macOS)"
 
 
 async def _probe_worker(workspace: Path, wrapper: WorkerSandboxWrapper | None) -> None:

@@ -211,6 +211,10 @@ def _static_text(widget: Any) -> str:
     return str(widget._Static__content)
 
 
+def _footer(app: SakeApp) -> str:
+    return str(app.query_one("#key-hints").render())
+
+
 def _messages(app: SakeApp) -> str:
     # User/system messages are MessageView; the assistant bubble is an
     # AssistantMessageView (Markdown). Both expose a ``.text`` property, so
@@ -338,7 +342,7 @@ async def test_composer_placeholder_and_focus_ring_css(
         assert composer.placeholder == COMPOSER_PLACEHOLDER
         assert "#input-bar:focus-within" in APP_CSS
         assert "AssistantMessageView" in APP_CSS
-        assert "border: round $primary;" in APP_CSS
+        assert "border-top: solid $scrollbar;" in APP_CSS
 
 
 @pytest.mark.asyncio
@@ -720,7 +724,8 @@ async def test_ctrl_c_idle_does_not_quit(
         await pilot.pause()
         assert app._exit is False  # did NOT quit
         assert app._last_ctrl_c is not None  # armed for the second press
-        assert "press Ctrl+C again to exit" in _messages(app)
+        assert "Press Ctrl+C again to exit" in _footer(app)
+        assert "Ctrl+C" not in _messages(app)
 
 
 @pytest.mark.asyncio
@@ -835,7 +840,8 @@ async def test_ctrl_c_first_press_when_running_arms(
         assert "(interrupted)" not in _messages(app)
         assert not app.runtime.steering_queue
         assert app._last_ctrl_c is not None  # armed for the second press
-        assert "stop the turn and exit" in _messages(app)
+        assert "stop the turn and exit" in _footer(app)
+        assert "Ctrl+C" not in _messages(app)
         # Still RUNNING — the first press does not abort.
         assert app.host.snapshot(app.active_session_id).status.value == "running"
         # Clean up the in-flight turn so the app can shut down.

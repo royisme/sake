@@ -5,9 +5,7 @@ from __future__ import annotations
 import contextlib
 from typing import TYPE_CHECKING, Any
 
-from rich.text import Text
 from textual.binding import Binding
-from textual.timer import Timer
 
 from sake import config
 from sake.app.tui.views import DockView
@@ -17,14 +15,6 @@ from sake.voice_config import DEFAULT_VOICE_KEY, VoicePrefs
 
 if TYPE_CHECKING:
     from sake.app.tui.app import SakeApp
-
-_PHASE_LABEL: dict[VoicePhase, str] = {
-    "recording": "● Listening",
-    "transcribing": "Transcribing…",
-    "revising": "Cleaning up…",
-}
-_METER = " ▁▂▃▄▅▆▇█"
-_NOTE_S = 5.0
 
 BINDINGS = (
     Binding(
@@ -55,7 +45,6 @@ class DockVoiceSink:
 
     def __init__(self, app: SakeApp) -> None:
         self._app = app
-        self._note: Timer | None = None
 
     @property
     def _dock(self) -> DockView:
@@ -70,69 +59,22 @@ class DockVoiceSink:
         elapsed: float = 0.0,
         message: str = "",
     ) -> None:
-        if message and phase == "error":
+        if phase == "error":
+            # The toast has the full text; leave nothing stuck in the footer.
             self._app.notify(message, severity="warning", markup=False)
-        native = getattr(self._dock, "set_voice_state", None)
-        if callable(native):
-            if phase == "error":
-                # The toast above has the full text; leave nothing stuck here.
-                phase, message = "idle", ""
-            elif phase == "recording":
-                message = f"{_key_label(self._app)} Finish · Esc Cancel"
-            elif phase in _PHASE_LABEL:
-                message = "Esc Cancel"
-            native(phase, level=level, elapsed=elapsed, message=message)
-            return
-        bar = self._dock.key_hints
-        if self._note is not None:
-            self._note.stop()
-            self._note = None
-        label = _PHASE_LABEL.get(phase)
-        if label is None:
-            if phase == "idle" and message:
-                # Not a toast: one would cover the words to be checked.
-                bar.display = True
-                bar.update(Text(message), layout=False)
-                self._note = self._app.set_timer(_NOTE_S, self._restore_hints)
-            else:
-                self._restore_hints()
-            return
-        if phase == "recording":
-            meter = _METER[round(level * (len(_METER) - 1))]
-            key = _key_label(self._app)
-            clock = f"{int(elapsed) // 60}:{int(elapsed) % 60:02d}"
-            label = f"{label} {meter} {clock}  {key} Finish"
-        bar.display = True
-        bar.update(Text(f"{label}  Esc Cancel"), layout=False)
-
-    def _restore_hints(self) -> None:
-        bar = self._dock.key_hints
-        bar._applied_text = Text()
-        bar.set_state(bar._state, context_warn=bar._context_warn)
+            phase, message = "idle", ""
+        elif phase == "recording":
+            message = f"{_key_label(self._app)} Finish · Esc Cancel"
+        elif phase != "idle":
+            message = "Esc Cancel"
+        self._dock.set_voice_state(phase, level=level, elapsed=elapsed, message=message)
 
     def insert(self, text: str) -> Any:
-        composer = self._dock.composer
-        native = getattr(composer, "insert_dictation", None)
-        if callable(native):
-            return native(text)
-        start = min(composer.selection)
-        composer.history.checkpoint()
-        result = composer.replace(text, *sorted(composer.selection))
-        composer.history.checkpoint()
-        return start, result.end_location
+        return self._dock.composer.insert_dictation(text)
 
     def replace(self, handle: Any, expected: str, text: str) -> bool:
-        composer = self._dock.composer
         start, end = handle
-        native = getattr(composer, "replace_dictation", None)
-        if callable(native):
-            return bool(native(start, end, expected, text))
-        if composer.get_text_range(start, end) != expected:
-            return False
-        composer.history.checkpoint()
-        composer.replace(text, start, end)
-        composer.history.checkpoint()
-        return True
+        return self._dock.composer.replace_dictation(start, end, expected, text)
 
 
 def _voice_key(app: SakeApp) -> str:

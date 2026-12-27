@@ -218,7 +218,7 @@ async def test_slash_autocomplete_click_no_arg_help_refocuses_composer(
         assert ac.display is True
         assert ac.selected_command == "help"
 
-        await pilot.click(ac, offset=(4, 1))
+        await pilot.click(ac, offset=(4, 0))
         await pilot.pause()
         await pilot.pause()
 
@@ -259,7 +259,7 @@ async def test_slash_autocomplete_click_switch_opens_picker_then_refocuses(
         assert ac.display is True
         assert ac.selected_command == "switch"
 
-        await pilot.click(ac, offset=(4, 1))
+        await pilot.click(ac, offset=(4, 0))
         for _ in range(5):
             await pilot.pause()
             if picker.is_open:
@@ -448,10 +448,8 @@ async def test_composer_focus_and_busy_css_and_empty_placeholder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert "#input-bar:focus-within" in APP_CSS
-    assert "#input-bar.-busy:focus-within" in APP_CSS
     assert "#prompt-input:focus" in APP_CSS
-    assert "border: round $primary;" in APP_CSS
-    assert "border: round $secondary;" in APP_CSS
+    assert "border: round" not in APP_CSS
 
     app = _build_app(tmp_path, monkeypatch)
     async with app.run_test(size=(80, 24)) as pilot:

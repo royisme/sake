@@ -9,14 +9,12 @@ own the agent run.
 """
 
 import contextlib
-import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
 from textual.css.query import NoMatches
 
 from sake.agent.harness import AdmissionDecision
-from sake.agent.harness.ask import Choice, Question
 from sake.agent.harness.queues import BusyMode
 from sake.agent.loop import LoopStatus
 from sake.app.tui import streaming, suggestion, ui_sync
@@ -33,7 +31,6 @@ from sake.app.tui.turn_settlement import (
 )
 from sake.app.tui.turn_state import TurnRecord, TurnState
 from sake.app.tui.turn_view import TurnDivider
-from sake.app.tui.widgets import Composer
 from sake.host import HostTurnResult
 from sake.provider.types import ImageAttachment
 
@@ -345,7 +342,7 @@ async def action_background_step(app: Any) -> None:
     app.notify("No running shell command to move to background.")
 
 
-def _is_running(app: Any) -> bool:
+def is_running(app: Any) -> bool:
     """True when the host owns an active run for the active session.
 
     Phase C-H2: execution truth is the AgentHost, not the Textual worker. This
@@ -358,102 +355,6 @@ def _is_running(app: Any) -> bool:
         "running",
         "waiting",
     )
-
-
-async def action_ctrl_c(app: Any) -> None:
-    """Implement draft-clear, arm, and exit Ctrl+C states.
-
-    A non-empty composer is only ever cleared. With the composer empty the
-    first press arms the exit gesture (notification + transcript hint, never a
-    steering message); a second press within the interrupt window aborts the
-    running turn (if any) and exits. Ctrl+D remains the single-press quit.
-    """
-    composer = app.query_one("#prompt-input", Composer)
-    bar = _attachment_bar(app)
-    if composer.text or (bar is not None and bar.has_attachments()):
-        composer.reset_input_history()
-        composer.text = ""
-        composer.suggestion = ""
-        with contextlib.suppress(Exception):
-            if bar is not None:
-                bar.clear()
-        app._hide_slash_complete()
-        app._last_ctrl_c = None
-        return
-    now = time.monotonic()
-    within_window = (
-        app._last_ctrl_c is not None
-        and now - app._last_ctrl_c < app._CTRL_C_INTERRUPT_WINDOW
-    )
-    if within_window:
-        if _is_running(app):
-            await app._abort_turn()
-        await ctrl_d_quit(app)
-        app._last_ctrl_c = None
-        return
-    app._last_ctrl_c = now
-    if _is_running(app):
-        app.notify("Press Ctrl+C again to stop the turn and exit")
-        await app._append_message(
-            "system", "◐ press Ctrl+C again to stop the turn and exit"
-        )
-    else:
-        app.notify("Press Ctrl+C again to exit")
-        await app._append_message("system", "◐ press Ctrl+C again to exit")
-
-
-async def ctrl_d_quit(app: Any) -> None:
-    """Quit on Ctrl+D, confirming once when host work is active."""
-    composer = app.query_one("#prompt-input", Composer)
-    if composer.text or _has_draft_attachments(app):
-        return  # don't discard a draft
-    active = []
-    host = app.host
-    if host is not None:
-        for meta in host.list_sessions():
-            if host.snapshot(meta.id).status.value in ("running", "waiting"):
-                active.append(meta)
-    if active:
-        assert host is not None
-        answer = await app.ask_user(
-            Question(
-                prompt=f"Stop {len(active)} active session(s) and exit?",
-                options=[
-                    Choice(label="Stop and exit", value="accept"),
-                    Choice(label="Keep running", value="deny"),
-                ],
-            )
-        )
-        if answer != "accept":
-            app._dock().focus_input()
-            return
-        await host.stop()
-    await app._goodbye_exit()
-
-
-async def action_escape(app: Any) -> None:
-    """ESC interrupts a running turn — two-press (MiMo-style).
-
-    Idle: no-op (ESC does nothing when nothing is running). Running: first ESC
-    primes an interrupt counter (UI hint), a second ESC within the interrupt
-    window force-aborts the turn. Mirrors MiMo-Code's session_interrupt.
-    """
-    # First ESC while a turn runs primes; second within the window aborts.
-    if not _is_running(app):
-        app._last_escape = None
-        return
-    now = time.monotonic()
-    within_window = (
-        getattr(app, "_last_escape", None) is not None
-        and now - app._last_escape < app._CTRL_C_INTERRUPT_WINDOW
-    )
-    if within_window:
-        app._last_escape = None
-        await app._abort_turn()
-    else:
-        app._last_escape = now
-        app.notify("Press Esc again to interrupt")
-        await app._append_message("system", "⊘ Press Esc again to interrupt")
 
 
 async def action_copy_selection(app: Any) -> None:

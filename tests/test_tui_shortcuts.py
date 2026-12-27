@@ -142,7 +142,7 @@ async def test_f1_fallback_opens_modal_even_with_text_and_ignores_repeat(
 
 
 @pytest.mark.asyncio
-async def test_narrow_40_cols_mounts_modal_and_hides_idle_hints(
+async def test_narrow_40_cols_mounts_modal_and_keeps_idle_hints_short(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -150,7 +150,7 @@ async def test_narrow_40_cols_mounts_modal_and_hides_idle_hints(
     async with app.run_test(size=(40, 24)) as pilot:
         dock = pilot.app.query_one("#dock", DockView)
         hints = dock.query_one("#key-hints", KeyHintBar)
-        assert hints.display is False
+        assert "? Help" in str(hints.render())
 
         await pilot.press("question_mark")
         await pilot.pause()

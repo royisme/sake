@@ -431,7 +431,7 @@ def test_status_bar_context_rules_and_narrow_degradation() -> None:
     fresh = StatusBar._build_text(StatusBarData(pwd="~"), 120).plain
     assert "ctx" not in fresh and "0%" not in fresh
     assert "pwd" not in fresh and "~" not in fresh
-    assert "F1 Help" in fresh
+    assert fresh == ""
 
     known = StatusBar._build_text(
         StatusBarData(pwd="~", ctx_pct=42.4, ctx_used=48_000, token_in=1_000, cost=1.0),
@@ -448,7 +448,7 @@ def test_status_bar_context_rules_and_narrow_degradation() -> None:
     running = StatusBar._build_text(
         StatusBarData(pwd="~", turn_state="running", ctx_pct=90.0), 120
     ).plain
-    assert "Esc Esc Stop" in running
+    assert running == "ctx 90%"
 
     narrow = StatusBar._build_text(
         StatusBarData(
@@ -460,16 +460,15 @@ def test_status_bar_context_rules_and_narrow_degradation() -> None:
         30,
     )
     assert narrow.cell_len <= 30
-    assert "Auto" in narrow.plain
+    assert "feature/bra" in narrow.plain
     assert "ctx 90%" in narrow.plain
-    assert "F1 Help" not in narrow.plain
 
 
 def test_key_hint_bar_visibility_by_state() -> None:
     idle = KeyHintBar("idle")
-    assert idle.display is False
+    assert idle.display is True
     hints = idle.build_text("idle", 120)
-    assert hints.plain == ""
+    assert hints.plain == "Shift+Tab Mode  ? Shortcuts"
 
     warn = KeyHintBar("idle", context_warn=True)
     assert warn.display is True
@@ -820,16 +819,17 @@ def test_status_bar_narrow_keeps_extras_and_session_title_without_model() -> Non
             pwd="~/proj",
             branch="main",
             git_dirty=True,
-            mode_badge="COMPOSE",
             bg_jobs=2,
-            permission_mode="auto",
             ctx_pct=10.0,
         ),
         80,
     ).plain
     assert "● dirty" in row
-    assert "COMPOSE" in row
     assert "⚙ 2 bg" in row
+    hints = KeyHintBar.build_text(
+        "idle", 80, permission_mode="auto", mode_badge="COMPOSE"
+    ).plain
+    assert hints.startswith("Auto  COMPOSE  ")
 
     titled = SessionBar.build_text(
         SessionBarData(project="proj", title="Hi", model=None), 20

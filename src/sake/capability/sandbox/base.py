@@ -148,21 +148,31 @@ def platform_backends(
 
 
 async def probe_reason(
-    backend: SandboxBackend, policy: SandboxPolicy, runner: SandboxRunner
+    backend: SandboxBackend,
+    policy: SandboxPolicy,
+    runner: SandboxRunner,
+    *,
+    command: Sequence[str] | None = None,
 ) -> str | None:
-    """Run the wrapped probe; ``None`` when it passes, else why it did not."""
+    """Run the wrapped probe; ``None`` when it passes, else why it did not.
+
+    A ``command`` replaces the default probe and must already be runnable under
+    ``policy``, which is then used unchanged.
+    """
     probe_policy = policy
     updates: dict[str, object] = {}
-    if policy.allowed_exec_paths:
+    if command is None and policy.allowed_exec_paths:
         updates["allowed_exec_paths"] = (
             *policy.allowed_exec_paths,
             Path(PROBE_COMMAND),
         )
-    if policy.allow_read_paths or policy.allow_read_files:
+    if command is None and (policy.allow_read_paths or policy.allow_read_files):
         updates["allow_read_files"] = (*policy.allow_read_files, Path(PROBE_COMMAND))
     if updates:
         probe_policy = policy.model_copy(update=updates)
-    returncode, output = await runner(await backend.wrap([PROBE_COMMAND], probe_policy))
+    returncode, output = await runner(
+        await backend.wrap(command or [PROBE_COMMAND], probe_policy)
+    )
     if returncode == 0:
         return None
     denial = await backend.diagnose(output, returncode=returncode, policy=policy)

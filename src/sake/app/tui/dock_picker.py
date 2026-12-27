@@ -70,10 +70,9 @@ class DockPicker(Vertical):
         height: auto;
         max-height: 14;
         min-height: 1;
-        padding: 0 1;
-        margin-bottom: 0;
-        background: $boost;
-        border: tall $primary 40%;
+        padding: 0 2;
+        background: transparent;
+        border: none;
     }
     DockPicker Static#picker-prompt {
         color: $text-muted;
@@ -88,7 +87,8 @@ class DockPicker(Vertical):
         height: 1;
         margin-top: 0;
         border: none;
-        background: $boost;
+        padding: 0;
+        background: transparent;
         color: $text;
     }
     DockPicker Input#picker-filter-input.visible {
@@ -97,13 +97,13 @@ class DockPicker(Vertical):
     DockPicker OptionList#picker-options {
         height: auto;
         max-height: 12;
-        background: $boost;
+        background: transparent;
         border: none;
         padding: 0;
     }
     DockPicker OptionList#picker-options > .option-list--option-highlighted {
-        background: $accent 30%;
-        color: $text;
+        background: $boost;
+        color: $secondary;
         text-style: bold;
     }
     DockPicker Input#picker-custom-input {
@@ -111,7 +111,8 @@ class DockPicker(Vertical):
         height: 1;
         margin-top: 0;
         border: none;
-        background: $boost;
+        padding: 0;
+        background: transparent;
         color: $text;
     }
     DockPicker Input#picker-custom-input.visible {
