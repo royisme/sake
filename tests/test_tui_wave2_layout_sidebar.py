@@ -476,7 +476,7 @@ def test_key_hint_bar_visibility_by_state() -> None:
 
     running = KeyHintBar("running")
     assert running.display is True
-    assert "Esc Esc Stop" in running.build_text("running", 120).plain
+    assert "Esc Stop" in running.build_text("running", 120).plain
 
     suggestion_bar = KeyHintBar("idle")
     suggestion_bar.set_suggestion(True)

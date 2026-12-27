@@ -6,6 +6,12 @@ import os
 import sys
 from typing import TYPE_CHECKING, Any
 
+from sake.app.tui.terminal_keys import (
+    ENABLE_MODIFIED_KEYS,
+    RESET_MODIFIED_KEYS,
+    install_key_sequences,
+)
+
 if TYPE_CHECKING:
     from textual.driver import Driver
 
@@ -24,6 +30,15 @@ if sys.platform != "win32":
         the desktop width. Disabling mode 2048 and preferring ``os.get_terminal_size``
         keeps resize events live everywhere.
         """
+
+        def start_application_mode(self) -> None:
+            super().start_application_mode()
+            self.write(ENABLE_MODIFIED_KEYS)
+            self.flush()
+
+        def stop_application_mode(self) -> None:
+            self.write(RESET_MODIFIED_KEYS)
+            super().stop_application_mode()
 
         def _query_in_band_window_resize(self) -> None:
             return None
@@ -69,6 +84,7 @@ else:  # pragma: no cover - Windows fallback
 
 def resolve_tui_driver(default_driver: type[Driver]) -> type[Driver]:
     """Swap Textual's default ``LinuxDriver`` for :class:`SakeLinuxDriver`."""
+    install_key_sequences()
     if sys.platform != "win32" and default_driver is LinuxDriver:
         return SakeLinuxDriver
     return default_driver

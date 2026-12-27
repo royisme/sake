@@ -17,13 +17,13 @@ from sake.app.tui.theme import SakeTheme, get_theme, theme_for_app
 from sake.app.tui.voice_state import VoicePhase, VoiceState
 
 SHORTCUTS_HELP = (
-    "Enter Send/Steer · Ctrl+Q/Alt+Enter Queue · ↑ Recall queued/history · "
-    "Ctrl+R Search history · Shift+Enter/Ctrl+J Newline · ! Shell command · "
+    "Enter Send/Steer · Ctrl+Q Queue · ↑ Recall queued/history · "
+    "Ctrl+R Search history · Shift+Enter/Alt+Enter/Ctrl+J Newline · ! Shell command · "
     "Ctrl+T Focus blocks · ↑/↓ Select block · Enter Toggle block · "
-    "Ctrl+O Reasoning/output · Ctrl+B Background · Esc Esc Interrupt · "
+    "Ctrl+O Reasoning/output · Ctrl+B Background · Esc Interrupt · "
     "Alt+R Retry · Alt+F Fix · Shift+Tab Cycle mode · F2 Workspace · "
     "F6 Switch pane · ? / F1 Help · "
-    "Ctrl+P Switch model · Ctrl+D Quit · / Commands"
+    "Alt+P Switch model · Ctrl+D Quit · / Commands"
 )
 
 
@@ -63,7 +63,7 @@ def hints_for_state(
         return [KeyHint("Shift+Tab", "Mode")], help_hint
     if state == "thinking":
         left = [
-            KeyHint("Esc Esc", "Stop"),
+            KeyHint("Esc", "Stop"),
             KeyHint("Enter", "Steer"),
             KeyHint("Ctrl+Q", "Queue"),
             KeyHint("Ctrl+O", "Details"),
@@ -73,7 +73,7 @@ def hints_for_state(
         return left, None
     if state == "running":
         left = [
-            KeyHint("Esc Esc", "Stop"),
+            KeyHint("Esc", "Stop"),
             KeyHint("Enter", "Steer"),
             KeyHint("Ctrl+Q", "Queue"),
             KeyHint("Ctrl+B", "Background"),

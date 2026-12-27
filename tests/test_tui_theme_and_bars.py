@@ -353,7 +353,7 @@ def test_hints_context_warn_overrides_idle_and_done() -> None:
 def test_hints_thinking_and_running() -> None:
     assert hints_for_state("thinking") == (
         [
-            KeyHint("Esc Esc", "Stop"),
+            KeyHint("Esc", "Stop"),
             KeyHint("Enter", "Steer"),
             KeyHint("Ctrl+Q", "Queue"),
             KeyHint("Ctrl+O", "Details"),
@@ -361,12 +361,12 @@ def test_hints_thinking_and_running() -> None:
         None,
     )
     assert hints_for_state("thinking", narrow=True) == (
-        [KeyHint("Esc Esc", "Stop")],
+        [KeyHint("Esc", "Stop")],
         KeyHint("?", "Help"),
     )
     assert hints_for_state("running") == (
         [
-            KeyHint("Esc Esc", "Stop"),
+            KeyHint("Esc", "Stop"),
             KeyHint("Enter", "Steer"),
             KeyHint("Ctrl+Q", "Queue"),
             KeyHint("Ctrl+B", "Background"),
@@ -375,7 +375,7 @@ def test_hints_thinking_and_running() -> None:
         None,
     )
     assert hints_for_state("running", narrow=True) == (
-        [KeyHint("Esc Esc", "Stop")],
+        [KeyHint("Esc", "Stop")],
         KeyHint("?", "Help"),
     )
 
@@ -424,7 +424,7 @@ def test_key_hint_bar_narrow_drops_trailing_hints() -> None:
 def test_key_hint_bar_overflow_drops_items() -> None:
     text = KeyHintBar.build_text("running", 20)
     assert text.cell_len <= 20
-    assert "Esc Esc Stop" in text.plain
+    assert "Esc Stop" in text.plain
 
 
 def test_key_hint_bar_context_warn_text() -> None:

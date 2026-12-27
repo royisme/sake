@@ -1,6 +1,7 @@
 """Small display widgets for the TUI: transcript messages, composer, footer."""
 
 import asyncio
+import contextlib
 from collections.abc import Callable
 from inspect import isawaitable
 from pathlib import Path
@@ -24,6 +25,7 @@ from sake.app.tui.composer_edit import (
     paste_text,
     replace_dictation,
 )
+from sake.app.tui.edit_keys import HISTORY_KEYS, EditKeys, handle_history_key
 from sake.app.tui.file_complete import handle_file_mention_key
 from sake.app.tui.input_history import InputHistory
 from sake.app.tui.paste_store import PasteStore
@@ -61,11 +63,24 @@ class Composer(TextArea):
         self._input_history = InputHistory()
         self.pastes = PasteStore()
         self.shell_mode = False
+        self._edit_keys = EditKeys(self)
 
     @property
     def input_history_browsing(self) -> bool:
         """Whether the composer is currently recalling tape input history."""
         return self._input_history.browsing
+
+    @property
+    def input_history(self) -> InputHistory:
+        """Browse state for Up and Down."""
+        return self._input_history
+
+    def show_notice(self, text: str) -> None:
+        """Show a short-lived message in the footer below the input."""
+        from sake.app.tui.key_hints import KeyHintBar
+
+        with contextlib.suppress(NoMatches):
+            self.app.query_one(KeyHintBar).show_notice(text)
 
     def reset_input_history(self) -> None:
         """Exit input history browsing and discard any cached snapshot."""
@@ -92,7 +107,7 @@ class Composer(TextArea):
     def load_prompt(self, text: str) -> None:
         """Replace the draft with an earlier prompt, ready to edit."""
         self.reset_input_history()
-        self._apply_history_text(text)
+        self.apply_history_text(text)
 
     def clear_draft(self) -> None:
         """Empty the composer, keeping the draft one Up press away."""
@@ -119,7 +134,8 @@ class Composer(TextArea):
         """Swap dictated text unless the user already edited that range."""
         return replace_dictation(self, start, end, expected, text)
 
-    def _apply_history_text(self, text: str) -> None:
+    def apply_history_text(self, text: str) -> None:
+        """Show a recalled entry, entering shell mode for a ``!`` command."""
         is_shell = text.startswith(SHELL_PREFIXES)
         if is_shell:
             text = text[1:].lstrip()
@@ -215,7 +231,7 @@ class Composer(TextArea):
             self.files = files
 
     class PopAttachmentRequested(Message):
-        """Posted when Backspace/Ctrl+Backspace should remove the last attachment."""
+        """Posted when Backspace should remove the last attachment."""
 
     class SuggestionToggled(Message):
         """Posted when ghost-suggestion presence flips between empty and active."""
@@ -287,6 +303,12 @@ class Composer(TextArea):
         return True
 
     async def _on_key(self, event: events.Key) -> None:
+        if (arrow := HISTORY_KEYS.get(event.key)) is not None:
+            event.prevent_default()
+            event.stop()
+            # ``press`` semantics: the arrow's own bindings run when unhandled.
+            self.app.simulate_key(arrow)
+            return
         try:
             ac = self.app.query_one(SlashAutocomplete)
         except NoMatches:
@@ -337,20 +359,9 @@ class Composer(TextArea):
                 pass
             self.post_message(self.RecallPendingRequested(rev, mode, rt))
             return
-        if event.key in ("up", "down") and self.selection.is_empty:
-            loc, runtime = self.cursor_location, getattr(self.app, "runtime", None)
-            if event.key == "up" and self.navigator.is_first_wrapped_line(loc):
-                if (item := self._input_history.older(runtime, self.text)) is not None:
-                    self._apply_history_text(item)
-                event.prevent_default()
-                event.stop()
-                return
-            if (
-                event.key == "down"
-                and self.navigator.is_last_wrapped_line(loc)
-                and (item := self._input_history.newer(runtime, self.text)) is not None
-            ):
-                self._apply_history_text(item)
+        if event.key in ("up", "down"):
+            runtime = getattr(self.app, "runtime", None)
+            if await handle_history_key(self, event.key, runtime):
                 event.prevent_default()
                 event.stop()
                 return
@@ -385,12 +396,6 @@ class Composer(TextArea):
                 # Retain task reference so it is not GC'd mid-run (RUF006).
                 self._pending_escape = asyncio.create_task(controller.action_escape())
             return
-        if event.key == "alt+enter":
-            event.prevent_default()
-            event.stop()
-            if ac is None or not ac.display:
-                self.post_message(self.Submitted(self.text, busy_mode="follow_up"))
-            return
         if event.key == "enter":
             event.prevent_default()
             event.stop()
@@ -401,25 +406,27 @@ class Composer(TextArea):
         if event.key == "ctrl+d":
             event.prevent_default()
             event.stop()
+            if self.text:
+                if not self.cursor_at_end_of_text:
+                    self.action_delete_right()
+                return
             controller = getattr(self.app, "controller", None)
             if controller is not None:
                 self._pending_ctrl_d = asyncio.create_task(controller.action_ctrl_d())
             return
         simple_keys: dict[str, Callable[[], Any]] = {
-            "ctrl+j": lambda: self.insert("\n"),
-            "shift+enter": lambda: self.insert("\n"),
             "ctrl+r": lambda: self._schedule_controller_call(self._search_history),
             "ctrl+v": lambda: self.post_message(
                 self.PasteClipboardRequested(image_only=False)
             ),
-            "ctrl+backspace": lambda: self.post_message(self.PopAttachmentRequested()),
         }
         if (handler := simple_keys.get(event.key)) is not None:
             event.prevent_default()
             event.stop()
             handler()
             return
-        if event.key == "backspace" and not self.text and self._has_attachments():
+        erase = event.key in ("backspace", "ctrl+backspace")
+        if erase and not self.text and self._has_attachments():
             event.prevent_default()
             event.stop()
             self.post_message(self.PopAttachmentRequested())
@@ -427,6 +434,8 @@ class Composer(TextArea):
         if event.key == "backspace" and delete_paste_token(self):
             event.prevent_default()
             event.stop()
+            return
+        if self._edit_keys.handle(event):
             return
         await super()._on_key(event)
 
