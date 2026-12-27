@@ -4,7 +4,8 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
-- Add voice input: `/voice setup` connects a speech service (OpenAI, Groq, Qwen, a local server, or a local command), `Ctrl+G` records, and a second model pass cleans up the transcript in the prompt before you send it.
+- Add voice input: `/voice setup` connects a speech service (OpenAI, Groq, Qwen, Cohere, a local server, or a local command), `Ctrl+G` records, and a second model pass cleans up the transcript in the prompt before you send it.
+- Add `/voice mode`: `clean` tidies the transcript, and `article` writes an article from it on the main model. `/voice prompt` edits the prompt of either mode.
 - Add `register_speech_service` to the extension API so a plugin can supply another speech service.
 - Add `/config` to browse, change, and reset settings, showing whether each value is a default, global, or from the project.
 - Write `settings.json` atomically so an interrupted save cannot corrupt it.

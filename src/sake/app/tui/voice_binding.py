@@ -8,10 +8,12 @@ from typing import TYPE_CHECKING, Any
 from textual.binding import Binding
 
 from sake import config
+from sake.app.tui.composer_edit import append_dictation
 from sake.app.tui.views import DockView
 from sake.app.voice.controller import VoiceController, VoiceSetup
+from sake.app.voice.prompt_store import load_prompt, prompt_path, save_prompt
 from sake.app.voice.types import SpeechServiceFactory, VoiceError, VoicePhase
-from sake.voice_config import DEFAULT_VOICE_KEY, VoicePrefs
+from sake.voice_config import DEFAULT_VOICE_KEY, RevisionMode, VoicePrefs
 
 if TYPE_CHECKING:
     from sake.app.tui.app import SakeApp
@@ -64,7 +66,8 @@ class DockVoiceSink:
             self._app.notify(message, severity="warning", markup=False)
             phase, message = "idle", ""
         elif phase == "recording":
-            message = f"{_key_label(self._app)} Finish · Esc Cancel"
+            hint = f"{_key_label(self._app)} Finish · Esc Cancel"
+            message = f"{message} · {hint}" if message else hint
         elif phase != "idle":
             message = "Esc Cancel"
         self._dock.set_voice_state(phase, level=level, elapsed=elapsed, message=message)
@@ -75,6 +78,9 @@ class DockVoiceSink:
     def replace(self, handle: Any, expected: str, text: str) -> bool:
         start, end = handle
         return self._dock.composer.replace_dictation(start, end, expected, text)
+
+    def append(self, text: str) -> None:
+        append_dictation(self._dock.composer, text)
 
 
 def _voice_key(app: SakeApp) -> str:
@@ -139,6 +145,23 @@ async def open_setup(app: SakeApp) -> None:
     except VoiceError as exc:
         message = f"Saved {name}, but recording will not work yet. {exc}"
     app.notify(message, markup=False)
+
+
+def edit_prompt(app: SakeApp, mode: RevisionMode) -> None:
+    """Open the instructions for ``mode`` in ``$EDITOR`` and save the result."""
+    from sake.app.tui.command_flow import edit_externally
+
+    before = load_prompt(mode)
+    try:
+        text = edit_externally(app, before)
+        if text is None or text.strip() == before:
+            app.notify("The prompt is unchanged.")
+        elif save_prompt(mode, text):
+            app.notify(f"Saved to {prompt_path(mode)}", markup=False)
+        else:
+            app.notify(f"The {mode} prompt is back to the default.")
+    except (OSError, UnicodeError) as exc:
+        app.notify(f"Could not edit the prompt: {exc}", severity="error", markup=False)
 
 
 def retry(app: SakeApp) -> None:

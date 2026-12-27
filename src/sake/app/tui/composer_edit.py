@@ -110,6 +110,15 @@ def replace_dictation(
     return True
 
 
+def append_dictation(composer: Composer, text: str) -> None:
+    """Add ``text`` as a paragraph after the draft, as its own undo step."""
+    end = composer.document.end
+    composer.history.checkpoint()
+    lead = "\n\n" if composer.text.strip() else ""
+    composer.replace(f"{lead}{text}", end, end, maintain_selection_offset=True)
+    composer.history.checkpoint()
+
+
 def has_open_overlay(composer: Composer) -> bool:
     """Whether a modal, picker, or prompt is open over the composer."""
     try:
@@ -135,6 +144,7 @@ def has_open_overlay(composer: Composer) -> bool:
 __all__ = [
     "SHELL_PREFIXES",
     "Location",
+    "append_dictation",
     "delete_paste_token",
     "has_open_overlay",
     "insert_dictation",
