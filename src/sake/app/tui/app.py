@@ -376,7 +376,10 @@ class SakeApp(SelectionCopy, CrashGuard):
         return self.voice.cancel()
 
     async def action_ctrl_c(self) -> None:
-        if self.cancel_voice() or self.copy_selection():
+        if self.cancel_voice():
+            return
+        if self.copy_selection():
+            self._last_ctrl_c = None  # its "press again to exit" hint is gone
             return
         if self.controller is not None:
             await self.controller.action_ctrl_c()

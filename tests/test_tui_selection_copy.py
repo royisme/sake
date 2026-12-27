@@ -101,10 +101,12 @@ async def test_setting_off_leaves_ctrl_c(app: SakeApp, copied: list[str]) -> Non
         view = await _show(pilot, MessageView("some text"))
         await _drag(pilot, view, 0, 3)
         assert copied == []
+        app._last_ctrl_c = 1.0
         await pilot.press("ctrl+c")
         await pilot.pause()
         assert copied == ["some"]
         assert composer.text == "keep me"
+        assert app._last_ctrl_c is None
         await pilot.press("ctrl+c")
         assert composer.text == ""
 

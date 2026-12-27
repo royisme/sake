@@ -65,7 +65,12 @@ class SelectionCopy(App[None]):
             self._copy_lock = asyncio.Lock()
         # One at a time, so the latest selection is what stays on the clipboard.
         async with self._copy_lock:
-            return await deliver_text(text, super().copy_to_clipboard)
+            return await deliver_text(text, self._write_osc52)
+
+    def _write_osc52(self, text: str) -> None:
+        latest = self._clipboard
+        super().copy_to_clipboard(text)
+        self._clipboard = latest  # a newer copy may already be waiting
 
     async def _copy(self, text: str) -> None:
         self._report(_message(text, await self.deliver_copy(text)))
