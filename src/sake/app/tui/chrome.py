@@ -311,6 +311,10 @@ def _welcome_accent(app: Any) -> str:
     return theme_for_app(app).get("agent_identity") or "cyan"
 
 
+def _is_dark(app: Any) -> bool:
+    return theme_for_app(app).mode == "dark"
+
+
 def _is_narrow(app: Any, width: int | None = None) -> bool:
     if width is None:
         root = getattr(app, "app", app)
@@ -344,7 +348,11 @@ def play_welcome(
     root._welcome_mode = mode
     resolved_w, resolved_h = _viewport_dims(app, width, height)
     seq = welcome_sequence(
-        mode, accent=_welcome_accent(app), width=resolved_w, height=resolved_h
+        mode,
+        accent=_welcome_accent(app),
+        width=resolved_w,
+        height=resolved_h,
+        dark=_is_dark(app),
     )
     box = app.query_one("#welcome", WelcomeBox)
     if len(seq.frames) <= 1:
@@ -370,6 +378,7 @@ def show_welcome_banner(
         accent=_welcome_accent(app),
         width=resolved_w,
         height=resolved_h,
+        dark=_is_dark(app),
     )
     app.query_one("#welcome", WelcomeBox).update(styled)
 

@@ -6,7 +6,20 @@ can assert exact output. Returns plain strings; widgets apply Rich styling.
 
 from sake.app.tui.motion.types import MotionKind
 
-GLYPH_CYCLE = ("✢", "✣", "✤", "✥")
+# One row of liquid seen side-on: each cell trails its neighbor by a third of a
+# period, so the crest travels left to right.
+_WAVE_LEVELS = "▁▂▃▅▆▇▆▅▃▂"
+_WAVE_CELLS = 3
+WAVE_CYCLE = tuple(
+    "".join(
+        _WAVE_LEVELS[(frame - cell * 3) % len(_WAVE_LEVELS)]
+        for cell in range(_WAVE_CELLS)
+    )
+    for frame in range(len(_WAVE_LEVELS))
+)
+# Kinds that wait on the person, not the agent, hold still.
+_STILL_KINDS: frozenset[MotionKind] = frozenset({"approval", "idle"})
+_STILL_GLYPH = "▃▃▃"
 
 _PRIMARY: dict[MotionKind, str] = {
     "idle": "Ready",
@@ -55,9 +68,11 @@ class SakeMotionCopy:
             return f"Running {count} shell commands…"
         return _PRIMARY.get(kind, "")
 
-    def glyph(self, frame_index: int = 0) -> str:
-        """Animated spinner glyph rotated by frame index."""
-        return GLYPH_CYCLE[frame_index % len(GLYPH_CYCLE)]
+    def wave(self, kind: MotionKind, frame_index: int = 0) -> str:
+        """Travelling three-cell wave; level when ``kind`` awaits the person."""
+        if kind in _STILL_KINDS:
+            return _STILL_GLYPH
+        return WAVE_CYCLE[frame_index % len(WAVE_CYCLE)]
 
 
-__all__ = ["GLYPH_CYCLE", "SakeMotionCopy"]
+__all__ = ["WAVE_CYCLE", "SakeMotionCopy"]

@@ -63,6 +63,6 @@ def test_format_changelog_view_supports_on_demand_display() -> None:
 def test_pixel_sake_constants_and_version_present() -> None:
     from sake.app.tui.motion.pixel_sake import OPEN_FRAMES, POUR_FRAMES
 
-    assert OPEN_FRAMES == 22
-    assert POUR_FRAMES == 12
+    assert OPEN_FRAMES == 36
+    assert POUR_FRAMES == 32
     assert isinstance(welcome.app_version(), str) and welcome.app_version()

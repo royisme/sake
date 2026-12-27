@@ -81,8 +81,10 @@ class _SpinnerApp(App[None]):
 
 
 @pytest.mark.asyncio
-async def test_spinner_animates_over_time() -> None:
+async def test_spinner_animates_over_time(monkeypatch: pytest.MonkeyPatch) -> None:
     """R3: rendered text changes between ticks."""
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("SAKE_NO_MOTION", raising=False)
     app = _SpinnerApp()
     async with app.run_test() as pilot:
         spinner = pilot.app.query_one("#spinner", ActionSpinner)

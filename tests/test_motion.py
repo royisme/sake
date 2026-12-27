@@ -166,6 +166,47 @@ def test_welcome_sequence_degrades_for_no_motion_and_tiny_viewports(
     assert "乾杯 · cheers" in dumb_pour.frames[0].plain
 
 
+@pytest.mark.parametrize("mode", ["open", "pour"])
+def test_pixel_sequences_settle_without_loose_droplets(mode: Any) -> None:
+    from sake.app.tui.motion.pixel_sake import OPEN_FRAMES, POUR_FRAMES, render_grid
+
+    total = OPEN_FRAMES if mode == "open" else POUR_FRAMES
+    final = render_grid(mode, total - 1, total)
+    bottle_cols, cup_cols = range(12, 22), range(34, 46)
+    for row in final:
+        for x, color in enumerate(row):
+            assert not color or x in bottle_cols or x in cup_cols
+    assert all(render_grid(mode, i, total) != final for i in range(total // 2))
+
+
+def test_pour_fills_the_cup_monotonically() -> None:
+    from sake.app.tui.motion.pixel_sake import POUR_FRAMES, render_grid
+
+    empty = [
+        sum(row[34:46].count(7) for row in render_grid("pour", i, POUR_FRAMES)[23:30])
+        for i in range(POUR_FRAMES)
+    ]
+    # The stream crosses the cup mid-pour, so compare resting points only.
+    assert empty[0] > empty[POUR_FRAMES // 2] > empty[-1]
+
+
+def test_light_palette_changes_ink_but_not_shape() -> None:
+    from sake.app.tui.motion.welcome import settled_welcome
+
+    dark, light = settled_welcome("pour"), settled_welcome("pour", dark=False)
+    assert dark.plain == light.plain
+    assert dark.spans != light.spans
+
+
+def test_wave_travels_but_rests_while_awaiting_the_person() -> None:
+    copy = SakeMotionCopy()
+    frames = [copy.wave("model_wait", i) for i in range(10)]
+    assert len(set(frames)) > 5
+    assert {cell_len(f) for f in frames} == {3}
+    assert copy.wave("model_wait", 10) == frames[0]
+    assert len({copy.wave("approval", i) for i in range(10)}) == 1
+
+
 # --------------------------------------------------------------------------- #
 # WaitLine rendering (mounted — needs theme variables / app console)
 # --------------------------------------------------------------------------- #
@@ -196,6 +237,28 @@ async def test_wait_line_includes_elapsed_interrupt_hint_and_omits_missing_token
         assert "s)" in text
         assert "Heating the kettle" not in text
         assert "tokens" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("still", [False, True])
+async def test_wait_line_motion_honors_no_motion(
+    monkeypatch: pytest.MonkeyPatch, still: bool
+) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("SAKE_NO_MOTION", "1" if still else "")
+    app = _WaitApp(WaitLineData(primary="Thinking…", kind="model_wait"))
+    async with app.run_test() as pilot:
+        wait = pilot.app.query_one("#wait", WaitLine)
+        waves: set[str] = set()
+        sheens: set[str] = set()
+        for _ in range(4):
+            wait._tick()
+            assert wait._last_text is not None
+            waves.add(wait._last_text.plain[:3])
+            sheens.add(str(wait._last_text.spans))
+        assert (len(waves) == 1) is still
+        assert (len(sheens) == 1) is still
 
 
 @pytest.mark.asyncio

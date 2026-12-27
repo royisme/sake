@@ -13,7 +13,27 @@ from textual.timer import Timer
 from textual.widgets import Static
 
 from sake.app.tui.motion.copy import SakeMotionCopy
+from sake.app.tui.motion.prefs import motion_disabled
 from sake.app.tui.motion.types import FrameSequence, MotionKind, WaitLineData
+from sake.app.tui.theme import theme_for_app
+
+_TICK_S = 0.12
+_STILL_TICK_S = 1.0
+# Blank cells between sheen passes, so the line rests before the next sweep.
+_SHEEN_GAP = 10
+
+
+def _append_sheen(
+    line: Text, label: str, frame_index: int, tiers: tuple[str, str, str]
+) -> None:
+    """Append ``label`` with a highlight ``(base, near, peak)`` sweeping across it."""
+    base, near, peak = tiers
+    center = frame_index % (len(label) + _SHEEN_GAP)
+    for index, char in enumerate(label):
+        distance = abs(index - center)
+        line.append(
+            char, style=peak if distance == 0 else near if distance <= 2 else base
+        )
 
 
 class AnimatedStatic(Static):
@@ -101,12 +121,16 @@ class WaitLine(Static):
         self._frame_idx = 0
         self._timer: Timer | None = None
         self._done = False
+        self._still = False
         self._last_text: Text | None = None
 
     def on_mount(self) -> None:
         self._start = time.monotonic()
+        self._still = motion_disabled()
         self._render_active()
-        self._timer = self.set_interval(0.12, self._tick)
+        self._timer = self.set_interval(
+            _STILL_TICK_S if self._still else _TICK_S, self._tick
+        )
 
     def update_data(self, data: WaitLineData) -> None:
         """Swap the waiting state (e.g. live token counts); re-render if active."""
@@ -117,7 +141,8 @@ class WaitLine(Static):
     def _tick(self) -> None:
         if self._done:
             return
-        self._frame_idx += 1
+        if not self._still:
+            self._frame_idx += 1
         self._render_active()
 
     def _elapsed(self) -> int:
@@ -132,7 +157,7 @@ class WaitLine(Static):
 
     def _build_wait_text(self, data: WaitLineData) -> Text:
         c = self._colors()
-        glyph = self._copy.glyph(self._frame_idx)
+        glyph = self._copy.wave(data.kind, self._frame_idx)
         status = data.primary or self._copy.primary(data.kind)
 
         metrics = [f"{data.elapsed_s}s"]
@@ -143,7 +168,16 @@ class WaitLine(Static):
         meta = " · ".join(metrics)
 
         line = Text(f"{glyph} ", style=c["glyph"])
-        line.append(status, style=c["primary"])
+        theme = theme_for_app(self.app)
+        if self._still or theme.no_color or data.kind == "approval":
+            line.append(status, style=c["primary"])
+        else:
+            tiers = (
+                theme.get("fg2"),
+                theme.get("fg"),
+                theme.style("yellow", bold=True),
+            )
+            _append_sheen(line, status, self._frame_idx, tiers)
         line.append(f"  ({meta})", style=c["metrics"])
         return line
 
