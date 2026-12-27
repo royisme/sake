@@ -375,9 +375,6 @@ class SessionController:
     async def action_escape(self) -> None:
         await gestures.action_escape(self)
 
-    async def action_copy_selection(self) -> None:
-        await turns.action_copy_selection(self)
-
     async def _abort_turn(self) -> None:
         await turns.abort_turn(self)
 

@@ -73,6 +73,14 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("codemode", "Code Mode", "off", ("off", "on", "only")),
     Setting("context_mode", "Context Mode", "off", _ON_OFF),
     Setting(
+        "copy_on_select",
+        "Copy text when you select it",
+        "on",
+        _ON_OFF,
+        "now",
+        global_only=True,
+    ),
+    Setting(
         "theme", "Color theme (/theme previews it)", "sake default", global_only=True
     ),
 )

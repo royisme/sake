@@ -10,6 +10,7 @@ from rich.text import Text
 from textual.timer import Timer
 from textual.widgets import Static
 
+from sake.app.tui.selection_copy import has_selection
 from sake.app.tui.tool_views.formatters import extract_duration_s
 
 if TYPE_CHECKING:
@@ -130,7 +131,8 @@ class ToolCallView(Static):
 
     def on_click(self) -> None:
         """Toggle folded/expanded view when clicked with the mouse."""
-        self.toggle_expand()
+        if not has_selection(self):
+            self.toggle_expand()
 
     def toggle_expand(self) -> None:
         """Flip fold state and re-render."""

@@ -15,6 +15,7 @@ from sake.app.tui.diff_format import (
     FULL_DIFF_LINES,
     format_diff_lines,
 )
+from sake.app.tui.selection_copy import has_selection
 from sake.app.tui.statusbar_format import format_tokens
 from sake.app.tui.step_format import (
     format_activity_header,
@@ -241,7 +242,8 @@ class ThinkingBlock(_BaseView):
         self._refresh()
 
     def on_click(self, event: events.Click | None = None) -> None:
-        self.toggle_expand()
+        if not has_selection(self):
+            self.toggle_expand()
 
     def _lines(self, theme: SakeTheme, *, indent: str, leading: bool = True) -> Text:
         style = theme.style("muted", italic=True)
@@ -341,7 +343,8 @@ class ActivityGroupView(_BaseView):
         self._refresh()
 
     def on_click(self, event: events.Click | None = None) -> None:
-        self.toggle_expand()
+        if not has_selection(self):
+            self.toggle_expand()
 
     def _build(self, theme: SakeTheme, width: int) -> Text:
         return self.build_text(

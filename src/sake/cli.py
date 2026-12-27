@@ -103,9 +103,8 @@ def root(
         )
         return
     # ponytail: keep Textual's default mouse=True so click-to-focus and
-    # scroll wheel work normally. Copy is still available via the
-    # `ctrl+shift+c` binding in app.py (uses Textual's get_selected_text +
-    # OSC52 clipboard — works in any modern terminal without drag-select).
+    # scroll wheel work normally. The terminal's own drag-select is off while
+    # the app has the mouse, so selection_copy.py copies what is selected.
     from sake.app.tui import SakeApp
 
     SakeApp(

@@ -456,6 +456,12 @@ class Composer(TextArea):
         # Textual dispatches _on_paste along the MRO; returning without
         # prevent_default() lets TextArea._on_paste insert plain text once.
 
+    def on_mouse_up(self, _event: events.MouseUp) -> None:
+        # Captured only when the drag began here, not when it merely ended here.
+        copy = getattr(self.app, "copy_dragged", None)
+        if self.app.mouse_captured is self and copy is not None:
+            copy(self)
+
     def on_text_area_changed(self, _event: TextArea.Changed) -> None:
         if not self.shell_mode and self.text.startswith(SHELL_PREFIXES):
             row, column = self.cursor_location

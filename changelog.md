@@ -4,6 +4,9 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+- Copy text in the TUI as soon as you select it, with a confirmation in the footer. `Ctrl+C` copies while text is selected instead of interrupting or clearing the draft. Turn copy on select off with `/config set copy_on_select off`.
+- Fix copying in terminals that ignore OSC 52, such as macOS Terminal, and copy to your own machine over SSH, including the code block `Copy` button.
+- Fix tool output and reasoning folding or unfolding when you drag to select text in them.
 - Run the test suite in GitHub Actions on Python 3.11 to 3.14.
 - Run the test suite in parallel by default and measure coverage in GitHub Actions only.
 - Fix messages appearing twice when the TUI replays a session while another replay is still running.
