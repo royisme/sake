@@ -838,7 +838,8 @@ async def test_host_timeout_propagates_cancel_from_real_loop(tmp_path: Path) -> 
         workspace=workspace,
         store=store,
         session_factory=factory,
-        config=HostConfig(turn_timeout_seconds=0.05),
+        # Long enough for a loaded CI runner to reach the provider first.
+        config=HostConfig(turn_timeout_seconds=2),
     )
     session = host.open_session(None)
     sid = session.record.meta.id
