@@ -4,6 +4,10 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+- Add voice input: `/voice setup` connects a speech service (OpenAI, Groq, Qwen, a local server, or a local command), `Ctrl+G` records, and a second model pass cleans up the transcript in the prompt before you send it.
+- Add `register_speech_service` to the extension API so a plugin can supply another speech service.
+- Add `/config` to browse, change, and reset settings, showing whether each value is a default, global, or from the project.
+- Write `settings.json` atomically so an interrupted save cannot corrupt it.
 - Redesign the TUI input box: thin rules above and below instead of a frame, one footer line for mode, key hints, branch and context, and toasts at the top right so they no longer cover the draft. Messages such as "Press Esc again" now appear in the footer.
 - Add input box keys: `Shift+Enter` and `\` + `Enter` for a newline, `Esc Esc` to clear a draft that `Up` brings back, and `Ctrl+R` to search prompts from this and earlier sessions. Pastes of 6 or more lines collapse to `[Pasted text #1 +29 lines]` and are sent in full.
 - Add `!` shell mode to the TUI. The command runs through the `bash` tool without an approval prompt, and its output is added to the context without starting a model turn.

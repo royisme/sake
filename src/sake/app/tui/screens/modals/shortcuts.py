@@ -26,6 +26,7 @@ SHORTCUT_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("Ctrl+R", "Search history"),
             ("Tab", "Complete / accept"),
             ("Ctrl+V", "Paste image"),
+            ("Ctrl+G", "Voice input"),
             ("Ctrl+C / Esc Esc", "Clear draft (↑ restores)"),
         ),
     ),

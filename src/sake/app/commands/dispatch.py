@@ -358,6 +358,22 @@ COMMANDS: dict[str, CommandEntry] = {
         group="advanced",
         subcommands=("off", "on", "stats", "purge"),
     ),
+    "config": CommandEntry(
+        "/config [list | get <key> | set [--project] <key> <value> "
+        "| unset [--project] <key>]",
+        "_cmd_config",
+        "Show and change settings",
+        group="core",
+        subcommands=("list", "get", "set", "unset"),
+    ),
+    "voice": CommandEntry(
+        "/voice [setup | use <name> | remove <name> | on | off | retry | status]",
+        "_cmd_voice",
+        "Set up and control voice input",
+        group="core",
+        tui_only=True,
+        subcommands=("setup", "use", "remove", "on", "off", "retry", "status"),
+    ),
     "help": CommandEntry(
         "/help [all | <command>]",
         "_cmd_help",
