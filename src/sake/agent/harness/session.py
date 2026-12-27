@@ -209,7 +209,7 @@ class AgentSession:
         return _provider_options.provider_request_kwargs(self)
 
     def set_reasoning(self, level: ReasoningLevel | None) -> None:
-        """Set the runtime reasoning override (``/reasoning``). Applies next run."""
+        """Set the runtime reasoning override (``/effort``). Applies next run."""
         _provider_options.set_reasoning(self, level)
 
     def _compaction_ladder(self) -> list[tuple[str, Callable[[], Awaitable[bool]]]]:

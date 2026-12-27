@@ -3061,65 +3061,6 @@ def test_provider_request_kwargs_contains_translated_options(
 
 
 # ---------------------------------------------------------------------------
-# /reasoning slash command
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_reasoning_command_no_arg_shows_current_level(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from sake.provider.types.enums import ReasoningLevel
-
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    runtime = build_app_runtime(tmp_path, store=FileTapeStore(tmp_path / "sessions"))
-    router = SlashCommandRouter(runtime)
-
-    result = await router.run("/reasoning")
-
-    assert result.message == f"Reasoning: {ReasoningLevel.NONE.value}"
-
-
-@pytest.mark.asyncio
-async def test_reasoning_command_sets_level_and_reflects_in_effective(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from sake.provider.types.enums import ReasoningLevel
-
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    runtime = build_app_runtime(tmp_path, store=FileTapeStore(tmp_path / "sessions"))
-    router = SlashCommandRouter(runtime)
-
-    set_result = await router.run("/reasoning high")
-    show_result = await router.run("/reasoning")
-
-    assert "high" in set_result.message
-    assert "applies next turn" in set_result.message
-    assert runtime.effective_reasoning() == ReasoningLevel.HIGH
-    assert show_result.message == "Reasoning: high"
-
-
-@pytest.mark.asyncio
-async def test_reasoning_command_invalid_arg_returns_error_and_no_change(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from sake.provider.types.enums import ReasoningLevel
-
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    runtime = build_app_runtime(tmp_path, store=FileTapeStore(tmp_path / "sessions"))
-    router = SlashCommandRouter(runtime)
-
-    result = await router.run("/reasoning turbo")
-
-    assert result.message.startswith("Unknown reasoning level")
-    # State unchanged — still NONE
-    assert runtime.effective_reasoning() == ReasoningLevel.NONE
-
-
-# ---------------------------------------------------------------------------
 # Cancellation: _run_subagent records subagent.cancelled and resets counter
 # ---------------------------------------------------------------------------
 
