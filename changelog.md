@@ -4,6 +4,8 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+- Run the test suite in GitHub Actions on Python 3.11 to 3.14.
+- Fix sidebar task rows wrapping when a scrollbar appears late.
 - Add voice input: `/voice setup` connects a speech service (OpenAI, Groq, Qwen, a local server, or a local command), `Ctrl+G` records, and a second model pass cleans up the transcript in the prompt before you send it.
 - Add `register_speech_service` to the extension API so a plugin can supply another speech service.
 - Add `/config` to browse, change, and reset settings, showing whether each value is a default, global, or from the project.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -186,6 +187,10 @@ async def test_pilot_welcome_placeholder_ctrl_p_and_provider_add_wizard(
             assert "▾" in str(tool_view.render())
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="asyncio.eager_task_factory was added in Python 3.12",
+)
 @pytest.mark.asyncio
 async def test_model_picker_keeps_focus_and_arrow_nav_under_eager_task_factory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

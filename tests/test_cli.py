@@ -1,6 +1,7 @@
 import subprocess
 from pathlib import Path
 
+from rich.text import Text
 from typer.testing import CliRunner
 
 from sake import auth
@@ -24,10 +25,12 @@ def test_help_shows_interactive_options_and_commands() -> None:
     result = runner.invoke(app, ["--help"])
 
     assert result.exit_code == 0
-    assert "--continue" in result.stdout
-    assert "--resume" in result.stdout
-    assert "login" in result.stdout
-    assert "harness" in result.stdout
+    # Typer forces ANSI styling on GitHub Actions, which splits option names.
+    help_text = Text.from_ansi(result.stdout).plain
+    assert "--continue" in help_text
+    assert "--resume" in help_text
+    assert "login" in help_text
+    assert "harness" in help_text
 
 
 def test_harness_run_without_provider_exits_before_side_effects(

@@ -1,0 +1,52 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      # One version failing must not hide the results of the others.
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      # The search-tool tests need ripgrep (they skip without it), and the
+      # Code Mode sandbox needs bubblewrap.
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y ripgrep bubblewrap
+
+      # Ubuntu 24.04 blocks unprivileged user namespaces, which bubblewrap needs.
+      - name: Allow bubblewrap to create sandboxes
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / --unshare-all true
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      # -rfEs lists failures, errors and every skipped test with its reason.
+      - name: Run tests
+        run: uv run --no-sync pytest -rfEs
