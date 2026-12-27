@@ -62,6 +62,13 @@ def derive_title_from_text(value: object) -> str | None:
     return cleaned
 
 
+def _title_from_payload(payload: dict[str, Any]) -> str | None:
+    # A ``!`` shell run is recorded as a user entry but says nothing about the goal.
+    if payload.get("shell"):
+        return None
+    return derive_title_from_text(payload.get("content"))
+
+
 def derive_title_from_entry_dict(entry: object) -> str | None:
     """Derive a session title from a raw tape entry mapping, if it is a user entry."""
     if not isinstance(entry, dict) or entry.get("kind") != TapeEntryKind.USER.value:
@@ -69,7 +76,7 @@ def derive_title_from_entry_dict(entry: object) -> str | None:
     payload = entry.get("payload")
     if not isinstance(payload, dict):
         return None
-    return derive_title_from_text(payload.get("content"))
+    return _title_from_payload(payload)
 
 
 def derive_session_title(entries: Iterable[TapeEntry]) -> str | None:
@@ -77,7 +84,7 @@ def derive_session_title(entries: Iterable[TapeEntry]) -> str | None:
     for entry in entries:
         if entry.kind_value != TapeEntryKind.USER.value:
             continue
-        title = derive_title_from_text(entry.payload.get("content"))
+        title = _title_from_payload(entry.payload)
         if title is not None:
             return title
     return None

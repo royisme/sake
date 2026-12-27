@@ -6,17 +6,20 @@ import contextlib
 from dataclasses import dataclass
 from typing import Any
 
-from rich.cells import cell_len
 from rich.text import Text
 from textual import events
+from textual.timer import Timer
 from textual.visual import VisualType
 from textual.widgets import Static
 
+from sake.app.tui.statusbar import perm_badge_parts
 from sake.app.tui.theme import SakeTheme, get_theme, theme_for_app
+from sake.app.tui.voice_state import VoicePhase, VoiceState
 
 SHORTCUTS_HELP = (
     "Enter Send/Steer · Ctrl+Q/Alt+Enter Queue · ↑ Recall queued/history · "
-    "Ctrl+J Newline · Ctrl+T Focus blocks · ↑/↓ Select block · Enter Toggle block · "
+    "Ctrl+R Search history · Shift+Enter/Ctrl+J Newline · ! Shell command · "
+    "Ctrl+T Focus blocks · ↑/↓ Select block · Enter Toggle block · "
     "Ctrl+O Reasoning/output · Ctrl+B Background · Esc Esc Interrupt · "
     "Alt+R Retry · Alt+F Fix · Shift+Tab Cycle mode · F2 Workspace · "
     "F6 Switch pane · ? / F1 Help · "
@@ -55,9 +58,9 @@ def hints_for_state(
             if suggestion:
                 left = [KeyHint("Tab", "Accept"), *left]
             return left, help_hint
-        if not suggestion:
-            return [], None
-        return [KeyHint("Tab", "Accept")], help_hint
+        if suggestion:
+            return [KeyHint("Tab", "Accept")], help_hint
+        return [KeyHint("Shift+Tab", "Mode")], help_hint
     if state == "thinking":
         left = [
             KeyHint("Esc Esc", "Stop"),
@@ -110,25 +113,27 @@ def _hint_text(hints: list[KeyHint], theme: SakeTheme) -> Text:
     return out
 
 
-def _plain_len(hints: list[KeyHint]) -> int:
-    if not hints:
-        return 0
-    total = sum(cell_len(h.key) + 1 + cell_len(h.label) for h in hints)
-    return total + 2 * (len(hints) - 1)
-
-
 _KNOWN_STATES = frozenset(
     {"idle", "thinking", "running", "awaiting", "done", "failed", "interrupted"}
 )
+_LEAD_STATES = frozenset({"awaiting", "failed", "interrupted"})
+_NARROW_COLS = 60
+NOTICE_SECONDS = 2.0
+VOICE_RESULT_SECONDS = 5.0
+_SHELL_HINTS = [KeyHint("Enter", "Run command"), KeyHint("Esc", "Back to prompt")]
+_SHELL_RUNNING_HINTS = [KeyHint("Esc", "Stop command")]
 
 
 class KeyHintBar(Static):
-    """One-line hint bar reflecting the current turn state."""
+    """Left end of the footer: permission mode, then what the keys do now.
+
+    A short notice, voice input, or shell mode takes the line over while it
+    lasts, so prompts such as "Press Esc again" never cover the composer.
+    """
 
     DEFAULT_CSS = """
     KeyHintBar {
         height: 1;
-        padding: 0 2;
         color: $text-muted;
     }
     """
@@ -148,6 +153,13 @@ class KeyHintBar(Static):
         self._allow_session = allow_session
         self._allow_label = "Allow session"
         self._pending = False
+        self._permission_mode: str | None = None
+        self._mode_badge: str | None = None
+        self._shell_mode = False
+        self._shell_running = False
+        self._voice = VoiceState()
+        self._notice = ""
+        self._notice_timer: Timer | None = None
         super().__init__(
             self.build_text(
                 state,
@@ -158,13 +170,6 @@ class KeyHintBar(Static):
             ),
             **kwargs,
         )
-        left, right = hints_for_state(
-            state,
-            context_warn=context_warn,
-            suggestion=suggestion,
-            allow_session=allow_session,
-        )
-        self.display = bool(left or right)
 
     def _apply_text(self, text: Text) -> None:
         if text == self.__dict__.get("_applied_text"):
@@ -178,16 +183,11 @@ class KeyHintBar(Static):
             theme = theme_for_app(self.app)
         except RuntimeError:
             theme = get_theme()
-        left, right = hints_for_state(
-            self._state,
-            context_warn=self._context_warn,
-            narrow=0 < width < 100,
-            suggestion=self._suggestion,
-            allow_session=self._allow_session,
-            allow_label=self._allow_label,
-            pending=self._pending,
-        )
-        self.display = bool(left or right)
+        if (special := self._special_text(theme)) is not None:
+            if width > 0:
+                special.truncate(width, overflow="ellipsis")
+            self._apply_text(special)
+            return
         self._apply_text(
             self.build_text(
                 self._state,
@@ -197,9 +197,73 @@ class KeyHintBar(Static):
                 allow_session=self._allow_session,
                 allow_label=self._allow_label,
                 pending=self._pending,
+                permission_mode=self._permission_mode,
+                mode_badge=self._mode_badge,
                 theme=theme,
             )
         )
+
+    def _special_text(self, theme: SakeTheme) -> Text | None:
+        if self._notice:
+            return Text(self._notice, style=theme.get("yellow"))
+        if self._voice.active:
+            return self._voice.text(theme)
+        if self._shell_running:
+            return _hint_text(_SHELL_RUNNING_HINTS, theme)
+        if self._shell_mode:
+            out = Text()
+            out.append("Shell", theme.style("yellow", bold=not theme.no_color))
+            return out.append("  ").append_text(_hint_text(_SHELL_HINTS, theme))
+        return None
+
+    def _refresh_now(self) -> None:
+        self._refresh(self.content_size.width or self.size.width)
+
+    def show_notice(self, text: str, *, seconds: float = NOTICE_SECONDS) -> None:
+        """Show ``text`` in place of the hints for ``seconds``."""
+        if self._notice_timer is not None:
+            self._notice_timer.stop()
+        self._notice = text
+        self._notice_timer = self.set_timer(seconds, self.clear_notice)
+        self._refresh_now()
+
+    def clear_notice(self) -> None:
+        """Bring the hints back."""
+        if self._notice_timer is not None:
+            self._notice_timer.stop()
+            self._notice_timer = None
+        self._notice = ""
+        self._refresh_now()
+
+    def set_mode(self, permission_mode: str | None, badge: str | None) -> None:
+        """Show the active permission mode and any extra mode badge."""
+        if (self._permission_mode, self._mode_badge) == (permission_mode, badge):
+            return
+        self._permission_mode, self._mode_badge = permission_mode, badge
+        self._refresh_now()
+
+    def set_shell_mode(self, active: bool) -> None:
+        """Explain the ``!`` prompt while it is active."""
+        self._shell_mode = active
+        self._refresh_now()
+
+    def set_shell_running(self, active: bool) -> None:
+        """Show how to stop a running ``!`` command."""
+        self._shell_running = active
+        self._refresh_now()
+
+    def set_voice(
+        self, phase: VoicePhase, *, level: float, elapsed: float, message: str
+    ) -> None:
+        """Show voice input progress; an idle ``message`` stays up for a moment."""
+        started = phase != "idle" and not self._voice.active
+        self._voice.update(phase, level=level, elapsed=elapsed, message=message)
+        if phase == "idle" and message:
+            self.show_notice(message, seconds=VOICE_RESULT_SECONDS)
+        elif started:
+            self.clear_notice()
+        else:
+            self._refresh_now()
 
     def on_resize(self, _event: events.Resize) -> None:
         """Re-render at the new width immediately."""
@@ -217,7 +281,7 @@ class KeyHintBar(Static):
         self._context_warn = context_warn
         if allow_session is not None:
             self._allow_session = allow_session
-        self._refresh(self.content_size.width or self.size.width)
+        self._refresh_now()
 
     def set_pending(self, active: bool) -> None:
         """Show the queue hint while follow-ups are waiting."""
@@ -225,14 +289,14 @@ class KeyHintBar(Static):
         if self._pending == normalized:
             return
         self._pending = normalized
-        self._refresh(self.content_size.width or self.size.width)
+        self._refresh_now()
 
     def set_allow_session(self, active: bool, *, label: str = "Allow session") -> None:
         """Toggle and name the ``a`` hint for the current state."""
         if (self._allow_session, self._allow_label) == (bool(active), label):
             return
         self._allow_session, self._allow_label = bool(active), label
-        self._refresh(self.content_size.width or self.size.width)
+        self._refresh_now()
 
     def set_suggestion(self, active: bool) -> None:
         """Toggle the ``Tab Accept`` hint while keeping the active turn state."""
@@ -240,7 +304,7 @@ class KeyHintBar(Static):
         if self._suggestion == normalized:
             return
         self._suggestion = normalized
-        self._refresh(self.content_size.width or self.size.width)
+        self._refresh_now()
 
     def update(  # pyright: ignore[reportIncompatibleMethodOverride]
         self, content: VisualType | str = "", *, layout: bool = True
@@ -261,46 +325,38 @@ class KeyHintBar(Static):
         allow_session: bool = True,
         allow_label: str = "Allow session",
         pending: bool = False,
+        permission_mode: str | None = None,
+        mode_badge: str | None = None,
         theme: SakeTheme | None = None,
     ) -> Text:
-        """Build hint text, right-aligning the help hint and dropping overflow."""
+        """Build the mode badge and hints, dropping hints that do not fit."""
         resolved = theme or get_theme()
-        narrow = 0 < width < 100
         left, right = hints_for_state(
             state,
             context_warn=context_warn,
-            narrow=narrow,
+            narrow=0 < width < _NARROW_COLS,
             suggestion=suggestion,
             allow_session=allow_session,
             allow_label=allow_label,
             pending=pending,
         )
-        if width <= 0:
-            out = _hint_text(left, resolved)
-            if right is not None:
-                if out.cell_len:
-                    out.append("  ")
-                out.append_text(_hint_text([right], resolved))
-            return out
-        while (
-            left
-            and _plain_len(left)
-            + ((_plain_len([right]) + 2) if right is not None and left else 0)
-            > width
-        ):
-            if len(left) == 1 and right is not None:
-                right = None
+        lead: list[Text] = []
+        if state in _LEAD_STATES:
+            visual = resolved.state(state)
+            lead.append(
+                Text(f"{visual.glyph} {visual.label}", resolved.state_color(state))
+            )
+        if (mode := perm_badge_parts(permission_mode, resolved)) is not None:
+            lead.append(Text(mode[0], style=mode[1]))
+        if mode_badge:
+            lead.append(Text(mode_badge, style=resolved.get("teal")))
+        out = Text("  ").join(lead)
+        for hint in [*left, *([right] if right is not None else [])]:
+            text = _hint_text([hint], resolved)
+            gap = 2 if out.cell_len else 0
+            if width > 0 and out.cell_len + gap + text.cell_len > width:
                 break
-            left = left[:-1]
-        out = _hint_text(left, resolved)
-        if right is not None:
-            right_text = _hint_text([right], resolved)
-            if out.cell_len and out.cell_len + 2 + right_text.cell_len > width:
-                return out
-            gap = width - out.cell_len - right_text.cell_len if out.cell_len else 0
-            if out.cell_len:
-                out.append(" " * max(2, gap))
-            out.append_text(right_text)
+            out.append(" " * gap).append_text(text)
         return out
 
 

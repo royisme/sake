@@ -14,6 +14,7 @@ from sake.app.build import build_app_runtime
 from sake.app.permission_mode import PermissionMode
 from sake.app.tui import SakeApp, ui_sync
 from sake.app.tui.blocks import WelcomeBox
+from sake.app.tui.key_hints import KeyHintBar
 from sake.app.tui.screens.modals.shortcuts import ShortcutsModal
 from sake.app.tui.session_bar import SessionBar, SessionBarData
 from sake.app.tui.statusbar import StatusBar, StatusBarData, build_status_data
@@ -56,20 +57,23 @@ async def test_shift_tab_cycles_three_modes_and_keeps_composer_focus(
         assert pilot.app.focused is dock.composer
         assert app.runtime.permission_mode is PermissionMode.AUTO
         assert status._data.permission_mode == "auto"
-        assert "Auto" in str(status.render())
+        assert "Auto" in str(dock.key_hints.render())
 
         await pilot.press("shift+tab")
         await pilot.pause()
         assert app.runtime.permission_mode is PermissionMode.PLAN
         assert status._data.permission_mode == "plan"
-        assert "⏸ Plan" in str(status.render())
+        assert dock.key_hints._permission_mode == "plan"
+        assert "Mode: Plan" in str(dock.key_hints.render())
         assert pilot.app.focused is dock.composer
 
         await pilot.press("shift+tab")
         await pilot.pause()
         assert app.runtime.permission_mode is PermissionMode.ASK
         assert status._data.permission_mode == "ask"
-        assert "? Ask" in str(status.render())
+        assert dock.key_hints._permission_mode == "ask"
+        dock.key_hints.clear_notice()
+        assert "? Ask" in str(dock.key_hints.render())
         assert pilot.app.focused is dock.composer
 
         await pilot.press("shift+tab")
@@ -134,21 +138,25 @@ async def test_shift_tab_blocked_during_modal_and_picker(
         await asyncio.wait_for(ap_task, timeout=2.0)
 
 
+def _hint_line(data: StatusBarData) -> str:
+    return KeyHintBar.build_text("idle", 40, permission_mode=data.permission_mode).plain
+
+
 def test_untrusted_and_pending_trust_render_ro_and_ask(tmp_path: Path) -> None:
     ro_rt = build_app_runtime(
         tmp_path, store=FileTapeStore(tmp_path / "s1"), trusted=False, interactive=True
     )
     ro_data = build_status_data(ro_rt)
     assert ro_data.permission_mode == "ro"
-    assert "RO" in StatusBar._build_text(ro_data, 40).plain
+    assert "RO" in _hint_line(ro_data)
 
     ask_rt = build_app_runtime(
         tmp_path, store=FileTapeStore(tmp_path / "s2"), trusted=None, interactive=True
     )
     ask_data = build_status_data(ask_rt)
     assert ask_data.permission_mode == "ask"
-    assert "Auto" not in StatusBar._build_text(ask_data, 40).plain
-    assert "Ask" in StatusBar._build_text(ask_data, 40).plain
+    assert "Auto" not in _hint_line(ask_data)
+    assert "Ask" in _hint_line(ask_data)
 
     assert _mode_display(None, narrow=False) == "Ask"
     ctx_none = collect_welcome_context(
@@ -175,7 +183,9 @@ async def test_cycle_permission_mode_notice_reflects_effective_mode_when_pending
         app.runtime.set_permission_mode(PermissionMode.ASK)
         notices.clear()
         ui_sync.cycle_permission_mode_ui(app.controller)
-        assert notices == ["Mode: auto (effective: ask)"]
+        assert notices == []
+        hints = pilot.app.query_one("#key-hints", KeyHintBar)
+        assert str(hints.render()) == "Mode: auto (effective: ask)"
 
 
 def test_narrow_40_cols_status_bar_and_session_bar() -> None:
@@ -189,19 +199,14 @@ def test_narrow_40_cols_status_bar_and_session_bar() -> None:
     narrow = StatusBar._build_text(status_data, 38).plain
     assert cell_len(narrow) <= 38
     assert "\n" not in narrow
-    assert "○ Auto" in narrow
+    assert "Auto" in _hint_line(status_data)
     assert "⎇ feat/ux" in narrow
     assert "ctx 12%" in narrow
     assert "$0.04" not in narrow
     assert "mybot" not in narrow
 
-    plan_narrow = StatusBar._build_text(
-        StatusBarData(
-            pwd="~/mybot", branch="main", ctx_pct=5.0, permission_mode="plan"
-        ),
-        38,
-    ).plain
-    assert "○ Plan" in plan_narrow
+    plan_narrow = KeyHintBar.build_text("idle", 38, permission_mode="plan").plain
+    assert plan_narrow.startswith("⏸ Plan")
     assert cell_len(plan_narrow) <= 38
 
     session_data = SessionBarData(

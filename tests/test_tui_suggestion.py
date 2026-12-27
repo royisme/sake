@@ -244,7 +244,7 @@ async def test_five_guards_and_single_process_notify(
         await pilot.pause()
         assert composer.suggestion == "Run pytest"
         assert notices == [_PROMPT_SUGGESTION_NOTICE]
-        assert _plain_hints(pilot.app).startswith("Tab Accept")
+        assert _plain_hints(pilot.app).count("Tab Accept") == 1
 
         # Second valid delivery does not notify again.
         await bus.emit(PromptSuggestion(sid, anchor, "Check ruff"))
@@ -539,7 +539,7 @@ async def test_e2e_prompt_suggest_closed_loop_with_fast_slot_untrusted(
         assert len(provider.stream_calls) == 1
         assert provider.completion_calls == ["stub-fast"]
         assert composer.suggestion == "Run pytest next"
-        assert _plain_hints(pilot.app).startswith("Tab Accept")
+        assert _plain_hints(pilot.app).count("Tab Accept") == 1
         assert notices == [_PROMPT_SUGGESTION_NOTICE]
         assert not (workspace / ".sake").exists()
 
