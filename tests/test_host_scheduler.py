@@ -73,10 +73,20 @@ class _FakeHost:
         return _Sub()
 
 
-def _passthrough_sleep() -> object:
-    """A fake ``sleep`` that yields once and returns (zero delay)."""
+def _passthrough_sleep(ticks: int | None = None) -> object:
+    """A fake ``sleep`` that yields once and returns (zero delay).
+
+    With ``ticks``, only that many sleeps return; the next one blocks until the
+    job is cancelled, so a test can count fires without racing ``stop()``.
+    """
+    remaining = ticks
 
     async def _sleep(_seconds: float) -> None:
+        nonlocal remaining
+        if remaining is not None:
+            if remaining == 0:
+                await asyncio.Event().wait()
+            remaining -= 1
         await asyncio.sleep(0)
 
     return _sleep
@@ -104,11 +114,10 @@ async def test_interval_job_fires_with_heartbeat_source() -> None:
     scheduler = Scheduler(
         [job],
         turn_runner_factory=lambda _j: turn_runner,
-        sleep=_passthrough_sleep(),
+        sleep=_passthrough_sleep(ticks=1),
     )
 
     await scheduler.start(host)
-    # Wait for exactly one fire, then stop before the loop can fire again.
     await asyncio.wait_for(submitted.wait(), timeout=1.0)
     await scheduler.stop()
 
@@ -222,7 +231,7 @@ async def test_should_fire_gate_suppresses_idle_heartbeat() -> None:
     scheduler = Scheduler(
         [job],
         turn_runner_factory=lambda _j: turn_runner,
-        sleep=_passthrough_sleep(),
+        sleep=_passthrough_sleep(ticks=3),
         should_fire=should_fire,
     )
     await scheduler.start(host)
