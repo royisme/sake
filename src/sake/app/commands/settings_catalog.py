@@ -26,7 +26,7 @@ APPLIES_NOTE: dict[Applies, str] = {
 
 @dataclass(frozen=True)
 class Setting:
-    """One editable setting; ``voice.x`` keys live in the nested voice block."""
+    """One editable setting; a dotted key lives in a nested block."""
 
     key: str
     summary: str
@@ -72,6 +72,19 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("prune_tool_output", "Drop old tool output", "off", _ON_OFF),
     Setting("codemode", "Code Mode", "off", ("off", "on", "only")),
     Setting("context_mode", "Context Mode", "off", _ON_OFF),
+    Setting(
+        "status_line.command", "Command that prints the status line", "none", (), "now"
+    ),
+    Setting(
+        "status_line.padding", "Extra space beside the status line", "0", (), "now"
+    ),
+    Setting(
+        "status_line.refresh_interval",
+        "Also rerun the status line every N seconds",
+        "unset",
+        (),
+        "now",
+    ),
     Setting(
         "theme", "Color theme (/theme previews it)", "sake default", global_only=True
     ),

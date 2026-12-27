@@ -55,6 +55,7 @@ from sake.app.commands.session_cmds import (
     handle_rename,
 )
 from sake.app.commands.sidebar_cmd import handle_sidebar
+from sake.app.commands.statusline_cmd import handle_statusline
 from sake.app.commands.subagent import handle_subagent
 from sake.app.commands.swarm import handle_swarm, swarm_gate
 from sake.app.commands.task import handle_task
@@ -445,3 +446,6 @@ class SlashCommandRouter:
 
     async def _cmd_voice(self, args: list[str]) -> CommandResult:
         return await handle_voice(self, args)
+
+    async def _cmd_statusline(self, args: list[str]) -> CommandResult:
+        return await handle_statusline(self, args)

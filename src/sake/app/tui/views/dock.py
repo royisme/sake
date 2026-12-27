@@ -36,6 +36,7 @@ from sake.app.tui.key_hints import KeyHintBar
 from sake.app.tui.pending_queue_bar import PendingQueueBar
 from sake.app.tui.shell_mode import shell_running, submit_shell
 from sake.app.tui.slash_complete import SlashAutocomplete
+from sake.app.tui.status_line import StatusLine
 from sake.app.tui.statusbar import StatusBar
 from sake.app.tui.voice_state import VoicePhase
 from sake.app.tui.widgets import Composer
@@ -83,6 +84,7 @@ class DockView(Vertical):
             yield Static(PROMPT_CARET, id="prompt-caret")
             yield Composer(show_line_numbers=False, id="prompt-input")
         yield Static("", id="goal-bar")
+        yield StatusLine(id="custom-status-line")
         with Horizontal(id="footer"):
             yield KeyHintBar(id="key-hints")
             yield StatusBar(id="status-line")

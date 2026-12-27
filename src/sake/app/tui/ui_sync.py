@@ -17,6 +17,7 @@ from sake.app.tui.key_hints import SHORTCUTS_HELP, KeyHintBar
 from sake.app.tui.osc_status import build_terminal_title, emit_terminal_title
 from sake.app.tui.pending_queue_bar import PendingQueueBar
 from sake.app.tui.session_bar import SessionBar, build_session_bar_data
+from sake.app.tui.status_line import StatusLine
 from sake.app.tui.statusbar import StatusBar, build_status_data
 from sake.app.tui.tool_views import ToolCallView
 from sake.app.tui.turn_state import StepState, TurnState
@@ -252,6 +253,7 @@ def sync_chrome(app: Any) -> None:
             with contextlib.suppress(NoMatches):
                 status = app.query_one("#status-line", StatusBar)
                 status.update(data)
+                app.query_one(StatusLine).sync(runtime, data)
                 app.query_one("#key-hints", KeyHintBar).set_mode(
                     data.permission_mode, data.mode_badge
                 )

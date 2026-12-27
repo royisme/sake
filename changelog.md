@@ -4,6 +4,7 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+- Add a custom status line configured like Claude Code's: a `statusLine` command in `settings.json` reads session JSON on stdin and its output shows above the footer. `/statusline <what to show>` has the model write one, `/statusline clear` removes it, and `/config` edits it.
 - Run the test suite in GitHub Actions on Python 3.11 to 3.14.
 - Run the test suite in parallel by default and measure coverage in GitHub Actions only.
 - Fix messages appearing twice when the TUI replays a session while another replay is still running.
