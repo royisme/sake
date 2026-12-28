@@ -169,8 +169,12 @@ async def test_line_reruns_on_changes_and_on_a_timer(tmp_path: Path) -> None:
 
     async with app.run_test() as pilot:
         await _until(pilot, lambda: _shown(app).strip() == str(count()) != "0")
-        await pilot.pause(0.5)
-        before = count()
+        # Startup keeps changing the snapshot, e.g. when git status arrives; on a
+        # busy machine that can still start a run after the first output shows.
+        before = 0
+        while count() != before:
+            before = count()
+            await pilot.pause(1.5)
         for _ in range(3):
             ui_sync.sync_chrome(app.controller)
         await pilot.pause(0.5)
