@@ -358,6 +358,9 @@ def _emit(outcome: _ExecOutcome, json_output: bool) -> None:
 
 
 S: TypeAlias = Annotated[str | None, typer.Option()]
+Effort: TypeAlias = Annotated[
+    str | None, typer.Option("--effort", "--reasoning", help="Thinking effort level.")
+]
 Ws: TypeAlias = Annotated[Path, typer.Option("--workspace")]
 CodeMode: TypeAlias = Annotated[str, typer.Option("--codemode")]
 CtxMode: TypeAlias = Annotated[str, typer.Option("--context-mode")]
@@ -374,7 +377,7 @@ def exec_command(
     prompt_file: S = None,
     model: S = None,
     base_url: S = None,
-    reasoning: S = None,
+    reasoning: Effort = None,
     workspace: Ws = Path("."),
     tools: S = None,
     codemode: CodeMode = "off",

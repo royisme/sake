@@ -190,6 +190,7 @@ Full layer rules, tape projection invariants, and trust boundaries are documente
 |---|---|
 | `/help` | Show grouped command reference |
 | `/login`, `/provider`, `/model`, `/roles` | Manage profiles, active model, and role slots |
+| `/effort [low \| medium \| high \| xhigh \| max \| none \| auto \| status]` | Set how hard the model thinks, on a slider or by name |
 | `/context`, `/compact`, `/clear` | Inspect token breakdown, compact history, or start a new session |
 | `/sessions`, `/fork`, `/rewind`, `/undo` | Switch, branch, and rewind append-only session tapes |
 | `/config [list \| get \| set \| unset]` | Browse, change, or reset settings globally or with `--project` |

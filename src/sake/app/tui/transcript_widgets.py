@@ -12,6 +12,7 @@ from textual.widgets import Label, Markdown, OptionList, Static
 from textual.widgets.option_list import Option
 
 from sake.app.tui.code_fence import SakeCodeFence
+from sake.app.tui.menu_list import MenuList
 from sake.app.tui.motion import WaitLine
 
 
@@ -96,7 +97,7 @@ class InlineRadioSelect(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Label(self._question)
-        yield OptionList(
+        yield MenuList(
             *[Option(opt, id=f"opt_{i}") for i, opt in enumerate(self._options)],
         )
 

@@ -13,7 +13,7 @@ from sake.app.commands.catalog import FrontendKind
 from sake.app.commands.compose import handle_compose
 from sake.app.commands.config_cmd import handle_config
 from sake.app.commands.context import context_view
-from sake.app.commands.dispatch import COMMANDS
+from sake.app.commands.dispatch import COMMANDS, RENAMED
 from sake.app.commands.effects import (
     ClearSessionEffect,
     ExpandToolEffect,
@@ -25,6 +25,7 @@ from sake.app.commands.effects import (
     SwitchThemeEffect,
     apply_headless_effect,
 )
+from sake.app.commands.effort_cmd import handle_effort
 from sake.app.commands.evolve import handle_evolve
 from sake.app.commands.export import export_markdown
 from sake.app.commands.feedback import handle_feedback, handle_stats
@@ -32,7 +33,6 @@ from sake.app.commands.goal import handle_goal
 from sake.app.commands.handoff import handle_handoff
 from sake.app.commands.help_cmd import format_help
 from sake.app.commands.interactive_cmds import (
-    handle_reasoning,
     handle_rewind,
     handle_skill,
 )
@@ -110,6 +110,8 @@ class SlashCommandRouter:
         template = self.runtime.commands.get(command)
         if template is not None:
             return CommandResult("", prompt=template.expand(args))
+        if (current := RENAMED.get(command)) is not None:
+            return await getattr(self, COMMANDS[current].method)(args)
         return CommandResult(f"Unknown command: /{command}. Run /help.")
 
     async def _cmd_help(self, args: list[str]) -> CommandResult:
@@ -152,8 +154,8 @@ class SlashCommandRouter:
     async def _cmd_model(self, args: list[str]) -> CommandResult:
         return await handle_model(self, args)
 
-    async def _cmd_reasoning(self, args: list[str]) -> CommandResult:
-        return await handle_reasoning(self, args)
+    async def _cmd_effort(self, args: list[str]) -> CommandResult:
+        return await handle_effort(self, args)
 
     async def _cmd_models(self, args: list[str]) -> CommandResult:
         return await handle_models(self, args)

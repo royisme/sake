@@ -5,6 +5,7 @@ See ``docs/design/tui-motion-system.md`` §Testing.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, get_args
 
 import pytest
@@ -306,7 +307,10 @@ async def test_animated_static_advances_then_settles_on_final() -> None:
         # Checked before yielding: a busy machine may advance during a pause.
         assert "one" in _static_text(anim)
         # Finite sequence runs to its final frame and stops the timer.
-        await pilot.pause(0.3)
+        # A busy machine delivers the ticks late, so wait for the end, not a time.
+        async with asyncio.timeout(10):
+            while anim._timer is not None:
+                await pilot.pause(0.05)
         assert "settled" in _static_text(anim)
         assert anim._timer is None
 

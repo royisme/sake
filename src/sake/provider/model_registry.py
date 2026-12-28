@@ -107,7 +107,7 @@ class ModelInfo:
     default_reasoning: ReasoningLevel | None = field(default=_UNSET)
     """Per-model default thinking effort, used when no profile/runtime value is
     set. ``None`` → off. Left ``None`` for every model in v1: thinking is opt-in
-    (it costs tokens + latency), enabled via TOML ``reasoning`` or ``/reasoning``.
+    (it costs tokens + latency), enabled via TOML ``reasoning`` or ``/effort``.
     ponytail: this is the knob; populate per-model defaults only when one is
     clearly wanted."""
 
@@ -325,6 +325,30 @@ def clamp_reasoning(model: str, effort: str) -> str:
     return min(ranked, key=_REASONING_ORDER.index) if ranked else effort
 
 
+def effort_levels(model: str | None) -> tuple[ReasoningLevel, ...]:
+    """Return the levels a person can choose for ``model``, lowest first.
+
+    Empty when the model is known not to think. ``NONE`` is listed only for
+    models that accept it as a level.
+    """
+    info = lookup(model)
+    if info.reasoning_efforts:
+        return tuple(lv for lv in ReasoningLevel if lv in info.reasoning_efforts)
+    if "supports_reasoning" in info._explicit and not info.supports_reasoning:
+        return ()
+    return tuple(lv for lv in ReasoningLevel if lv is not ReasoningLevel.NONE)
+
+
+def fit_effort(model: str | None, level: ReasoningLevel) -> ReasoningLevel:
+    """Return ``level``, or the closest one below it that ``model`` offers."""
+    levels = [lv for lv in effort_levels(model) if lv is not ReasoningLevel.NONE]
+    if level is ReasoningLevel.NONE or level in levels or not levels:
+        return level
+    order = list(ReasoningLevel)
+    below = [lv for lv in levels if order.index(lv) < order.index(level)]
+    return below[-1] if below else levels[0]
+
+
 def default_reasoning(model: str | None) -> ReasoningLevel:
     """Override's level, else low for a reasoning model, else none."""
     info = lookup(model)
@@ -373,6 +397,8 @@ __all__ = [
     "clamp_reasoning",
     "clear_model_registry_cache",
     "default_reasoning",
+    "effort_levels",
+    "fit_effort",
     "is_snapshot_stale",
     "known_model_ids",
     "lookup",

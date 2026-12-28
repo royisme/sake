@@ -13,6 +13,8 @@ from textual.widgets.option_list import Option
 
 from sake.app.commands.catalog import CompletionItem, query_command_completions
 from sake.app.extensions.models import Skill
+from sake.app.tui.key_hints import KeyHint
+from sake.app.tui.menu_list import MenuList
 
 
 def _filtered_items(
@@ -69,7 +71,7 @@ class _EmptyState:
     """Marker for empty-state dropdown rows."""
 
 
-class SlashAutocomplete(OptionList):
+class SlashAutocomplete(MenuList):
     """Filtered slash-command dropdown rendered above the composer."""
 
     DEFAULT_CSS = """
@@ -78,18 +80,21 @@ class SlashAutocomplete(OptionList):
         height: auto;
         max-height: 10;
         min-height: 1;
-        padding: 0 2;
+        padding: 0 2 0 0;
         background: transparent;
         border: none;
     }
     SlashAutocomplete:focus {
         border: none;
     }
-    SlashAutocomplete > .option-list--option-highlighted {
-        background: $boost;
-        color: $secondary;
-    }
     """
+
+    KEY_HINTS = (
+        KeyHint("↑/↓", "Select"),
+        KeyHint("Enter", "Run"),
+        KeyHint("Tab", "Fill in"),
+        KeyHint("Esc", "Close"),
+    )
 
     class Selected(Message):
         """Posted when the user presses Enter on a highlighted command."""
