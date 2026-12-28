@@ -178,7 +178,9 @@ class DockView(Vertical):
         """Show voice input on the rules and footer; typing stays available."""
         input_bar = self.query_one("#input-bar", Horizontal)
         input_bar.set_class(phase == "recording", "-recording")
-        input_bar.set_class(phase in ("transcribing", "revising"), "-voice-busy")
+        input_bar.set_class(
+            phase in ("transcribing", "revising", "writing"), "-voice-busy"
+        )
         self.key_hints.set_voice(phase, level=level, elapsed=elapsed, message=message)
 
     def on_composer_shell_mode_toggled(self, event: Composer.ShellModeToggled) -> None:

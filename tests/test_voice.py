@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import shlex
 import struct
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -19,8 +21,15 @@ from sake import config
 from sake.app.build import build_app_runtime
 from sake.app.tui import SakeApp
 from sake.app.tui.screens.modals.voice_setup import VoiceSetupScreen, service_from_form
+from sake.app.tui.voice_binding import DockVoiceSink
 from sake.app.voice import services
 from sake.app.voice.controller import VoiceController, VoiceSetup
+from sake.app.voice.prompt_store import (
+    default_prompt,
+    load_prompt,
+    prompt_path,
+    save_prompt,
+)
 from sake.app.voice.recorder import (
     Recorder,
     is_silent,
@@ -90,6 +99,9 @@ class Sink:
             return False
         self.text = self.text[:handle] + text + self.text[handle + len(expected) :]
         return True
+
+    def append(self, text: str) -> None:
+        self.text += f"\n\n{text}"
 
 
 def _controller(
@@ -227,6 +239,21 @@ async def test_qwen_request_and_silent_answer(http: dict[str, Any]) -> None:
     assert await speech.transcribe(REQUEST) == ""
 
 
+async def test_cohere_always_sends_a_language_and_no_terms(
+    http: dict[str, Any],
+) -> None:
+    speech = build_service(VoiceService(kind="cohere", api_key="k"), BUILTIN_SERVICES)
+    assert await speech.transcribe(REQUEST) == "hi"
+    assert str(http["request"].url) == "https://api.cohere.com/v2/audio/transcriptions"
+    assert b'name="language"\r\n\r\nauto\r\n' in http["body"]
+    assert b"cohere-transcribe-2.0" in http["body"] and b"pytest" not in http["body"]
+    await speech.transcribe(SpeechRequest(REQUEST.wav, ("zh-cn",)))
+    assert b'name="language"\r\n\r\nzh\r\n' in http["body"]
+    http["reply"] = httpx.Response(498, json={"message": "invalid token"})
+    with pytest.raises(VoiceError, match="rejected the key: invalid token"):
+        await speech.transcribe(REQUEST)
+
+
 async def test_service_errors_are_readable_and_hide_keys(http: dict[str, Any]) -> None:
     service = VoiceService(kind="openai", api_key="k")
     speech = build_service(service, BUILTIN_SERVICES)
@@ -256,7 +283,7 @@ async def test_command_service(tmp_path: Path) -> None:
 
 
 def test_unknown_kind_names_what_is_loaded() -> None:
-    with pytest.raises(VoiceError, match=r"'nope' .*command, openai, qwen"):
+    with pytest.raises(VoiceError, match=r"'nope' .*cohere, command, openai, qwen"):
         build_service(VoiceService(kind="nope"), BUILTIN_SERVICES)
 
 
@@ -330,6 +357,80 @@ async def test_edit_made_during_revision_wins(tmp_path: Path) -> None:
     voice, sink = _controller(Speech("fix the bug"), _recorder(tmp_path), side_query)
     await _speak(voice)
     assert sink.text == "fix the other bug"
+
+
+class Model:
+    """A side query that returns queued replies and records what it was sent."""
+
+    def __init__(self, *replies: str | None) -> None:
+        self.replies = list(replies)
+        self.calls: list[dict[str, Any]] = []
+
+    async def __call__(self, prompt: str, **kw: Any) -> str | None:
+        self.calls.append({"prompt": prompt, **kw})
+        return self.replies.pop(0)
+
+
+async def test_article_mode_uses_the_main_model_without_length_limits(
+    tmp_path: Path,
+) -> None:
+    article = "A long article. " * 200
+    model = Model(article)
+    voice, sink = _controller(
+        Speech("an idea"), _recorder(tmp_path), model, mode="article"
+    )
+    await _speak(voice)
+    assert sink.text == article.strip()
+    assert sink.phases == ["recording", "transcribing", "writing", "idle"]
+    assert "Article" in sink.messages
+    call = model.calls[0]
+    assert (call["slot"], call["complete_only"]) == ("default", True)
+    assert call["timeout_s"] >= 300 and call["max_tokens"] >= 16_000
+    assert default_prompt("article") in call["prompt"]
+
+
+async def test_article_is_not_lost_when_the_text_was_edited(tmp_path: Path) -> None:
+    sink: Sink
+
+    async def side_query(_prompt: str, **_kw: Any) -> str:
+        sink.text = "my edit"
+        return "The article."
+
+    voice, sink = _controller(
+        Speech("an idea"), _recorder(tmp_path), side_query, mode="article"
+    )
+    await _speak(voice)
+    assert sink.text == "my edit\n\nThe article."
+
+
+async def test_failed_article_keeps_the_words(tmp_path: Path) -> None:
+    voice, sink = _controller(
+        Speech("an idea"), _recorder(tmp_path), Model(None), mode="article"
+    )
+    await _speak(voice)
+    assert sink.text == "an idea" and "could not be written" in sink.messages[-1]
+
+
+async def test_own_prompt_is_used_and_may_change_the_length(tmp_path: Path) -> None:
+    save_prompt("clean", "Translate to {English} at length.")
+    long = "A much longer translation. " * 10
+    model = Model(long)
+    voice, sink = _controller(Speech("你好"), _recorder(tmp_path), model)
+    await _speak(voice)
+    assert sink.text == long.strip()
+    assert "Translate to {English} at length." in model.calls[0]["prompt"]
+    assert default_prompt("clean") not in model.calls[0]["prompt"]
+
+
+def test_prompt_files_fall_back_to_the_default() -> None:
+    assert load_prompt("article") == default_prompt("article")
+    assert default_prompt("article").endswith("最多一个。")
+    assert save_prompt("article", "Mine.") is True
+    assert load_prompt("article") == "Mine."
+    prompt_path("article").write_text("  \n")
+    assert load_prompt("article") == default_prompt("article")
+    assert save_prompt("article", default_prompt("article") + "\n") is False
+    assert not prompt_path("article").exists()
 
 
 async def test_revision_off_or_failing_keeps_the_words(tmp_path: Path) -> None:
@@ -408,7 +509,7 @@ def test_workspace_extension_adds_a_speech_service(tmp_path: Path) -> None:
     )
     manager = runtime.extension_manager
     assert manager is not None
-    assert set(manager.speech_services) == {"openai", "qwen", "command", "mine"}
+    assert set(manager.speech_services) == {*BUILTIN_SERVICES, "mine"}
     assert manager.speech_services["openai"] is BUILTIN_SERVICES["openai"]
     assert "already registered" in manager.diagnostics[0].message
 
@@ -453,6 +554,65 @@ async def test_tui_dictates_at_the_cursor_and_undo_restores(
         assert not app._notifications
         await pilot.press("ctrl+z")
         assert composer.text == "now um fix the bug"
+
+
+async def test_tui_writes_an_article_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app(tmp_path, mode="article")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        monkeypatch.setattr(app.runtime, "side_query", Model("# Title\n\nText."))
+        composer = app.query_one("#prompt-input")
+        composer.focus()
+        await pilot.press("ctrl+g")
+        await _until(lambda: app.voice._recorder and app.voice._recorder.elapsed >= 1)
+        assert "Article" in str(app.query_one("#key-hints").render())
+        await pilot.press("ctrl+g")
+        await _until(lambda: not app.voice.busy)
+        assert composer.text == "# Title\n\nText."
+        await pilot.press("ctrl+z")
+        assert composer.text == "um fix the bug"
+
+
+async def test_tui_adds_the_article_below_an_edited_draft(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        composer = app.query_one("#prompt-input")
+        composer.text = "my edit"
+        DockVoiceSink(app).append("The article.")
+        assert composer.text == "my edit\n\nThe article."
+        composer.text = ""
+        DockVoiceSink(app).append("The article.")
+        assert composer.text == "The article."
+
+
+async def test_voice_mode_and_prompt_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _app(tmp_path, revise=False)
+    seen: list[str] = []
+
+    def editor(args: list[str], **_kw: Any) -> Any:
+        seen.append(Path(args[-1]).read_text(encoding="utf-8"))
+        Path(args[-1]).write_text("My own prompt.\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        await app.submit_text("/voice mode article")
+        voice = config.load_prefs().voice
+        assert voice is not None and (voice.mode, voice.revise) == ("article", True)
+        monkeypatch.setenv("EDITOR", "code --wait")
+        monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+        with monkeypatch.context() as patch:
+            patch.setattr("subprocess.run", editor)
+            await app.submit_text("/voice prompt article")
+        assert seen == [default_prompt("article")]
+        assert load_prompt("article") == "My own prompt."
+        await app.submit_text("/voice prompt reset article")
+        assert load_prompt("article") == default_prompt("article")
 
 
 @pytest.mark.parametrize("key", ["escape", "ctrl+c"])
