@@ -379,12 +379,23 @@ COMMANDS: dict[str, CommandEntry] = {
         subcommands=("list", "get", "set", "unset"),
     ),
     "voice": CommandEntry(
-        "/voice [setup | use <name> | remove <name> | on | off | retry | status]",
+        "/voice [setup | use <name> | remove <name> | mode [clean | article] | "
+        "prompt [reset] <clean | article> | on | off | retry | status]",
         "_cmd_voice",
         "Set up and control voice input",
         group="core",
         tui_only=True,
-        subcommands=("setup", "use", "remove", "on", "off", "retry", "status"),
+        subcommands=(
+            "setup",
+            "use",
+            "remove",
+            "mode",
+            "prompt",
+            "on",
+            "off",
+            "retry",
+            "status",
+        ),
     ),
     "help": CommandEntry(
         "/help [all | <command>]",

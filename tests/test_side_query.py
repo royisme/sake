@@ -44,7 +44,9 @@ class _FakeProvider(ProviderClient):
         delay_s: float = 0.0,
         error: BaseException | None = None,
         usage: CompletionUsage | None = None,
+        finish_reason: FinishReason = FinishReason.STOP,
     ) -> None:
+        self.finish_reason = finish_reason
         super().__init__({"provider": "openai", "model": "main-model"})
         self.response_text = response_text
         self.delay_s = delay_s
@@ -70,7 +72,7 @@ class _FakeProvider(ProviderClient):
             choices=[
                 Choice(
                     message=Message(role=Role.ASSISTANT, content=self.response_text),
-                    finish_reason=FinishReason.STOP,
+                    finish_reason=self.finish_reason,
                 )
             ],
             usage=self.usage,
@@ -111,6 +113,15 @@ class _FakeHost:
 async def test_side_query_returns_none_when_provider_missing() -> None:
     host: SideQueryHost = _FakeHost(None, role_models={"fast": "fast-model"})
     assert await side_query(host, "hello") is None
+
+
+@pytest.mark.asyncio
+async def test_side_query_can_refuse_a_cut_off_answer() -> None:
+    provider = _FakeProvider("half an ans", finish_reason=FinishReason.LENGTH)
+    host = _FakeHost(provider)
+    ask = {"slot": "default", "allow_default_fallback": True}
+    assert await side_query(host, "write", **ask) == "half an ans"
+    assert await side_query(host, "write", **ask, complete_only=True) is None
 
 
 @pytest.mark.asyncio
