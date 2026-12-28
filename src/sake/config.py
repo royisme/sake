@@ -247,6 +247,8 @@ class Prefs(BaseModel):
     memory_extractor: bool | None = None
     codemode: Literal["off", "on", "only"] | None = None
     context_mode: Literal["off", "on"] | None = None
+    # Web search and page reading; ``None`` means on.
+    web_tools: bool | None = None
     voice: VoicePrefs | None = None
     # Claude Code's spelling is accepted so its settings block can be pasted.
     status_line: StatusLinePrefs | None = Field(
@@ -403,6 +405,7 @@ def effective_prefs(workspace: Path | str) -> Prefs:
         ),
         codemode=p.codemode if p.codemode is not None else g.codemode,
         context_mode=p.context_mode if p.context_mode is not None else g.context_mode,
+        web_tools=p.web_tools if p.web_tools is not None else g.web_tools,
         voice=merge_voice(g.voice, p.voice),
         status_line=merge_status_line(g.status_line, p.status_line),
     )
