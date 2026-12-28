@@ -102,9 +102,19 @@ class SelectionCopy(App[None]):
         if event.chain > 1:
             self._copy_screen_selection()
 
-    def copy_dragged(self, area: TextArea) -> None:
-        """Copy when a drag inside ``area`` ends; text areas select on their own."""
-        if area.selected_text.strip() and _enabled():
+    def capture_mouse(self, widget: Widget | None) -> None:
+        """Copy when a drag inside a text area ends.
+
+        Text areas keep their own selection and hold the mouse while it grows.
+        """
+        area = self.mouse_captured
+        super().capture_mouse(widget)
+        if (
+            widget is None
+            and isinstance(area, TextArea)
+            and area.selected_text.strip()
+            and _enabled()
+        ):
             self.copy_to_clipboard(area.selected_text)
 
     def on_text_area_changed(self, _event: TextArea.Changed) -> None:
