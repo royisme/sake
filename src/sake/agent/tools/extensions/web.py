@@ -256,13 +256,17 @@ def _search_error(
     response: httpx.Response, body: Any, *, has_key: bool
 ) -> ToolExecutionError:
     detail = body.get("detail", body) if isinstance(body, dict) else response.text
-    if isinstance(detail, dict):
-        detail = detail.get("error") or detail.get("message") or detail
+    # Seen as {"detail": {"error": "…"}} and {"error": {"message": "…"}}.
+    for name in ("error", "message"):
+        if isinstance(detail, dict):
+            detail = detail.get(name) or detail
     if not isinstance(detail, str):
         detail = json.dumps(detail, ensure_ascii=False)
     message = f"web search failed (HTTP {response.status_code})"
     if detail := " ".join(detail.split())[:500]:
         message += f": {detail}"
+    if wait := response.headers.get("retry-after"):
+        message += f" Retry after {wait} s."
     if response.status_code in {401, 403} and has_key:
         message += f" Check ${SEARCH_KEY_ENV}."
     elif response.status_code in {401, 403, 429, 432} and not has_key:

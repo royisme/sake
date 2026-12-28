@@ -150,6 +150,20 @@ async def test_search_errors_name_the_cause(
         await web_search_tool(WebSearchInput(query="q"))
 
 
+async def test_search_explains_the_keyless_limit(serve) -> None:
+    error = {"code": "ip_rate_limit_exceeded", "message": "Too many requests."}
+    serve(
+        lambda _r: httpx.Response(
+            429, json={"error": error}, headers={"retry-after": "60"}
+        )
+    )
+    with pytest.raises(ToolExecutionError) as raised:
+        await web_search_tool(WebSearchInput(query="q"))
+    assert str(raised.value).startswith(
+        "web search failed (HTTP 429): Too many requests. Retry after 60 s. Search is"
+    )
+
+
 async def test_search_reports_a_non_json_answer_and_no_network(serve) -> None:
     serve(lambda _r: httpx.Response(200, text="Sign up to continue"))
     with pytest.raises(ToolExecutionError, match="Sign up to continue"):
