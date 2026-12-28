@@ -33,6 +33,8 @@ _SEARCH_TIMEOUT_SECONDS = 30.0
 _MAX_DOWNLOAD_BYTES = 5_000_000
 _MAX_PAGE_BYTES = 50_000
 _MAX_SNIPPET_CHARS = 1_500
+_MAX_HEADER_URL_CHARS = 2_000
+_MAX_TITLE_CHARS = 300
 _HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
 _TEXT_TYPES = frozenset(
     {
@@ -177,7 +179,9 @@ async def read_url_tool(input_data: BaseModel) -> ToolOutput:
         )
     chunk, truncated = _cap_text(text[data.offset :], data.max_bytes)
     metadata["truncated"] = truncated or cut
-    header = f"URL: {final_url}\n" + (f"Title: {title}\n" if title else "")
+    header = f"URL: {final_url[:_MAX_HEADER_URL_CHARS]}\n"
+    if title:
+        header += f"Title: {title[:_MAX_TITLE_CHARS]}\n"
     notes = []
     if not text:
         notes.append("[No readable text; the page may need JavaScript.]")

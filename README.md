@@ -97,7 +97,7 @@ All memory files live as plain Markdown under `~/.sake/projects/<workspace>/memo
 
 ### Search the web
 
-`sake` can search (`web_search`) and read pages (`read_url`). Search uses [Tavily](https://tavily.com) and needs no key; set `TAVILY_API_KEY` for a higher limit. Queries go to Tavily, and pages are fetched straight from your machine. Turn both off with `/config set web_tools off`.
+`sake` can search (`web_search`) and read pages (`read_url`). Search uses [Tavily](https://tavily.com) and needs no key; set `TAVILY_API_KEY` for a higher limit. Queries go to Tavily, and pages are fetched straight from your machine. Turn both off with `/config set web_tools off`, then `/reload`. Add `--project` if this project has its own value.
 
 ### Select to copy
 

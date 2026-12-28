@@ -29,7 +29,7 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 - Add `!` shell mode to the TUI. The command runs through the `bash` tool without an approval prompt, and its output is added to the context without starting a model turn.
 - Fix prompts that contain square-bracket tags such as `[/b]`: the message was not shown and the turn never started.
 - Add footer states and composer methods for voice input.
-- Add web access: `web_search` finds pages, without an API key or with `TAVILY_API_KEY` for a higher limit, and `read_url` returns a page's readable text in parts. Turn both off with `/config set web_tools off`.
+- Add web access: `web_search` finds pages, without an API key or with `TAVILY_API_KEY` for a higher limit, and `read_url` returns a page's readable text in parts. Turn both off with `/config set web_tools off` and `/reload`.
 - Let a workspace extension replace a built-in tool of the same name.
 - Mark the selected row in every TUI menu with a pointer and a solid bar, and show the menu's keys in the footer. The old highlight only tinted the text, because its background color was always transparent.
 - Rename `/reasoning` to `/effort` and make it a slider: Left and Right adjust, Enter saves the level for the current model, `s` applies it to this session only, and `max` always lasts one session. `/effort auto` resets it, `/effort status` shows it, and `/reasoning` still works.

@@ -210,6 +210,16 @@ def test_html_links_follow_the_base_element() -> None:
     )
 
 
+def test_html_links_cannot_blow_up_the_text() -> None:
+    short_base = f"<base href='/{'b' * 1_900}/'>" + "<a href='x'>x</a> " * 20_000
+    text = html_to_text(short_base, "https://a.test")[1]
+    assert len(text) < 3_000_000
+    assert text.endswith("x x")
+
+    long_base = f"<base href='/{'b' * 100_000}/'><a href='x'>x</a>"
+    assert html_to_text(long_base, "https://a.test")[1] == "[x](https://a.test/x)"
+
+
 def test_html_skips_nested_hidden_elements_in_linear_time() -> None:
     n = 100_000
     page = "<p>a</p>" + "<svg>" * n + "<g></g>" * n + "</svg>" * n + "<p>b</p>"
@@ -253,6 +263,13 @@ async def test_read_url_follows_redirects_and_shows_the_final_url(serve) -> None
     serve(handler)
     out = await read_url_tool(ReadUrlInput(url="https://a.test/old"))
     assert out.content == "URL: https://b.test/new\nTitle: T\n\nhi"
+
+
+async def test_read_url_stays_within_the_tool_output_cap(serve) -> None:
+    serve(_html(f"<title>{'题' * 6_000}</title><p>{'x' * 90_000}"))
+    out = await read_url_tool(ReadUrlInput(url="https://a.test", max_bytes=50_000))
+    cap = web.read_url_definition().max_output_bytes
+    assert cap is not None and len(out.content.encode()) <= cap
 
 
 async def test_read_url_errors(serve, monkeypatch: pytest.MonkeyPatch) -> None:

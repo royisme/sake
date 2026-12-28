@@ -31,6 +31,9 @@ _BLOCKS = frozenset(
         "ul",
     }
 )
+# Short links against a long <base> could otherwise grow a page a thousandfold.
+_MAX_URL_CHARS = 2_000
+_MAX_LINK_CHARS_TOTAL = 2_000_000
 _SPACES = re.compile(r"[ \t\r\n\f\v\u00a0]+")
 _BLANK_LINES = re.compile(r"\n(?:[ \t]*\n){2,}")
 
@@ -43,6 +46,7 @@ class _TextExtractor(HTMLParser):
         self._base_url = base_url
         self._skipped = skipped
         self._has_base = False
+        self._link_chars_left = _MAX_LINK_CHARS_TOTAL
         # The outermost skipped element, and how deeply it nests in itself.
         self.skipping: str | None = None
         self._skip_depth = 0
@@ -107,7 +111,7 @@ class _TextExtractor(HTMLParser):
             self.parts.append(_SPACES.sub(" ", data))
 
     def _set_base(self, href: str | None) -> None:
-        if href and not self._has_base:
+        if href and len(href) <= _MAX_URL_CHARS and not self._has_base:
             self._has_base = True
             with suppress(ValueError):
                 self._base_url = urljoin(self._base_url, href.strip())
@@ -118,12 +122,15 @@ class _TextExtractor(HTMLParser):
         href, start = self._link
         self._link = None
         label = _SPACES.sub(" ", "".join(self.parts[start:])).strip()
+        if len(href) > _MAX_URL_CHARS or self._link_chars_left <= 0:
+            return
         try:
             target = urljoin(self._base_url, href)
         except ValueError:
             return
         if label and target.startswith(("http://", "https://")):
             self.parts[start:] = [f"[{label}]({target})"]
+            self._link_chars_left -= len(target)
 
 
 def _extract(
