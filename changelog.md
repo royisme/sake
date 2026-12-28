@@ -4,14 +4,13 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
-- Add web access: `web_search` finds pages, without an API key or with `TAVILY_API_KEY` for a higher limit, and `read_url` returns a page's readable text in parts. Turn both off with `/config set web_tools off`.
-- Let a workspace extension replace a built-in tool of the same name.
+- Add voice input: `/voice setup` connects a speech service (OpenAI, Groq, Qwen, Cohere, a local server, or a local command), `Ctrl+G` records, and a second model pass cleans up the transcript in the prompt before you send it.
+- Add `/voice mode`: `clean` tidies the transcript, and `article` writes an article from it on the main model. `/voice prompt` edits the prompt of either mode.
 - Print the session title and its `sake --resume <id>` command in the terminal after the TUI or the inline CLI exits. The TUI used to show it only on the screen that closes, and the inline CLI cut the id short.
 - Run the test suite in GitHub Actions on Python 3.11 to 3.14.
 - Run the test suite in parallel by default and measure coverage in GitHub Actions only.
 - Fix messages appearing twice when the TUI replays a session while another replay is still running.
 - Fix sidebar task rows wrapping when a scrollbar appears late.
-- Add voice input: `/voice setup` connects a speech service (OpenAI, Groq, Qwen, a local server, or a local command), `Ctrl+G` records, and a second model pass cleans up the transcript in the prompt before you send it.
 - Add `register_speech_service` to the extension API so a plugin can supply another speech service.
 - Add `/config` to browse, change, and reset settings, showing whether each value is a default, global, or from the project.
 - Write `settings.json` atomically so an interrupted save cannot corrupt it.
@@ -20,6 +19,8 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 - Add `!` shell mode to the TUI. The command runs through the `bash` tool without an approval prompt, and its output is added to the context without starting a model turn.
 - Fix prompts that contain square-bracket tags such as `[/b]`: the message was not shown and the turn never started.
 - Add footer states and composer methods for voice input.
+- Add web access: `web_search` finds pages, without an API key or with `TAVILY_API_KEY` for a higher limit, and `read_url` returns a page's readable text in parts. Turn both off with `/config set web_tools off`.
+- Let a workspace extension replace a built-in tool of the same name.
 
 - Make Code Mode work on Linux: a seccomp filter inside bubblewrap forbids subprocesses and further execs, and the worker now sees only the Python runtime instead of the whole filesystem.
 - Name the actual Linux requirements when the Code Mode sandbox cannot start.

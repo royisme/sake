@@ -92,7 +92,7 @@ Accessible via `api.context`:
 | `ctx.storage_dir` | Lazily created state directory (`<ws>/.sake/extensions/.state/<name>` for workspace extensions; `~/.sake/projects/<enc>/extensions/<name>` for built-ins). |
 | `ctx.active` / `ctx.assert_active()` | Indicates whether this extension generation is active; raises `RuntimeError` after `/reload` deactivation. |
 | `ctx.runtime` / `ctx.session_id` | Active `AgentSession` and session ID (asserts `active`). |
-| `await ctx.side_query(prompt, *, slot="fast", max_tokens=48, timeout_s=8.0, reasoning=ReasoningLevel.NONE, allow_default_fallback=False)` | Runs an untaped, single-shot completion against a role slot. Returns `None` when the slot is unset (unless `allow_default_fallback=True`), on timeout, or on provider error. Never writes to the tape. |
+| `await ctx.side_query(prompt, *, slot="fast", max_tokens=48, timeout_s=8.0, reasoning=ReasoningLevel.NONE, allow_default_fallback=False, complete_only=False)` | Runs an untaped, single-shot completion against a role slot. With `complete_only=True`, an answer cut off at `max_tokens` also returns `None`. Returns `None` when the slot is unset (unless `allow_default_fallback=True`), on timeout, or on provider error. Never writes to the tape. |
 | `ctx.spawn(key: str, coro)` | Runs a managed background `asyncio.Task` under `key`. Calling `spawn` with the same `key` cancels any unfinished task under that key. Uncaught task exceptions are logged without crashing the app. |
 | `ctx.cancel(key: str)` | Cancels an active background task by key. |
 | `await ctx.emit(event)` | Publishes a typed non-`RuntimeEvent` object onto `EventBus`. Passing a `RuntimeEvent` raises `TypeError`, because `RuntimeEvent` instances persist to the tape. |
@@ -156,7 +156,7 @@ Only `name` and `description` appear in the prompt catalog. The full body loads 
 
 ## 6. Speech Services for Voice Input
 
-The built-in `speech_services` extension registers three kinds: `openai` (any `/audio/transcriptions` endpoint, including Groq and local servers), `qwen` (Qwen ASR on Alibaba Model Studio), and `command` (a local program that prints the transcript). Another service is one class:
+The built-in `speech_services` extension registers four kinds: `openai` (any `/audio/transcriptions` endpoint, including Groq and local servers), `qwen` (Qwen ASR on Alibaba Model Studio), `cohere` (Cohere Transcribe), and `command` (a local program that prints the transcript). Another service is one class:
 
 ```python
 import httpx

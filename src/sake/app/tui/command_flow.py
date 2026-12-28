@@ -13,6 +13,7 @@ from sake.agent.loop import LoopStatus
 from sake.app.commands import SlashCommandRouter
 from sake.app.commands.effects import (
     ClearSessionEffect,
+    EditVoicePromptEffect,
     ForkSessionEffect,
     FrontendEffect,
     NewSessionEffect,
@@ -107,6 +108,8 @@ async def _apply_effect(app: Any, effect: FrontendEffect) -> None:
         await app._login_wizard()
     elif isinstance(effect, OpenVoiceSetupEffect):
         await voice_binding.open_setup(app.app)
+    elif isinstance(effect, EditVoicePromptEffect):
+        voice_binding.edit_prompt(app.app, effect.mode)
     elif isinstance(effect, RetryVoiceEffect):
         voice_binding.retry(app.app)
     elif isinstance(effect, SwitchThemeEffect):
@@ -254,28 +257,39 @@ async def sessions_picker(app: Any) -> None:
 
 async def editor_command(app: Any) -> None:
     """Open the composer text in $EDITOR, then load it back."""
+    composer = app.query_one("#prompt-input", Composer)
+    try:
+        text = edit_externally(app, composer.text)
+        if text is not None:
+            composer.text = text.rstrip("\n")
+    except OSError as exc:
+        await app._append_message("system", f"Editor failed: {exc}")
+    app._dock().focus_input()
+
+
+def edit_externally(app: Any, text: str) -> str | None:
+    """Edit ``text`` in $EDITOR; ``None`` when the editor reports a failure."""
     import os
+    import shlex
     import subprocess
     import tempfile
 
-    composer = app.query_one("#prompt-input", Composer)
     editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
     with tempfile.NamedTemporaryFile(
         mode="w", suffix=".md", delete=False, encoding="utf-8"
     ) as tmp:
-        tmp.write(composer.text)
+        tmp.write(text)
         tmp_path = tmp.name
     try:
         with app.suspend():
-            subprocess.run([editor, tmp_path], check=False)
+            done = subprocess.run([*shlex.split(editor), tmp_path], check=False)
+        if done.returncode != 0:
+            return None
         with open(tmp_path, encoding="utf-8") as fh:
-            composer.text = fh.read().rstrip("\n")
-    except OSError as exc:
-        await app._append_message("system", f"Editor failed: {exc}")
+            return fh.read()
     finally:
         with suppress(FileNotFoundError):
             os.unlink(tmp_path)
-    app._dock().focus_input()
 
 
 async def apply_theme(app: Any, args: list[str]) -> None:

@@ -6,10 +6,15 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, field_validator
 
 DEFAULT_VOICE_KEY = "ctrl+g"
 DEFAULT_MAX_SECONDS = 300
+
+# What the second pass does: tidy the words, or write an article from them.
+RevisionMode = Literal["clean", "article"]
 
 
 class VoiceService(BaseModel):
@@ -37,8 +42,10 @@ class VoicePrefs(BaseModel):
     # Comma-separated codes, e.g. ``zh,en`` for mixed speech. Unset = detect.
     language: str | None = None
     revise: bool | None = None
-    # Role slot for the revision pass; an unassigned slot uses the main model.
+    mode: RevisionMode | None = None
+    # Role slot per mode; an unassigned slot uses the main model.
     revise_role: str | None = None
+    article_role: str | None = None
     vocabulary: list[str] = Field(default_factory=list)
     key: str | None = None
     recorder: str | None = None
