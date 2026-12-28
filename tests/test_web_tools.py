@@ -1,6 +1,8 @@
 """web_search and read_url: requests, page text, errors, and registration."""
 
+import gzip
 import json
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -50,7 +52,7 @@ def serve(monkeypatch: pytest.MonkeyPatch) -> Callable[[Handler], list[httpx.Req
 def _html(body: str | bytes, content_type: str = "text/html") -> Handler:
     raw = body.encode() if isinstance(body, str) else body
     return lambda _request: httpx.Response(
-        200, content=raw, headers={"content-type": content_type}
+        200, stream=httpx.ByteStream(raw), headers={"content-type": content_type}
     )
 
 
@@ -103,6 +105,19 @@ async def test_search_sends_the_key_when_set(
     assert seen[0].headers["authorization"] == "Bearer tvly-test"
     assert "x-tavily-access-mode" not in seen[0].headers
     assert out.content == "No results."
+
+
+async def test_search_never_repeats_a_malformed_key(
+    serve, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = serve(lambda _r: httpx.Response(200, json={"results": []}))
+    monkeypatch.setenv(web.SEARCH_KEY_ENV, "tvly-secret\nmore")
+
+    with pytest.raises(ToolExecutionError, match="invalid characters") as error:
+        await web_search_tool(WebSearchInput(query="q"))
+
+    assert "secret" not in str(error.value)
+    assert seen == []
 
 
 async def test_search_passes_on_a_limit_explained_in_words(serve) -> None:
@@ -169,6 +184,24 @@ def test_html_becomes_text_with_absolute_links() -> None:
 
 def test_html_with_an_unclosed_nav_still_yields_text() -> None:
     assert html_to_text("<nav>Menu<p>Body text", "https://a.test")[1]
+    late = html_to_text("<p>Intro</p><nav>Menu<p>Main article", "https://a.test")[1]
+    assert "Intro" in late and "Main article" in late
+
+
+def test_html_links_follow_the_base_element() -> None:
+    page = "<base href='/docs/v2/'><base href='/no/'><a href='x.html'>x</a>"
+    assert html_to_text(page, "https://a.test/p") == (
+        "",
+        "[x](https://a.test/docs/v2/x.html)",
+    )
+
+
+def test_html_skips_nested_hidden_elements_in_linear_time() -> None:
+    n = 100_000
+    page = "<p>a</p>" + "<svg>" * n + "<g></g>" * n + "</svg>" * n + "<p>b</p>"
+    start = time.perf_counter()
+    assert html_to_text(page, "https://a.test")[1] == "a\n\nb"
+    assert time.perf_counter() - start < 20
 
 
 async def test_read_url_pages_through_a_long_text_without_loss(serve) -> None:
@@ -213,7 +246,7 @@ async def test_read_url_errors(serve, monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ToolExecutionError, match="cannot read application/pdf"):
         await read_url_tool(ReadUrlInput(url="https://a.test/f.pdf"))
 
-    serve(lambda _r: httpx.Response(404, text="gone"))
+    serve(lambda _r: httpx.Response(404, stream=httpx.ByteStream(b"gone")))
     with pytest.raises(ToolExecutionError, match=r"HTTP 404 from .*: gone"):
         await read_url_tool(ReadUrlInput(url="https://a.test/none"))
 
@@ -238,6 +271,27 @@ async def test_read_url_stops_downloading_at_the_cap(
     assert "x" * 10 in out.content and "x" * 11 not in out.content
     assert "cut off" in out.content
     assert out.metadata["truncated"] is True
+
+
+async def test_read_url_bounds_a_compressed_page(serve) -> None:
+    def packed(body: bytes, encoding: str = "gzip") -> Handler:
+        headers = {"content-type": "text/plain", "content-encoding": encoding}
+        return lambda _r: httpx.Response(
+            200, stream=httpx.ByteStream(gzip.compress(body)), headers=headers
+        )
+
+    seen = serve(packed(b"hello"))
+    out = await read_url_tool(ReadUrlInput(url="https://a.test"))
+    assert out.content.endswith("hello")
+    assert seen[0].headers["accept-encoding"] == "identity"
+
+    serve(packed(b"x" * 40_000_000))
+    _, body, cut = await web._download("https://a.test")
+    assert len(body) == web._MAX_DOWNLOAD_BYTES and cut
+
+    serve(packed(b"hello", "br"))
+    with pytest.raises(ToolExecutionError, match="cannot decode br"):
+        await read_url_tool(ReadUrlInput(url="https://a.test"))
 
 
 @pytest.fixture

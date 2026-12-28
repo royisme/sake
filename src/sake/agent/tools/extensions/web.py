@@ -5,6 +5,7 @@ import codecs
 import json
 import os
 import re
+import zlib
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -68,7 +69,8 @@ class ReadUrlInput(BaseModel):
     offset: int = Field(
         default=0, ge=0, description="Character to start at, to continue a long page."
     )
-    max_bytes: int = Field(default=20_000, gt=0, le=_MAX_PAGE_BYTES)
+    # At least one UTF-8 character must fit, or continuing would never advance.
+    max_bytes: int = Field(default=20_000, ge=4, le=_MAX_PAGE_BYTES)
     timeout_seconds: float = Field(default=20, gt=0, le=120)
 
 
@@ -82,6 +84,9 @@ async def web_search_tool(input_data: BaseModel) -> ToolOutput:
     """Search the web through Tavily, with or without an API key."""
     data = WebSearchInput.model_validate(input_data.model_dump())
     key = os.environ.get(SEARCH_KEY_ENV, "").strip()
+    if not (key.isascii() and key.isprintable()):
+        # The HTTP layer would quote such a key in its error message.
+        raise ToolExecutionError(f"${SEARCH_KEY_ENV} contains invalid characters")
     headers = (
         {"Authorization": f"Bearer {key}"}
         if key
@@ -141,6 +146,17 @@ async def read_url_tool(input_data: BaseModel) -> ToolOutput:
     try:
         async with asyncio.timeout(data.timeout_seconds):
             response, raw, cut = await _download(data.url)
+            final_url = str(response.url)
+            content_type = response.headers.get("content-type", "")
+            metadata: dict[str, Any] = {
+                "url": final_url,
+                "status": response.status_code,
+                "content_type": content_type or None,
+            }
+            # Parsing a large page takes seconds; keep the UI responsive.
+            title, text = await asyncio.to_thread(
+                _page_text, response, raw, final_url, metadata
+            )
     except TimeoutError as exc:
         raise ToolTimeoutError(
             "read_url timed out", metadata={"url": data.url}
@@ -148,14 +164,6 @@ async def read_url_tool(input_data: BaseModel) -> ToolOutput:
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         raise ToolExecutionError(_describe(exc), metadata={"url": data.url}) from exc
 
-    final_url = str(response.url)
-    content_type = response.headers.get("content-type", "")
-    metadata: dict[str, Any] = {
-        "url": final_url,
-        "status": response.status_code,
-        "content_type": content_type or None,
-    }
-    title, text = _page_text(response, raw, final_url, metadata)
     if response.is_error:
         excerpt = " ".join(text.split())[:300]
         message = f"HTTP {response.status_code} from {final_url}"
@@ -280,16 +288,34 @@ def _reject_unsupported_scheme(url: str) -> None:
 
 async def _download(url: str) -> tuple[httpx.Response, bytes, bool]:
     """Return the response, its body, and whether the body was cut short."""
+    headers = {"Accept": _ACCEPT, "Accept-Encoding": "identity"}
     async with (
         _client() as client,
-        client.stream("GET", url, headers={"Accept": _ACCEPT}) as response,
+        client.stream("GET", url, headers=headers) as response,
     ):
-        body = bytearray()
-        async for piece in response.aiter_bytes():
-            body += piece
-            if len(body) > _MAX_DOWNLOAD_BYTES:
-                return response, bytes(body[:_MAX_DOWNLOAD_BYTES]), True
-        return response, bytes(body), False
+        raw = bytearray()
+        async for piece in response.aiter_raw():
+            raw += piece
+            if len(raw) > _MAX_DOWNLOAD_BYTES:
+                break
+    body = _decompress(bytes(raw), response.headers.get("content-encoding", ""))
+    cut = len(raw) > _MAX_DOWNLOAD_BYTES or len(body) > _MAX_DOWNLOAD_BYTES
+    return response, body[:_MAX_DOWNLOAD_BYTES], cut
+
+
+def _decompress(raw: bytes, encoding: str) -> bytes:
+    """Undo compression a server applied unasked, never past the download cap."""
+    encoding = encoding.strip().lower()
+    if encoding in {"", "identity"}:
+        return raw
+    if encoding not in {"gzip", "x-gzip", "deflate"}:
+        raise ToolExecutionError(f"read_url cannot decode {encoding} content")
+    try:
+        # 32 + MAX_WBITS detects a gzip or a zlib header.
+        decoder = zlib.decompressobj(32 + zlib.MAX_WBITS)
+        return decoder.decompress(raw, _MAX_DOWNLOAD_BYTES + 1)
+    except zlib.error as exc:
+        raise ToolExecutionError(f"the page is badly compressed: {exc}") from exc
 
 
 def _page_text(

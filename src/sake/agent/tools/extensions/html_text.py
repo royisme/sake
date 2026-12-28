@@ -1,6 +1,7 @@
 """Turn an HTML page into compact Markdown-like text for the model."""
 
 import re
+from contextlib import suppress
 from html.parser import HTMLParser
 from urllib.parse import urljoin
 
@@ -41,17 +42,23 @@ class _TextExtractor(HTMLParser):
         self.parts: list[str] = []
         self._base_url = base_url
         self._skipped = skipped
-        self._skip_stack: list[str] = []
+        self._has_base = False
+        # The outermost skipped element, and how deeply it nests in itself.
+        self.skipping: str | None = None
+        self._skip_depth = 0
         self._pre_depth = 0
         self._in_title = False
         self._link: tuple[str, int] | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in self._skipped:
-            self._skip_stack.append(tag)
-        if self._skip_stack:
+        if self.skipping is not None:
+            self._skip_depth += tag == self.skipping
             return
-        if tag == "title":
+        if tag in self._skipped:
+            self.skipping, self._skip_depth = tag, 1
+        elif tag == "base":
+            self._set_base(dict(attrs).get("href"))
+        elif tag == "title":
             # An inline SVG may carry its own <title>; the page's comes first.
             self._in_title = not self.title
         elif tag == "pre":
@@ -74,10 +81,10 @@ class _TextExtractor(HTMLParser):
                 self._link = (href, len(self.parts))
 
     def handle_endtag(self, tag: str) -> None:
-        if self._skip_stack:
-            if tag in self._skip_stack:
-                while self._skip_stack.pop() != tag:
-                    pass
+        if self.skipping is not None:
+            self._skip_depth -= tag == self.skipping
+            if not self._skip_depth:
+                self.skipping = None
             return
         if tag == "title":
             self._in_title = False
@@ -90,7 +97,7 @@ class _TextExtractor(HTMLParser):
             self.parts.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if self._skip_stack:
+        if self.skipping is not None:
             return
         if self._in_title:
             self.title += data
@@ -98,6 +105,12 @@ class _TextExtractor(HTMLParser):
             self.parts.append(data)
         else:
             self.parts.append(_SPACES.sub(" ", data))
+
+    def _set_base(self, href: str | None) -> None:
+        if href and not self._has_base:
+            self._has_base = True
+            with suppress(ValueError):
+                self._base_url = urljoin(self._base_url, href.strip())
 
     def _close_link(self) -> None:
         if self._link is None:
@@ -113,19 +126,21 @@ class _TextExtractor(HTMLParser):
             self.parts[start:] = [f"[{label}]({target})"]
 
 
-def _extract(markup: str, base_url: str, skipped: frozenset[str]) -> tuple[str, str]:
+def _extract(
+    markup: str, base_url: str, skipped: frozenset[str]
+) -> tuple[str, str, str | None]:
     parser = _TextExtractor(base_url, skipped)
     parser.feed(markup)
     parser.close()
     lines = [line.rstrip() for line in "".join(parser.parts).split("\n")]
     text = _BLANK_LINES.sub("\n\n", "\n".join(lines)).strip()
-    return " ".join(parser.title.split()), text
+    return " ".join(parser.title.split()), text, parser.skipping
 
 
 def html_to_text(markup: str, base_url: str) -> tuple[str, str]:
     """Return ``(title, text)``, with links made absolute against ``base_url``."""
-    title, text = _extract(markup, base_url, _HIDDEN | _PAGE_CHROME)
-    if not text:
-        # An unclosed <nav> would otherwise swallow the whole page.
-        title, text = _extract(markup, base_url, _HIDDEN)
+    title, text, unclosed = _extract(markup, base_url, _HIDDEN | _PAGE_CHROME)
+    if not text or unclosed in _PAGE_CHROME:
+        # An unclosed <nav> would otherwise swallow the rest of the page.
+        title, text, _ = _extract(markup, base_url, _HIDDEN)
     return title, text
