@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
+from sake import config
 from sake.provider import model_registry
 from sake.provider.client import ProviderClient
 from sake.provider.types import ReasoningLevel
@@ -25,12 +26,19 @@ class ProviderOptionsHost(Protocol):
 
 
 def effective_reasoning(owner: ProviderOptionsHost) -> ReasoningLevel:
-    """Resolve the thinking effort for the next run."""
-    if owner._reasoning_override is not None:
-        return owner._reasoning_override
-    if owner.provider is not None and owner.provider.config.reasoning is not None:
-        return owner.provider.config.reasoning
-    return model_registry.default_reasoning(owner.model)
+    """Resolve the effort: this session > saved for the model > profile > default."""
+    level = owner._reasoning_override or saved_effort(owner.model)
+    if level is None and owner.provider is not None:
+        level = owner.provider.config.reasoning
+    if level is None:
+        return model_registry.default_reasoning(owner.model)
+    return model_registry.fit_effort(owner.model, level)
+
+
+def saved_effort(model: str | None) -> ReasoningLevel | None:
+    """Return the level ``/effort`` saved for ``model``."""
+    saved = config.load_prefs().model_effort.get(model) if model else None
+    return ReasoningLevel(saved) if saved else None
 
 
 def effective_max_tokens(owner: ProviderOptionsHost) -> int | None:

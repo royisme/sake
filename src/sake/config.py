@@ -27,13 +27,17 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, Field, model_validator
 
+from sake.statusline_config import StatusLinePrefs, merge_status_line
 from sake.voice_config import VoicePrefs, VoiceService, merge_voice
 
 _CRON_VALIDATION_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
 DEFAULT_SESSION_MAX_STEPS = 60
+
+# Same values as ``ReasoningLevel``, which would pull the provider SDKs in here.
+EffortLevel = Literal["none", "low", "medium", "high", "xhigh", "max"]
 
 
 def config_dir() -> Path:
@@ -221,6 +225,8 @@ class Prefs(BaseModel):
     compact_mode: Literal["sake", "codex", "claude"] | None = None
     compact_at_context_fraction: float | None = None
     prune_tool_output: bool | None = None
+    # Effort level saved per model id by /effort. Global-only, like the theme.
+    model_effort: dict[str, EffortLevel] = Field(default_factory=dict)
     # TUI color theme (a Textual theme name). Global-only: it follows the user's
     # terminal, not the project, so it stays out of effective_prefs.
     theme: str | None = None
@@ -240,6 +246,10 @@ class Prefs(BaseModel):
     codemode: Literal["off", "on", "only"] | None = None
     context_mode: Literal["off", "on"] | None = None
     voice: VoicePrefs | None = None
+    # Claude Code's spelling is accepted so its settings block can be pasted.
+    status_line: StatusLinePrefs | None = Field(
+        default=None, validation_alias=AliasChoices("status_line", "statusLine")
+    )
 
 
 def global_skills_dir() -> Path:
@@ -392,6 +402,7 @@ def effective_prefs(workspace: Path | str) -> Prefs:
         codemode=p.codemode if p.codemode is not None else g.codemode,
         context_mode=p.context_mode if p.context_mode is not None else g.context_mode,
         voice=merge_voice(g.voice, p.voice),
+        status_line=merge_status_line(g.status_line, p.status_line),
     )
 
 

@@ -958,6 +958,10 @@ class TestInlineAppKeys:
             (Keys.ControlO,),
             (Keys.ControlD,),
             (Keys.ControlL,),
+            (Keys.ShiftUp,),
+            (Keys.ShiftDown,),
+            (Keys.ControlX, "="),
+            (Keys.ControlX, "-"),
         }
 
     def test_ctrl_c_clears_a_non_empty_draft(self) -> None:
@@ -1188,6 +1192,19 @@ class TestInlineAppLoop:
         fake.host = FakeHost(HostRunStatus.RUNNING)
         await fake.run_async()
         assert "still here" in fake.runtime.submitted
+
+    @pytest.mark.parametrize("kind", ["user", "meta_update"])
+    async def test_goodbye_offers_resume_only_for_a_conversation(
+        self, kind: str
+    ) -> None:
+        runtime = FakeRuntime([SimpleNamespace(kind_value=kind, payload={})])
+        fake = make_app(runtime=runtime, prompt_session=FakePromptSession([EOFError()]))
+        await fake.run_async()
+        banner = fake.renderer.last("print_goodbye")
+        if kind == "user":
+            assert f"sake --inline --resume {fake.session_id}" in banner
+        else:
+            assert banner is None
 
     async def test_run_async_stops_when_the_exit_is_confirmed(self) -> None:
         fake = make_app(

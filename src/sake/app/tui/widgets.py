@@ -26,6 +26,7 @@ from sake.app.tui.composer_edit import (
     replace_dictation,
 )
 from sake.app.tui.edit_keys import HISTORY_KEYS, EditKeys, handle_history_key
+from sake.app.tui.effort_keys import handle_effort_key
 from sake.app.tui.file_complete import handle_file_mention_key
 from sake.app.tui.input_history import InputHistory
 from sake.app.tui.paste_store import PasteStore
@@ -64,6 +65,7 @@ class Composer(TextArea):
         self.pastes = PasteStore()
         self.shell_mode = False
         self._edit_keys = EditKeys(self)
+        self.effort_prefix = False
 
     @property
     def input_history_browsing(self) -> bool:
@@ -338,6 +340,8 @@ class Composer(TextArea):
                 self.insert(self.suggestion)
             return
         if ac is not None and ac.display and self._handle_autocomplete_key(ac, event):
+            return
+        if handle_effort_key(self, event):
             return
         if (
             event.key == "up"

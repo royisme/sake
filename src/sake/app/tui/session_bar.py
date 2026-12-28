@@ -13,6 +13,7 @@ from textual import events
 from textual.visual import VisualType
 from textual.widgets import Static
 
+from sake.app.tui.statusbar_data import _runtime_reasoning
 from sake.app.tui.textutil import truncate_plain as _truncate_plain
 from sake.app.tui.theme import SakeTheme, get_theme, theme_for_app
 
@@ -27,6 +28,7 @@ class SessionBarData:
     model: str | None = None
     provider: str | None = None
     title: str | None = None
+    effort: str | None = None
 
 
 def _left_segments(
@@ -55,6 +57,8 @@ def _right_text(
     if not data.model:
         return out
     out.append(_short_model_name(data.model), style=theme.get("fg2"))
+    if data.effort:
+        out.append(f" · {data.effort}", style=theme.get("muted"))
     return out
 
 
@@ -238,6 +242,7 @@ def build_session_bar_data(
         model=model,
         provider=_provider_name(runtime, model),
         title=title,
+        effort=_runtime_reasoning(runtime),
     )
 
 

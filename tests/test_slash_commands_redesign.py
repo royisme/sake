@@ -462,41 +462,6 @@ async def test_provider_refresh_no_arg_refreshes_all(
 
 
 @pytest.mark.asyncio
-async def test_reasoning_picker_select_noop_esc_and_headless(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    runtime = _make_runtime(tmp_path, monkeypatch)
-    current = runtime.effective_reasoning()
-    headless = await _router(runtime).run("/reasoning")
-    assert headless.message == f"Reasoning: {current.value}"
-
-    picker = _PickerStub("high" if current.value != "high" else "low")
-    chosen = await _router(runtime, frontend="tui", picker=picker).run("/reasoning")
-    assert picker.requests[0].prompt == "Select reasoning level"
-    assert [o.value for o in picker.requests[0].options] == [
-        "none",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-    ]
-    assert runtime.effective_reasoning().value in ("high", "low")
-    assert "Reasoning set to" in chosen.message
-
-    same_level = runtime.effective_reasoning().value
-    noop = await _router(runtime, frontend="tui", picker=_PickerStub(same_level)).run(
-        "/reasoning"
-    )
-    assert noop.message == f"Reasoning already set to {same_level}."
-
-    esc = await _router(runtime, frontend="tui", picker=_PickerStub(None)).run(
-        "/reasoning"
-    )
-    assert esc.message == ""
-
-
-@pytest.mark.asyncio
 async def test_rewind_picker_lists_checkpoints_and_user_turns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

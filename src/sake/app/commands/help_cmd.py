@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from sake.app.commands.catalog import FrontendKind, entry_visible_on_frontend
-from sake.app.commands.dispatch import COMMANDS, CommandEntry
+from sake.app.commands.dispatch import COMMANDS, RENAMED, CommandEntry
 
 _GROUP_TITLES: dict[str, str] = {
     "core": "Core",
@@ -105,6 +105,8 @@ def _format_single(
     custom_commands: Mapping[str, Any] | None,
 ) -> str:
     name = raw_name.lstrip("/")
+    if name not in (custom_commands or {}):
+        name = RENAMED.get(name, name)
     entry = COMMANDS.get(name)
     if entry is not None:
         lines = [entry.signature]

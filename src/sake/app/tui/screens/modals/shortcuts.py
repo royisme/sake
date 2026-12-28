@@ -71,6 +71,8 @@ SHORTCUT_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         (
             ("Shift+Tab", "Cycle mode (Auto → Plan → Ask)"),
             ("Alt+P", "Cycle model"),
+            ("Shift+↑ / Shift+↓", "Raise / lower effort"),
+            ("Ctrl+X then = / -", "Raise / lower effort"),
             ("F2", "Toggle workspace sidebar"),
             ("F6", "Switch input/sidebar focus"),
             ("? / F1", "Shortcuts help"),

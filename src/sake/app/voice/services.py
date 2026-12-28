@@ -28,6 +28,7 @@ from sake.redact import redact_text
 from sake.voice_config import VoiceService
 
 OPENAI_BASE_URL = "https://api.openai.com/v1"
+COHERE_BASE_URL = "https://api.cohere.com/v2"
 _TIMEOUT = httpx.Timeout(90.0, connect=10.0)
 _COMMAND_TIMEOUT_S = 180.0
 # Whisper reads at most 224 prompt tokens; stay well inside that.
@@ -75,6 +76,15 @@ PRESETS: tuple[Preset, ...] = (
         "",
         "DASHSCOPE_API_KEY",
         "Base URL: copy your workspace's compatible-mode/v1 address.",
+    ),
+    Preset(
+        "cohere",
+        "Cohere Transcribe",
+        "cohere",
+        "cohere-transcribe-2.0",
+        COHERE_BASE_URL,
+        "CO_API_KEY",
+        "Leave the key blank to use $CO_API_KEY. It takes no list of terms.",
     ),
     Preset(
         "local",
@@ -137,7 +147,7 @@ async def _post(
         raise VoiceError("The speech service did not answer in time.") from exc
     except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
         raise VoiceError(f"Cannot reach the speech service: {exc}") from exc
-    if response.status_code in (401, 403):
+    if response.status_code in (401, 403, 498):
         raise VoiceError(f"The speech service rejected the key: {_reason(response)}")
     if response.is_error:
         raise VoiceError(
@@ -151,6 +161,8 @@ async def _post(
 
 class OpenAISpeech:
     """``POST /audio/transcriptions``: OpenAI, Groq, and compatible servers."""
+
+    default_base_url = OPENAI_BASE_URL
 
     def __init__(self, service: VoiceService) -> None:
         self._service = service
@@ -176,7 +188,7 @@ class OpenAISpeech:
         body = await _post(
             self._service,
             "audio/transcriptions",
-            base_url=self._service.base_url or OPENAI_BASE_URL,
+            base_url=self._service.base_url or self.default_base_url,
             data=self._fields(request),
             files={"file": ("speech.wav", request.wav, "audio/wav")},
         )
@@ -184,6 +196,22 @@ class OpenAISpeech:
         if not isinstance(text, str):
             raise VoiceError("The speech service answered without any text.")
         return text.strip()
+
+
+class CohereSpeech(OpenAISpeech):
+    """Cohere Transcribe: the same route, but ``language`` is required.
+
+    It takes no vocabulary, so terms are only corrected by the revision pass.
+    """
+
+    default_base_url = COHERE_BASE_URL
+
+    def _fields(self, request: SpeechRequest) -> dict[str, Any]:
+        one = len(request.languages) == 1
+        return {
+            "model": self._service.model or "cohere-transcribe-2.0",
+            "language": request.languages[0].split("-")[0] if one else "auto",
+        }
 
 
 class QwenSpeech:
@@ -277,6 +305,7 @@ class CommandSpeech:
 BUILTIN_SERVICES: dict[str, SpeechServiceFactory] = {
     "openai": OpenAISpeech,
     "qwen": QwenSpeech,
+    "cohere": CohereSpeech,
     "command": CommandSpeech,
 }
 

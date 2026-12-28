@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from rich.console import RenderableType
@@ -112,13 +113,24 @@ class StatusBar(Static):
     """Right-hand end of the footer: branch, background jobs, context use."""
 
     _data: StatusBarData = StatusBarData(pwd="")
+    _latest: StatusBarData = _data
     _rendered = False
+    _custom_active = False
 
     DEFAULT_CSS = """
     StatusBar { width: auto; height: 1; color: $text-muted; }
     """
 
+    def set_custom_active(self, active: bool) -> None:
+        """Leave branch and context to the custom status line while it shows."""
+        if self._custom_active != active:
+            self._custom_active = active
+            self.update(self._latest)
+
     def update(self, data: StatusBarData) -> None:  # type: ignore[override]
+        self._latest = data
+        if self._custom_active:
+            data = replace(data, branch=None, ctx_used=None, ctx_pct=None)
         if self._rendered and data == self._data:
             return
         previous = self._build_text(self._data, 0).cell_len
