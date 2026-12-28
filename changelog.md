@@ -4,6 +4,8 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+- Show a pill over the transcript while you are scrolled up, with the number of new lines and a preview of the newest one. Click it or press `Ctrl+End` to jump to the latest output and follow it again. Sending a prompt does this too.
+- Fix the TUI no longer following new output after `PgUp` or `PgDn` was pressed with nothing left to scroll.
 - Copy text in the TUI as soon as you select it, with a confirmation in the footer. `Ctrl+C` copies while text is selected instead of interrupting or clearing the draft. Turn copy on select off with `/config set copy_on_select off`.
 - Fix copying in terminals that ignore OSC 52, such as macOS Terminal, and copy to your own machine over SSH, including the code block `Copy` button.
 - Fix tool output and reasoning folding or unfolding when you drag to select text in them.

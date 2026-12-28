@@ -151,7 +151,7 @@ async def run_shell(app: Any, command: str) -> None:
 
 def submit_shell(dock: DockView) -> None:
     """Start the composer's shell command when nothing else is running."""
-    from sake.app.tui import turns
+    from sake.app.tui import chrome, turns
 
     controller, composer = dock._controller, dock.composer
     command = composer.pastes.expand(composer.text).strip()
@@ -167,6 +167,7 @@ def submit_shell(dock: DockView) -> None:
         dock.app.notify("Shell commands are not available here.", severity="warning")
         return
     composer.clear_after_submit()
+    chrome.anchor_transcript(controller)
     task = asyncio.create_task(run_shell(controller, command))
     controller._shell_task = task
 

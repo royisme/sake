@@ -24,6 +24,8 @@ APP_CSS = """
     width: 1fr;
     height: 1fr;
     layer: base;
+    layers: base overlay;
+    align: center bottom;
 }
 
 #sidebar {

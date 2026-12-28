@@ -293,6 +293,7 @@ class SessionController:
         images: tuple[ImageAttachment, ...] = (),
         busy_mode: BusyMode | None = None,
     ) -> None:
+        chrome.anchor_transcript(self)
         turns.start_turn(self, text, images=images, busy_mode=busy_mode)
 
     @property
