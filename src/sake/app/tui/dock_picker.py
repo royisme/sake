@@ -18,6 +18,8 @@ from textual.widgets.option_list import Option
 
 from sake.agent.harness.ask import Choice, Question
 from sake.app.commands.picker import PickerOption, PickerRequest
+from sake.app.tui.level_slider import LevelSlider
+from sake.app.tui.menu_list import MenuList
 
 PickerInput = Question | PickerRequest
 
@@ -70,11 +72,12 @@ class DockPicker(Vertical):
         height: auto;
         max-height: 14;
         min-height: 1;
-        padding: 0 2;
+        padding: 0 2 0 0;
         background: transparent;
         border: none;
     }
     DockPicker Static#picker-prompt {
+        padding-left: 2;
         color: $text-muted;
         height: auto;
         display: none;
@@ -87,7 +90,7 @@ class DockPicker(Vertical):
         height: 1;
         margin-top: 0;
         border: none;
-        padding: 0;
+        padding: 0 0 0 2;
         background: transparent;
         color: $text;
     }
@@ -101,17 +104,12 @@ class DockPicker(Vertical):
         border: none;
         padding: 0;
     }
-    DockPicker OptionList#picker-options > .option-list--option-highlighted {
-        background: $boost;
-        color: $secondary;
-        text-style: bold;
-    }
     DockPicker Input#picker-custom-input {
         display: none;
         height: 1;
         margin-top: 0;
         border: none;
-        padding: 0;
+        padding: 0 0 0 2;
         background: transparent;
         color: $text;
     }
@@ -122,7 +120,7 @@ class DockPicker(Vertical):
         display: none;
         height: auto;
         color: $text-muted;
-        padding-top: 0;
+        padding-left: 2;
     }
     DockPicker Static#picker-footer.visible {
         display: block;
@@ -140,6 +138,7 @@ class DockPicker(Vertical):
         self._custom_label: str = _CUSTOM_LABEL
         self._searchable: bool = False
         self._session_controls: bool = False
+        self._slider: bool = False
 
     @property
     def is_open(self) -> bool:
@@ -148,7 +147,8 @@ class DockPicker(Vertical):
     def compose(self) -> ComposeResult:
         yield Static("", id="picker-prompt")
         yield _PickerFilterInput(id="picker-filter-input", placeholder="Filter…")
-        yield OptionList(id="picker-options", markup=False)
+        yield LevelSlider(id="picker-slider")
+        yield MenuList(id="picker-options", markup=False)
         yield Input(
             placeholder=_CUSTOM_PLACEHOLDER,
             id="picker-custom-input",
@@ -158,6 +158,10 @@ class DockPicker(Vertical):
     @property
     def _option_list(self) -> OptionList:
         return self.query_one("#picker-options", OptionList)
+
+    @property
+    def _level_slider(self) -> LevelSlider:
+        return self.query_one("#picker-slider", LevelSlider)
 
     @property
     def _custom_input(self) -> Input:
@@ -221,7 +225,12 @@ class DockPicker(Vertical):
         ol = self._option_list
         if ol.option_count > 0:
             ol.highlighted = 0
-        ol.display = True
+        self._slider = isinstance(question, PickerRequest) and question.slider
+        ol.display = not self._slider
+        slider = self._level_slider
+        slider.display = self._slider
+        if isinstance(question, PickerRequest) and question.slider:
+            slider.set_options(question.options, question.initial)
 
         ci = self._custom_input
         ci.value = ""
@@ -269,6 +278,8 @@ class DockPicker(Vertical):
             return
         if self._in_custom_mode:
             self._custom_input.focus()
+        elif self._slider:
+            self._level_slider.focus()
         elif self._searchable:
             self._filter_input.focus()
         else:
@@ -310,6 +321,11 @@ class DockPicker(Vertical):
         """Enter or click: resolve with the option's id (== choice value)."""
         event.stop()
         self._select_option(str(event.option.id))
+
+    def on_level_slider_chosen(self, event: LevelSlider.Chosen) -> None:
+        """Resolve with the level the slider settled on."""
+        event.stop()
+        self._resolve(event.value)
 
     def on_input_changed(self, event: Input.Changed) -> None:
         """Filter the option list as the user types in the filter input."""

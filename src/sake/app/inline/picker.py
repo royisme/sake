@@ -23,8 +23,9 @@ from rich.cells import cell_len, chop_cells
 
 from sake import auth
 from sake.agent.harness.ask import Choice, Question
-from sake.app.commands.picker import PickerOption, PickerRequest
+from sake.app.commands.picker import SESSION_ONLY, PickerOption, PickerRequest
 from sake.app.inline.actions import create_inline_output
+from sake.app.level_track import layout_track
 from sake.provider.exceptions import LlmError
 
 InlinePickerInput = Question | PickerRequest
@@ -33,6 +34,7 @@ MAX_VISIBLE_OPTIONS = 10
 CUSTOM_LABEL = "+ Custom model…"
 PROVIDER_TYPES = ("openai", "anthropic", "google")
 FOOTER = "↑/↓ move · Enter select · Esc cancel"
+SLIDER_FOOTER = "←/→ adjust · Enter save as default · s this session only · Esc cancel"
 CUSTOM_FOOTER = "Enter confirm · Esc back"
 SELECTED = "› "  # noqa: RUF001 - accent caret
 
@@ -59,12 +61,18 @@ class _Picker:
         self.index = 0
         self.scroll = 0
         self.custom = False
+        self.slider = False
         self.result: str | None = None
         if isinstance(question, PickerRequest):
             self._custom_choice: Choice | PickerOption = PickerOption(
                 label=question.custom_label, value="__custom_value__"
             )
-            self._footer_text = question.footer_hint or FOOTER
+            self.slider = question.slider
+            default_footer = SLIDER_FOOTER if question.slider else FOOTER
+            self._footer_text = question.footer_hint or default_footer
+            values = [option.value for option in question.options]
+            if question.initial in values:
+                self.index = values.index(question.initial)
         else:
             self._custom_choice = _CUSTOM
             self._footer_text = FOOTER
@@ -81,6 +89,34 @@ class _Picker:
     def selected(self) -> Choice | PickerOption | None:
         rows = self.rows()
         return rows[self.index] if 0 <= self.index < len(rows) else None
+
+    def slide(self, delta: int) -> None:
+        """Move without wrapping, so the ends of the scale feel like ends."""
+        self.index = max(0, min(self.index + delta, len(self.rows()) - 1))
+
+    def slider_lines(self, width: int) -> StyleAndTextTuples:
+        rows = self.rows()
+        track = layout_track([row.label for row in rows], self.index, width - 1)
+        lines: StyleAndTextTuples = [
+            ("class:header", track.ends + "\n"),
+            ("class:header", track.rail[0]),
+            ("class:filter", track.rail[1]),
+            ("class:header", track.rail[2] + "\n"),
+        ]
+        for index, cell in enumerate(track.labels):
+            if index != self.index:
+                lines.append(("", cell))
+                continue
+            label = rows[index].label
+            start = max(0, cell.index(label) - 1)
+            end = cell.index(label) + len(label) + 1
+            lines += [
+                ("", cell[:start]),
+                ("class:selected", cell[start:end]),
+                ("", cell[end:]),
+            ]
+        note = getattr(rows[self.index], "description", "")
+        return [*lines, ("class:header", f"\n{note}")]
 
     def move(self, delta: int) -> None:
         if rows := self.rows():
@@ -126,6 +162,8 @@ class _Picker:
         return [("class:footer", CUSTOM_FOOTER if self.custom else self._footer_text)]
 
     def list_lines(self, width: int) -> StyleAndTextTuples:
+        if self.slider:
+            return self.slider_lines(width)
         start, end = self.viewport()
         rows = self.rows()
         fragments: StyleAndTextTuples = []
@@ -267,6 +305,24 @@ def _build_app(state: _Picker, input: Any, output: Any) -> Application[None]:
         if not state.custom:
             state.move(1)
             event.app.invalidate()
+
+    if state.slider:
+
+        @bindings.add("left")
+        def _left(event: Any) -> None:
+            state.slide(-1)
+            event.app.invalidate()
+
+        @bindings.add("right")
+        def _right(event: Any) -> None:
+            state.slide(1)
+            event.app.invalidate()
+
+        @bindings.add("s")
+        def _session_only(event: Any) -> None:
+            if (choice := state.selected()) is not None:
+                state.result = SESSION_ONLY + choice.value
+                event.app.exit()
 
     @bindings.add("pageup")
     def _page_up(event: Any) -> None:

@@ -20,7 +20,13 @@ from sake.agent.runtime.nested import current_active_model_spec
 from sake.agent.tools.types import ToolExecutionError
 from sake.provider.exceptions import LlmError
 from sake.provider.model_registry import vision_support
-from sake.provider.types import ImageAttachment, Message, ReasoningLevel, Role
+from sake.provider.types import (
+    FinishReason,
+    ImageAttachment,
+    Message,
+    ReasoningLevel,
+    Role,
+)
 from sake.roles import resolve_role_model
 
 logger = logging.getLogger(__name__)
@@ -101,9 +107,13 @@ async def side_query(
     timeout_s: float = 8.0,
     reasoning: ReasoningLevel = ReasoningLevel.NONE,
     allow_default_fallback: bool = False,
+    complete_only: bool = False,
     caller: str = "extension",
 ) -> str | None:
-    """Run an unprojected, single-shot completion against a role slot."""
+    """Run an unprojected, single-shot completion against a role slot.
+
+    ``complete_only`` returns ``None`` instead of an answer cut off at the limit.
+    """
     if owner.provider is None:
         return None
     if (
@@ -144,6 +154,12 @@ async def side_query(
                     if response.choices
                     else ""
                 )
+                if complete_only and any(
+                    choice.finish_reason == FinishReason.LENGTH
+                    for choice in response.choices
+                ):
+                    logger.debug("side_query %s hit max_tokens", slot)
+                    text = ""
                 usage = response.usage
                 if usage is not None:
                     prompt_tokens = usage.prompt_tokens or 0

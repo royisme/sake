@@ -10,7 +10,9 @@ from rich.text import Text
 
 from sake.app.tui.theme import SakeTheme
 
-VoicePhase = Literal["idle", "recording", "transcribing", "revising", "error"]
+VoicePhase = Literal[
+    "idle", "recording", "transcribing", "revising", "writing", "error"
+]
 
 _BARS = "▁▂▃▄▅▆▇█"
 _METER_CELLS = 12
@@ -18,6 +20,7 @@ _LABELS: dict[str, tuple[str, str]] = {
     "recording": ("● Recording", "red"),
     "transcribing": ("◌ Transcribing…", "yellow"),
     "revising": ("✎ Polishing…", "teal"),
+    "writing": ("✎ Writing the article…", "teal"),
     "error": ("✗ Voice input failed", "red"),
 }
 

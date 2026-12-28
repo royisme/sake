@@ -36,6 +36,9 @@ _CRON_VALIDATION_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
 DEFAULT_SESSION_MAX_STEPS = 60
 
+# Same values as ``ReasoningLevel``, which would pull the provider SDKs in here.
+EffortLevel = Literal["none", "low", "medium", "high", "xhigh", "max"]
+
 
 def config_dir() -> Path:
     """Return the sake home (``~/.sake`` by default), creating it with mode 0o700.
@@ -222,6 +225,8 @@ class Prefs(BaseModel):
     compact_mode: Literal["sake", "codex", "claude"] | None = None
     compact_at_context_fraction: float | None = None
     prune_tool_output: bool | None = None
+    # Effort level saved per model id by /effort. Global-only, like the theme.
+    model_effort: dict[str, EffortLevel] = Field(default_factory=dict)
     # TUI color theme (a Textual theme name). Global-only: it follows the user's
     # terminal, not the project, so it stays out of effective_prefs.
     theme: str | None = None

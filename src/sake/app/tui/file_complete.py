@@ -22,6 +22,8 @@ from sake.app.tui.file_index import (
     resolve_mention,
     truncate_middle_path,
 )
+from sake.app.tui.key_hints import KeyHint
+from sake.app.tui.menu_list import MenuList
 from sake.provider.media import IMAGE_EXTENSIONS
 
 _DEFAULT_LIMIT = 20
@@ -41,7 +43,7 @@ class _FileOption(Option):
         super().__init__(text, id=rel_path)
 
 
-class FileMentionAutocomplete(OptionList):
+class FileMentionAutocomplete(MenuList):
     """Filtered ``@`` file-mention dropdown rendered above the composer."""
 
     DEFAULT_CSS = """
@@ -50,18 +52,20 @@ class FileMentionAutocomplete(OptionList):
         height: auto;
         max-height: 10;
         min-height: 1;
-        padding: 0 2;
+        padding: 0 2 0 0;
         background: transparent;
         border: none;
     }
     FileMentionAutocomplete:focus {
         border: none;
     }
-    FileMentionAutocomplete > .option-list--option-highlighted {
-        background: $boost;
-        color: $secondary;
-    }
     """
+
+    KEY_HINTS = (
+        KeyHint("↑/↓", "Select"),
+        KeyHint("Enter", "Insert"),
+        KeyHint("Esc", "Close"),
+    )
 
     class Selected(Message):
         """Posted when the user chooses a file with Tab, Enter, or click."""

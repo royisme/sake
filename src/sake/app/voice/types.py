@@ -10,7 +10,9 @@ from sake.voice_config import VoiceService
 
 SAMPLE_RATE = 16_000
 
-VoicePhase = Literal["idle", "recording", "transcribing", "revising", "error"]
+VoicePhase = Literal[
+    "idle", "recording", "transcribing", "revising", "writing", "error"
+]
 
 
 class VoiceError(Exception):
@@ -53,4 +55,8 @@ class VoiceSink(Protocol):
 
     def replace(self, handle: Any, expected: str, text: str) -> bool:
         """Swap ``expected`` for ``text``; ``False`` if the person edited it."""
+        ...
+
+    def append(self, text: str) -> None:
+        """Add ``text`` after everything else in the prompt."""
         ...
