@@ -172,7 +172,7 @@ Full layer rules, tape projection invariants, and trust boundaries are documente
 |---|---|
 | `sake` | Start the full-screen Textual TUI (default) |
 | `sake --inline` | Start the primary-buffer inline CLI |
-| `sake --continue` / `--resume <id>` | Resume the latest or a specific session |
+| `sake --continue` / `--resume <id>` | Resume the latest or a specific session (`sake` prints this command when you exit) |
 | `sake login <profile> -p <provider>` | Save credentials in `~/.sake/auth.json` and choose a default model |
 | `sake serve --channel acp` | Serve the Agent Client Protocol over stdio |
 | `sake serve --channel telegram` | Serve the Telegram channel |
