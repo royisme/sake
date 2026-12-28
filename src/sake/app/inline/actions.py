@@ -37,6 +37,7 @@ from sake.app.commands.effects import (
     SwitchProfileEffect,
     SyncTranscriptEffect,
 )
+from sake.app.commands.effort_cmd import step_effort
 from sake.app.commands.picker import PickerOption, PickerRequest
 from sake.host import AgentHost, HostConfig, scheduler
 from sake.profile import ProfileRegistry
@@ -140,6 +141,21 @@ def build_key_bindings(
         text = message or "Need two configured models to cycle (/model)."
         emit_in_prompt(event, lambda: app._say(text))
         event.app.invalidate()
+
+    def _step_effort(event: Any, delta: int) -> None:
+        message = step_effort(app._require_runtime(), delta)
+        emit_in_prompt(event, lambda: app._say(message))
+        event.app.invalidate()
+
+    @bindings.add("s-up")
+    @bindings.add("c-x", "=")
+    def _raise_effort(event: Any) -> None:
+        _step_effort(event, 1)
+
+    @bindings.add("s-down")
+    @bindings.add("c-x", "-")
+    def _lower_effort(event: Any) -> None:
+        _step_effort(event, -1)
 
     @bindings.add("c-o")
     def _expand(event: Any) -> None:

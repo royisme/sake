@@ -958,6 +958,10 @@ class TestInlineAppKeys:
             (Keys.ControlO,),
             (Keys.ControlD,),
             (Keys.ControlL,),
+            (Keys.ShiftUp,),
+            (Keys.ShiftDown,),
+            (Keys.ControlX, "="),
+            (Keys.ControlX, "-"),
         }
 
     def test_ctrl_c_clears_a_non_empty_draft(self) -> None:

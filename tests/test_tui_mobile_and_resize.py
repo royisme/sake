@@ -534,6 +534,8 @@ SakeApp(runtime=rt, workspace=ws, store=store, trusted=True).run()
         assert b"\x1b[?2048h" not in seen
 
         os.write(master_fd, b"\x04")
+        _drain_pty(master_fd, 0.3)
+        os.write(master_fd, b"\x04")
         proc.wait(timeout=5)
     finally:
         if proc.poll() is None:

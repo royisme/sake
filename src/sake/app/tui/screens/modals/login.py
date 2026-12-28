@@ -20,6 +20,7 @@ from textual.widgets.option_list import Option
 
 from sake import auth
 from sake import log as sake_log
+from sake.app.tui.menu_list import MenuList
 from sake.provider.exceptions import LlmError
 
 _log = logging.getLogger(__name__)
@@ -145,7 +146,7 @@ class LoginScreen(ModalScreen[dict[str, str] | None]):
         title = Label(f"Select a model for {self._name}", id="login-title")
         if models:
             # Always append a sentinel so the user can type an unlisted model.
-            option_list = OptionList(
+            option_list = MenuList(
                 *(Option(m, id=m) for m in models),
                 Option("+ Custom model…", id=self._CUSTOM_OPT_ID),
                 id="login-models",

@@ -1,4 +1,4 @@
-"""Interactive ``ChoicePicker`` helpers for ``/reasoning``, ``/rewind``, ``/skill``."""
+"""Interactive ``ChoicePicker`` helpers for ``/rewind`` and ``/skill``."""
 
 from __future__ import annotations
 
@@ -10,52 +10,12 @@ from sake.app.commands.effects import SyncTranscriptEffect
 from sake.app.commands.picker import PickerOption, PickerRequest
 from sake.app.commands.types import CommandResult
 from sake.app.extensions.skills import discover_skills
-from sake.provider.types import ReasoningLevel
 
 if TYPE_CHECKING:
     from sake.app.commands.router import SlashCommandRouter
 
 _REWIND_USER_LIMIT = 20
 _REWIND_PREVIEW_MAX = 60
-
-
-async def handle_reasoning(
-    router: SlashCommandRouter,
-    args: list[str],
-) -> CommandResult:
-    """Show, interactively pick, or set the session reasoning level."""
-    current = router.runtime.effective_reasoning()
-    if not args:
-        if router.picker is None:
-            return CommandResult(f"Reasoning: {current.value}")
-        chosen = await router.picker(
-            PickerRequest(
-                prompt="Select reasoning level",
-                options=[
-                    PickerOption(
-                        label=f"{'●' if level == current else ' '} {level.value}",
-                        value=level.value,
-                    )
-                    for level in ReasoningLevel
-                ],
-            )
-        )
-        if chosen is None:
-            return CommandResult("")
-        level = ReasoningLevel(chosen)
-        if level == current:
-            return CommandResult(f"Reasoning already set to {level.value}.")
-        router.runtime.set_reasoning(level)
-        return CommandResult(f"Reasoning set to {level.value} (applies next turn).")
-
-    choice = args[0].lower()
-    try:
-        level = ReasoningLevel(choice)
-    except ValueError:
-        valid = ", ".join(lv.value for lv in ReasoningLevel)
-        return CommandResult(f"Unknown reasoning level '{choice}'. Use: {valid}.")
-    router.runtime.set_reasoning(level)
-    return CommandResult(f"Reasoning set to {level.value} (applies next turn).")
 
 
 def _preview_text(raw: object) -> str:

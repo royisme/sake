@@ -24,6 +24,7 @@ from sake.app.tui.live_sessions import (
 from sake.app.tui.live_sessions import (
     render_session_row as render_session_row,
 )
+from sake.app.tui.menu_list import MenuList
 from sake.session import SessionMeta
 
 
@@ -74,7 +75,7 @@ class SessionsPicker(ModalScreen[str | None]):
         with Vertical(id="sessions-box"):
             yield Static("Resume a session", id="sessions-title")
             options = list(self._build_options())
-            yield OptionList(*options, id="sessions-list", markup=False)
+            yield MenuList(*options, id="sessions-list", markup=False)
 
     def _build_options(self):
         """Yield Options grouped by day, with disabled header separators."""

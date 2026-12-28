@@ -26,7 +26,7 @@ APPLIES_NOTE: dict[Applies, str] = {
 
 @dataclass(frozen=True)
 class Setting:
-    """One editable setting; ``voice.x`` keys live in the nested voice block."""
+    """One editable setting; a dotted key lives in a nested block."""
 
     key: str
     summary: str
@@ -83,6 +83,27 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("codemode", "Code Mode", "off", ("off", "on", "only")),
     Setting("web_tools", "Web search and page reading", "on", _ON_OFF, "reload"),
     Setting("context_mode", "Context Mode", "off", _ON_OFF),
+    Setting(
+        "copy_on_select",
+        "Copy text when you select it",
+        "on",
+        _ON_OFF,
+        "now",
+        global_only=True,
+    ),
+    Setting(
+        "status_line.command", "Command that prints the status line", "none", (), "now"
+    ),
+    Setting(
+        "status_line.padding", "Extra space beside the status line", "0", (), "now"
+    ),
+    Setting(
+        "status_line.refresh_interval",
+        "Also rerun the status line every N seconds",
+        "unset",
+        (),
+        "now",
+    ),
     Setting(
         "theme", "Color theme (/theme previews it)", "sake default", global_only=True
     ),

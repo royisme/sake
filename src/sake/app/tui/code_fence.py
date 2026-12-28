@@ -12,8 +12,6 @@ from textual.timer import Timer
 from textual.widgets import Button, Label
 from textual.widgets._markdown import Markdown, MarkdownBlock, MarkdownFence
 
-from sake.app.tui.clipboard import copy_to_clipboard
-
 _COMPACT_MAX_LINES = 4
 _COPY_FEEDBACK_SECONDS = 1.5
 
@@ -152,8 +150,10 @@ class SakeCodeFence(MarkdownFence):
         if "code-copy-button" not in event.button.classes:
             return
         event.stop()
-        copied = await copy_to_clipboard(self.code)
-        self._set_copy_label("Copied" if copied else "Copy failed")
+        app: Any = self.app
+        route = await app.deliver_copy(self.code)
+        # A terminal never confirms an OSC 52 write, so do not claim it worked.
+        self._set_copy_label("Sent" if route == "terminal" else "Copied")
         self._stop_copy_timer()
         self._copy_timer = self.set_timer(
             _COPY_FEEDBACK_SECONDS, self._reset_copy_button

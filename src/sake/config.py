@@ -27,13 +27,17 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, Field, model_validator
 
+from sake.statusline_config import StatusLinePrefs, merge_status_line
 from sake.voice_config import VoicePrefs, VoiceService, merge_voice
 
 _CRON_VALIDATION_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
 DEFAULT_SESSION_MAX_STEPS = 60
+
+# Same values as ``ReasoningLevel``, which would pull the provider SDKs in here.
+EffortLevel = Literal["none", "low", "medium", "high", "xhigh", "max"]
 
 
 def config_dir() -> Path:
@@ -221,9 +225,13 @@ class Prefs(BaseModel):
     compact_mode: Literal["sake", "codex", "claude"] | None = None
     compact_at_context_fraction: float | None = None
     prune_tool_output: bool | None = None
+    # Effort level saved per model id by /effort. Global-only, like the theme.
+    model_effort: dict[str, EffortLevel] = Field(default_factory=dict)
     # TUI color theme (a Textual theme name). Global-only: it follows the user's
     # terminal, not the project, so it stays out of effective_prefs.
     theme: str | None = None
+    # Copy text as soon as the mouse selects it; unset means on. Global-only too.
+    copy_on_select: bool | None = None
     # C-S Slice 2: scheduled synthetic turns. Empty = scheduler off (default).
     # Project value takes priority if non-empty, else global value.
     scheduler_jobs: list[JobConfig] = Field(default_factory=list)
@@ -242,6 +250,10 @@ class Prefs(BaseModel):
     # Web search and page reading; ``None`` means on.
     web_tools: bool | None = None
     voice: VoicePrefs | None = None
+    # Claude Code's spelling is accepted so its settings block can be pasted.
+    status_line: StatusLinePrefs | None = Field(
+        default=None, validation_alias=AliasChoices("status_line", "statusLine")
+    )
 
 
 def global_skills_dir() -> Path:
@@ -395,6 +407,7 @@ def effective_prefs(workspace: Path | str) -> Prefs:
         context_mode=p.context_mode if p.context_mode is not None else g.context_mode,
         web_tools=p.web_tools if p.web_tools is not None else g.web_tools,
         voice=merge_voice(g.voice, p.voice),
+        status_line=merge_status_line(g.status_line, p.status_line),
     )
 
 

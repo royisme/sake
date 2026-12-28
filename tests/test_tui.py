@@ -1,5 +1,4 @@
 import asyncio
-import time
 from collections.abc import AsyncIterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -733,7 +732,7 @@ async def test_ctrl_d_idle_quits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Ctrl+D quits when idle + empty input (the new quit key)."""
+    """Ctrl+D quits on the second press when idle with an empty input."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     runtime = build_app_runtime(tmp_path, store=FileTapeStore(tmp_path / "sessions"))
     app = SakeApp(runtime=runtime)
@@ -741,6 +740,9 @@ async def test_ctrl_d_idle_quits(
     async with app.run_test() as pilot:
         assert app.query_one("#prompt-input").text == ""
         assert _host_idle(app)  # idle
+        await pilot.app.action_ctrl_d()
+        assert app._exit is False
+        assert "Press Ctrl+D again to exit" in _footer(app)
         await pilot.app.action_ctrl_d()
         await pilot.pause()
         body = _messages(app)
@@ -809,11 +811,11 @@ async def test_ctrl_c_does_not_quit_while_typing(
 
 
 @pytest.mark.asyncio
-async def test_ctrl_c_first_press_when_running_arms(
+async def test_ctrl_c_interrupts_a_running_turn_and_keeps_the_draft(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """State 2: running turn + 1st Ctrl+C arms exit, never steers or aborts."""
+    """One Ctrl+C stops the running turn; the draft and the app stay."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     runtime = build_app_runtime(tmp_path, store=FileTapeStore(tmp_path / "sessions"))
     app = SakeApp(runtime=runtime)
@@ -834,56 +836,14 @@ async def test_ctrl_c_first_press_when_running_arms(
         await turn_started.wait()
         assert app.host.snapshot(app.active_session_id).status.value == "running"
 
+        app.query_one("#prompt-input").text = "draft"
         await pilot.app.action_ctrl_c()
         await pilot.pause()
-        assert steered == []  # no steering message queued
-        assert "(interrupted)" not in _messages(app)
-        assert not app.runtime.steering_queue
-        assert app._last_ctrl_c is not None  # armed for the second press
-        assert "stop the turn and exit" in _footer(app)
-        assert "Ctrl+C" not in _messages(app)
-        # Still RUNNING — the first press does not abort.
-        assert app.host.snapshot(app.active_session_id).status.value == "running"
-        # Clean up the in-flight turn so the app can shut down.
-        await app.host.cancel(app.active_session_id)
-
-
-@pytest.mark.asyncio
-async def test_ctrl_c_second_press_aborts(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """State 3: 2nd Ctrl+C within the window aborts the turn AND exits."""
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    runtime = build_app_runtime(tmp_path, store=FileTapeStore(tmp_path / "sessions"))
-    app = SakeApp(runtime=runtime)
-    cancelled: list[str] = []
-    turn_started = asyncio.Event()
-
-    async def blocking_turn(_ctx: object) -> None:
-        turn_started.set()
-        await asyncio.sleep(10)
-
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        original_cancel = app.host.cancel
-
-        async def spy_cancel(sid: str) -> None:
-            cancelled.append(sid)
-            await original_cancel(sid)
-
-        monkeypatch.setattr(app.host, "cancel", spy_cancel)
-        await app.host.submit(app.active_session_id, "x", on_turn=blocking_turn)
-        await turn_started.wait()
-        # Simulate the 1st press already happened (streak armed, within window).
-        app._last_ctrl_c = time.monotonic()
-        await pilot.app.action_ctrl_c()
-        await pilot.pause()
-        assert cancelled == [app.active_session_id]  # host.cancel called
+        assert steered == []
         assert "Interrupted" in _messages(app)
-        assert app._exit is True  # abort then exit
-        # Abort persists the terminal CANCELLED state (H3).
         assert app.host.snapshot(app.active_session_id).status.value == "cancelled"
+        assert app.query_one("#prompt-input").text == "draft"
+        assert app._exit is False
 
 
 @pytest.mark.asyncio

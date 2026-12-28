@@ -99,6 +99,10 @@ All memory files live as plain Markdown under `~/.sake/projects/<workspace>/memo
 
 `sake` can search (`web_search`) and read pages (`read_url`). Search uses [Tavily](https://tavily.com) and needs no key; set `TAVILY_API_KEY` for a higher limit. Queries go to Tavily, and pages are fetched straight from your machine. Turn both off with `/config set web_tools off`.
 
+### Select to copy
+
+Drag over any text, or double-click a block, and it is on your clipboard when you release the button; the footer confirms it. This works over SSH and inside tmux too, if your terminal allows apps to set the clipboard. Turn it off with `/config set copy_on_select off` and press `Ctrl+C` to copy a selection instead.
+
 ### Talk instead of typing
 
 Run `/voice setup` once to pick a speech service: OpenAI, Groq, Qwen, Cohere, a server on your machine, or a local command. Then press `Ctrl+G`, speak, and press it again.
@@ -111,6 +115,10 @@ The transcript lands at your cursor, then a model revises it in place. `/voice m
 `/voice prompt clean` or `/voice prompt article` opens that mode's prompt in `$EDITOR`, and `/voice prompt reset <mode>` restores the default. `Ctrl+Z` brings back the original words, and nothing is sent until you press `Enter`. `/config` sets languages, vocabulary, the key, the model role for each mode, and whether the revision runs.
 
 Audio goes only to the service you chose and is never saved by sake. Recording needs `sox`, `ffmpeg`, `alsa-utils`, or PulseAudio's `parec`. It uses the microphone of the machine sake runs on, so it does not work over SSH.
+
+### Make the status line yours
+
+`/statusline show model, branch and a context bar` has the model write a script and turn it on. `/statusline clear` brings the built-in one back. A script written for Claude Code's `statusLine` works too; see [docs/statusline.md](docs/statusline.md).
 
 ## Extend it in Python
 
@@ -194,10 +202,12 @@ Full layer rules, tape projection invariants, and trust boundaries are documente
 |---|---|
 | `/help` | Show grouped command reference |
 | `/login`, `/provider`, `/model`, `/roles` | Manage profiles, active model, and role slots |
+| `/effort [low \| medium \| high \| xhigh \| max \| none \| auto \| status]` | Set how hard the model thinks, on a slider or by name |
 | `/context`, `/compact`, `/clear` | Inspect token breakdown, compact history, or start a new session |
 | `/sessions`, `/fork`, `/rewind`, `/undo` | Switch, branch, and rewind append-only session tapes |
 | `/config [list \| get \| set \| unset]` | Browse, change, or reset settings globally or with `--project` |
 | `/voice [setup \| use \| remove \| mode \| prompt \| on \| off \| retry \| status]` | Manage voice input and its speech services |
+| `/statusline [<what to show> \| clear]` | Create or remove a custom status line |
 | `/memory` | Show project and global `MEMORY.md` indexes and index status |
 | `/memory search <query>` | Search durable lessons and short-term run journals |
 | `/memory add [--global] <slug> <fact>` | Save a durable lesson through the write gate |

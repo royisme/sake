@@ -4,6 +4,16 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+- Copy text in the TUI as soon as you select it, with a confirmation in the footer. `Ctrl+C` copies while text is selected instead of interrupting or clearing the draft. Turn copy on select off with `/config set copy_on_select off`.
+- Fix copying in terminals that ignore OSC 52, such as macOS Terminal, and copy to your own machine over SSH, including the code block `Copy` button.
+- Fix tool output and reasoning folding or unfolding when you drag to select text in them.
+- Match Claude Code's prompt keys. `Option/Alt+Enter` now inserts a newline instead of sending or queueing (queue with `Ctrl+Q`), and `Shift+Enter` works inside tmux with `extended-keys on`.
+- Interrupt a turn with one `Esc` or `Ctrl+C`, keeping the draft. On an empty prompt, `Esc Esc` opens `/rewind`. `Ctrl+D` deletes the next character, or exits on a second press when the prompt is empty.
+- Paste back text deleted with `Ctrl+U`, `Ctrl+K`, `Ctrl+W` or `Alt+D` using `Ctrl+Y` (`Alt+Y` for older text), move by word with `Alt+B/F` or `Alt+←/→`, stash the draft with `Ctrl+S`, and undo with `Ctrl+_`. Redo moves to `Ctrl+Shift+Z`.
+- Reach prompts from earlier sessions in the same workspace with `Up` or `Ctrl+P`. Switching models moves to `Alt+P`.
+- Collapse pastes of 4 or more lines, or more than 800 characters.
+
+- Add a custom status line configured like Claude Code's: a `statusLine` command in `settings.json` reads session JSON on stdin and its output shows above the footer. `/statusline <what to show>` has the model write one, `/statusline clear` removes it, and `/config` edits it.
 - Add voice input: `/voice setup` connects a speech service (OpenAI, Groq, Qwen, Cohere, a local server, or a local command), `Ctrl+G` records, and a second model pass cleans up the transcript in the prompt before you send it.
 - Add `/voice mode`: `clean` tidies the transcript, and `article` writes an article from it on the main model. `/voice prompt` edits the prompt of either mode.
 - Print the session title and its `sake --resume <id>` command in the terminal after the TUI or the inline CLI exits. The TUI used to show it only on the screen that closes, and the inline CLI cut the id short.
@@ -21,6 +31,10 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 - Add footer states and composer methods for voice input.
 - Add web access: `web_search` finds pages, without an API key or with `TAVILY_API_KEY` for a higher limit, and `read_url` returns a page's readable text in parts. Turn both off with `/config set web_tools off`.
 - Let a workspace extension replace a built-in tool of the same name.
+- Mark the selected row in every TUI menu with a pointer and a solid bar, and show the menu's keys in the footer. The old highlight only tinted the text, because its background color was always transparent.
+- Rename `/reasoning` to `/effort` and make it a slider: Left and Right adjust, Enter saves the level for the current model, `s` applies it to this session only, and `max` always lasts one session. `/effort auto` resets it, `/effort status` shows it, and `/reasoning` still works.
+- Offer only the effort levels the current model supports, and use the closest lower level when you ask for one it lacks.
+- Add `Shift+Up` / `Shift+Down` (or `Ctrl+X` then `=` / `-`) to change the effort from the prompt for this session, show the level next to the model name, and accept `--effort` in `sake exec` alongside `--reasoning`.
 
 - Make Code Mode work on Linux: a seccomp filter inside bubblewrap forbids subprocesses and further execs, and the worker now sees only the Python runtime instead of the whole filesystem.
 - Name the actual Linux requirements when the Code Mode sandbox cannot start.

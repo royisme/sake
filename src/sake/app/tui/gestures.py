@@ -9,6 +9,7 @@ from typing import Any
 from textual.css.query import NoMatches
 
 from sake.agent.harness.ask import Choice, Question
+from sake.app.tui.input_history import tape_prompts
 from sake.app.tui.shell_mode import cancel_shell
 from sake.app.tui.turns import _attachment_bar, _has_draft_attachments, is_running
 from sake.app.tui.widgets import Composer
@@ -33,42 +34,50 @@ def _clear_draft(app: Any, composer: Composer, bar: Any) -> None:
     app._hide_slash_complete()
 
 
-async def action_ctrl_c(app: Any) -> None:
-    """Implement draft-clear, arm, and exit Ctrl+C states.
+def _second_press(app: Any, attribute: str) -> bool:
+    """Arm a two-press gesture, or report that this press completes it."""
+    now, last = time.monotonic(), getattr(app, attribute, None)
+    done = last is not None and now - last < app._CTRL_C_INTERRUPT_WINDOW
+    setattr(app, attribute, None if done else now)
+    return done
 
-    A non-empty composer is only ever cleared. With the composer empty the
-    first press arms the exit gesture (notification + transcript hint, never a
-    steering message); a second press within the interrupt window aborts the
-    running turn (if any) and exits. Ctrl+D remains the single-press quit.
+
+async def action_ctrl_c(app: Any) -> None:
+    """Interrupt a running turn, clear the draft, or exit on a second press.
+
+    An interrupt keeps the draft. With nothing running and nothing typed, the
+    first press only arms the exit gesture with a footer notice.
     """
+    if cancel_shell(app):
+        return
+    if is_running(app):
+        await app._abort_turn()
+        return
     composer = app.query_one("#prompt-input", Composer)
     bar = _attachment_bar(app)
     if composer.text or (bar is not None and bar.has_attachments()):
         _clear_draft(app, composer, bar)
         app._last_ctrl_c = None
         return
-    if cancel_shell(app):
-        return
-    now = time.monotonic()
-    within_window = (
-        app._last_ctrl_c is not None
-        and now - app._last_ctrl_c < app._CTRL_C_INTERRUPT_WINDOW
-    )
-    if within_window:
-        if is_running(app):
-            await app._abort_turn()
+    if _second_press(app, "_last_ctrl_c"):
         await ctrl_d_quit(app)
-        app._last_ctrl_c = None
-        return
-    app._last_ctrl_c = now
-    if is_running(app):
-        _notice(app, "Press Ctrl+C again to stop the turn and exit")
     else:
         _notice(app, "Press Ctrl+C again to exit")
 
 
+async def action_ctrl_d(app: Any) -> None:
+    """Exit on the second Ctrl+D; the first one only shows a footer notice."""
+    composer = app.query_one("#prompt-input", Composer)
+    if composer.text or _has_draft_attachments(app):
+        return
+    if _second_press(app, "_last_ctrl_d"):
+        await ctrl_d_quit(app)
+    else:
+        _notice(app, "Press Ctrl+D again to exit")
+
+
 async def ctrl_d_quit(app: Any) -> None:
-    """Quit on Ctrl+D, confirming once when host work is active."""
+    """Quit, confirming once when host work is active."""
     composer = app.query_one("#prompt-input", Composer)
     if composer.text or _has_draft_attachments(app):
         return  # don't discard a draft
@@ -97,31 +106,34 @@ async def ctrl_d_quit(app: Any) -> None:
 
 
 async def action_escape(app: Any) -> None:
-    """Two presses of ESC interrupt a running turn, or clear an idle draft.
+    """Interrupt a running command or turn; when idle, two presses act.
 
-    A running ``!`` command stops on the first press. Otherwise the first press
-    only primes the gesture with a footer notice, and the second press within
-    the interrupt window acts.
+    The second idle press clears the draft, or opens the rewind picker when
+    there is none. The first one shows what the second will do.
     """
     if cancel_shell(app):
         return
-    running = is_running(app)
+    if is_running(app):
+        app._last_escape = None
+        await app._abort_turn()
+        return
     composer = app.query_one("#prompt-input", Composer)
     bar = _attachment_bar(app)
     has_draft = bool(composer.text) or (bar is not None and bar.has_attachments())
-    if not running and not has_draft:
+    if not has_draft and not _can_rewind(app):
         app._last_escape = None
         return
-    now = time.monotonic()
-    last = getattr(app, "_last_escape", None)
-    if last is None or now - last >= app._CTRL_C_INTERRUPT_WINDOW:
-        app._last_escape = now
-        action = "interrupt" if running else "clear the draft"
+    if not _second_press(app, "_last_escape"):
+        action = "clear the draft" if has_draft else "rewind"
         _notice(app, f"Press Esc again to {action}")
         return
-    app._last_escape = None
     _clear_notice(app)
-    if running:
-        await app._abort_turn()
-    else:
+    if has_draft:
         _clear_draft(app, composer, bar)
+    else:
+        await app._run_command("/rewind")
+
+
+def _can_rewind(app: Any) -> bool:
+    runtime = app.runtime
+    return runtime is not None and bool(tape_prompts(runtime.record.tape))

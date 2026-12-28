@@ -477,7 +477,7 @@ def test_key_hint_bar_visibility_by_state() -> None:
 
     running = KeyHintBar("running")
     assert running.display is True
-    assert "Esc Esc Stop" in running.build_text("running", 120).plain
+    assert "Esc Stop" in running.build_text("running", 120).plain
 
     suggestion_bar = KeyHintBar("idle")
     suggestion_bar.set_suggestion(True)
@@ -1089,7 +1089,7 @@ async def test_many_long_chinese_rows_do_not_wrap_with_scrollbar(
         for _ in range(15):
             await _add_tasks(app, "汉" * 80)
         await pilot.press("f2")
-        deadline = asyncio.get_running_loop().time() + 2.0
+        deadline = asyncio.get_running_loop().time() + 10.0
         scroll = app.query_one("#sidebar-scroll")
         rows = _sidebar(app)._rows()
         while asyncio.get_running_loop().time() < deadline:

@@ -22,6 +22,9 @@ class CommandEntry(NamedTuple):
     subcommands: tuple[str, ...] = ()
 
 
+# Old names that still run but are no longer offered.
+RENAMED: dict[str, str] = {"reasoning": "effort"}
+
 COMMANDS: dict[str, CommandEntry] = {
     "provider": CommandEntry(
         "/provider [list | add | models | window | refresh | remove]",
@@ -65,12 +68,21 @@ COMMANDS: dict[str, CommandEntry] = {
         "Assign models to role slots",
         group="core",
     ),
-    "reasoning": CommandEntry(
-        "/reasoning [none|low|medium|high|xhigh|max]",
-        "_cmd_reasoning",
-        "Show or set the thinking effort",
-        group="advanced",
-        subcommands=("none", "low", "medium", "high", "xhigh", "max"),
+    "effort": CommandEntry(
+        "/effort [low|medium|high|xhigh|max|none|auto|status]",
+        "_cmd_effort",
+        "Set how hard the model thinks",
+        group="core",
+        subcommands=(
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "none",
+            "auto",
+            "status",
+        ),
     ),
     "mode": CommandEntry(
         "/mode [auto|plan|accept_edits|ask|bypass]",
@@ -384,6 +396,14 @@ COMMANDS: dict[str, CommandEntry] = {
             "retry",
             "status",
         ),
+    ),
+    "statusline": CommandEntry(
+        "/statusline [<what to show> | clear]",
+        "_cmd_statusline",
+        "Customize the status line",
+        group="core",
+        tui_only=True,
+        subcommands=("clear",),
     ),
     "help": CommandEntry(
         "/help [all | <command>]",
