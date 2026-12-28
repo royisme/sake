@@ -1,6 +1,8 @@
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from rich.text import Text
 from typer.testing import CliRunner
 
@@ -122,6 +124,33 @@ def test_resume_option_launches_specific_session(monkeypatch) -> None:
 
     assert result.exit_code == 0
     assert launched == {"session_id": "20260616-120000-abcd"}
+
+
+@pytest.mark.parametrize("with_history", [True, False])
+def test_tui_exit_prints_resume_command_only_for_a_used_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_history: bool
+) -> None:
+    from sake.agent.runtime import TapeEntryKind
+    from sake.session import FileTapeStore
+
+    record = FileTapeStore(tmp_path / "sessions").create(cwd=tmp_path)
+    if with_history:
+        record.tape.append(TapeEntryKind.USER, {"content": "fix the parser"})
+
+    def fake_run(self) -> None:
+        self.runtime = SimpleNamespace(record=record)
+
+    monkeypatch.delenv("SAKE_UI", raising=False)
+    monkeypatch.setattr("sake.cli.SakeApp.run", fake_run)
+
+    result = runner.invoke(app, [])
+
+    assert result.exit_code == 0
+    if with_history:
+        assert "fix the parser" in result.output
+        assert f"sake --resume {record.meta.id}\n" in result.output
+    else:
+        assert result.output == ""
 
 
 def test_inline_resume_option_launches_specific_session(monkeypatch) -> None:

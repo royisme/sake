@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,13 +18,13 @@ from sake.app.tui.theme import SakeTheme, get_theme, theme_for_app
 from sake.app.tui.voice_state import VoicePhase, VoiceState
 
 SHORTCUTS_HELP = (
-    "Enter Send/Steer · Ctrl+Q/Alt+Enter Queue · ↑ Recall queued/history · "
-    "Ctrl+R Search history · Shift+Enter/Ctrl+J Newline · ! Shell command · "
+    "Enter Send/Steer · Ctrl+Q Queue · ↑ Recall queued/history · "
+    "Ctrl+R Search history · Shift+Enter/Alt+Enter/Ctrl+J Newline · ! Shell command · "
     "Ctrl+T Focus blocks · ↑/↓ Select block · Enter Toggle block · "
-    "Ctrl+O Reasoning/output · Ctrl+B Background · Esc Esc Interrupt · "
+    "Ctrl+O Reasoning/output · Ctrl+B Background · Esc Interrupt · "
     "Alt+R Retry · Alt+F Fix · Shift+Tab Cycle mode · F2 Workspace · "
     "F6 Switch pane · ? / F1 Help · "
-    "Ctrl+P Switch model · Ctrl+D Quit · / Commands"
+    "Alt+P Switch model · Shift+↑/↓ Effort · Ctrl+D Quit · / Commands"
 )
 
 
@@ -63,7 +64,7 @@ def hints_for_state(
         return [KeyHint("Shift+Tab", "Mode")], help_hint
     if state == "thinking":
         left = [
-            KeyHint("Esc Esc", "Stop"),
+            KeyHint("Esc", "Stop"),
             KeyHint("Enter", "Steer"),
             KeyHint("Ctrl+Q", "Queue"),
             KeyHint("Ctrl+O", "Details"),
@@ -73,7 +74,7 @@ def hints_for_state(
         return left, None
     if state == "running":
         left = [
-            KeyHint("Esc Esc", "Stop"),
+            KeyHint("Esc", "Stop"),
             KeyHint("Enter", "Steer"),
             KeyHint("Ctrl+Q", "Queue"),
             KeyHint("Ctrl+B", "Background"),
@@ -158,6 +159,7 @@ class KeyHintBar(Static):
         self._shell_mode = False
         self._shell_running = False
         self._voice = VoiceState()
+        self._menu: tuple[object, list[KeyHint]] | None = None
         self._notice = ""
         self._notice_timer: Timer | None = None
         super().__init__(
@@ -208,6 +210,8 @@ class KeyHintBar(Static):
             return Text(self._notice, style=theme.get("yellow"))
         if self._voice.active:
             return self._voice.text(theme)
+        if self._menu is not None:
+            return _hint_text(self._menu[1], theme)
         if self._shell_running:
             return _hint_text(_SHELL_RUNNING_HINTS, theme)
         if self._shell_mode:
@@ -234,6 +238,17 @@ class KeyHintBar(Static):
             self._notice_timer = None
         self._notice = ""
         self._refresh_now()
+
+    def set_menu(self, owner: object, hints: Sequence[KeyHint]) -> None:
+        """Show the keys of the menu ``owner`` has just opened."""
+        self._menu = (owner, list(hints))
+        self.clear_notice()
+
+    def clear_menu(self, owner: object) -> None:
+        """Drop ``owner``'s keys unless another menu has taken over."""
+        if self._menu is not None and self._menu[0] is owner:
+            self._menu = None
+            self._refresh_now()
 
     def set_mode(self, permission_mode: str | None, badge: str | None) -> None:
         """Show the active permission mode and any extra mode badge."""

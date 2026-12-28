@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import re
 
-PASTE_MIN_LINES = 6
-PASTE_MIN_CHARS = 1000
+PASTE_MIN_LINES = 4
+PASTE_MIN_CHARS = 801
 
 _TOKEN_RE = re.compile(r"\[Pasted text #(\d+)(?: \+\d+ lines)?\]")
 
@@ -34,6 +34,14 @@ class PasteStore:
         return _TOKEN_RE.sub(
             lambda match: self._bodies.get(int(match.group(1)), match.group(0)), text
         )
+
+    def token_spans(self, text: str) -> list[tuple[int, int]]:
+        """Return the span of every known token in ``text``."""
+        return [
+            match.span()
+            for match in _TOKEN_RE.finditer(text)
+            if int(match.group(1)) in self._bodies
+        ]
 
     def token_ending_at(self, line: str, column: int) -> tuple[int, int] | None:
         """Return the column span of the known token that ends at ``column``."""

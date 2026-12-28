@@ -150,7 +150,7 @@ async def test_pilot_welcome_placeholder_ctrl_p_and_provider_add_wizard(
             session_bar = app.query_one("#session-bar", SessionBar)
             assert "qwen4-sc117-iq2xs" in str(session_bar.render())
 
-            await pilot.press("ctrl+p")
+            await pilot.press("alt+p")
             await pilot.pause()
             sync_chrome(app.controller)
             await pilot.pause()

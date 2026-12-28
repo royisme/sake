@@ -2,6 +2,7 @@
 
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from typing import Any
 
 WORDMARK = "s a k e"
 OPEN_CAPTION = "開酒 · open"
@@ -92,12 +93,26 @@ def welcome_banner(
     return f"{WORDMARK}  {format_version_tag(version)}\n{caption}"
 
 
-def goodbye_banner(title: str | None, session_id: str | None) -> str:
+def goodbye_banner(
+    title: str | None, session_id: str | None, *, inline: bool = False
+) -> str:
     """Compact exit summary with session label and copy-paste resume command."""
     label = (title or "").strip() or "session"
     if len(label) > 50:
         label = label[:49] + "…"
     lines = ["清  sake  ·  乾杯", f"Session  {label}"]
     if session_id:
-        lines.append(f"Resume   sake --resume {session_id}")
+        command = "sake --inline" if inline else "sake"
+        lines.append(f"Resume   {command} --resume {session_id}")
     return "\n".join(lines)
+
+
+def exit_banner(runtime: Any | None, *, inline: bool = False) -> str | None:
+    """Farewell for the shell after exit, or ``None`` with nothing to resume."""
+    if runtime is None or not any(
+        entry.kind_value in ("user", "assistant")
+        for entry in runtime.record.tape.entries
+    ):
+        return None
+    meta = runtime.record.meta
+    return goodbye_banner(meta.title, meta.id, inline=inline)

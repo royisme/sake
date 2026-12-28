@@ -57,15 +57,15 @@ class SakeApp(SelectionCopy, CrashGuard):
     """Interactive terminal app for sake — a thin shell over SessionController."""
 
     CSS = chrome.APP_CSS
+    ENABLE_COMMAND_PALETTE = False  # its Ctrl+P is "previous prompt" here
     HORIZONTAL_BREAKPOINTS: list[tuple[int, str]] | None = [  # noqa: RUF012
         (0, "-narrow"),
         (chrome.NARROW_WIDTH, "-wide"),
     ]
 
     BINDINGS: ClassVar[list[BindingType]] = [
-        # Ctrl+C never quits: it clears the input, or steers/aborts a running
-        # turn (3-state machine in gestures.action_ctrl_c). Quit is on Ctrl+D
-        # below — the modern CLI convention (ESC interrupts, Ctrl+D quits).
+        # Same as Claude Code: Ctrl+C interrupts, clears the draft, or exits on a
+        # second press; Ctrl+D exits on a second press (see gestures.py).
         Binding("ctrl+c", "ctrl_c", "Interrupt / clear", show=False, priority=True),
         Binding(
             "ctrl+q", "queue_follow_up", "Queue follow-up", show=False, priority=True
@@ -89,7 +89,7 @@ class SakeApp(SelectionCopy, CrashGuard):
         Binding(
             "alt+r", "retry_failed", "Retry failed turn", show=False, priority=True
         ),
-        Binding("alt+f", "fix_failed", "Fix failed turn", show=False, priority=True),
+        Binding("alt+f", "fix_failed", "Fix failed turn", show=False),
         Binding("f1", "show_shortcuts", "Show shortcuts", show=False, priority=True),
         Binding("f2", "toggle_sidebar", "Workspace", show=False, priority=True),
         Binding("f6", "switch_pane_focus", "Switch pane", show=False, priority=True),
@@ -100,7 +100,7 @@ class SakeApp(SelectionCopy, CrashGuard):
             show=False,
             priority=True,
         ),
-        Binding("ctrl+p", "cycle_model", "Cycle model", show=False, priority=True),
+        Binding("alt+p", "cycle_model", "Cycle model", show=False, priority=True),
         *voice_binding.BINDINGS,
         Binding("ctrl+l", "redraw", "Redraw screen", show=False, priority=True),
         # Selecting already copies; this is for when ``copy_on_select`` is off.
@@ -399,12 +399,7 @@ class SakeApp(SelectionCopy, CrashGuard):
             dock.submit_composer(busy_mode="follow_up")
 
     async def action_ctrl_d(self) -> None:
-        """Quit on Ctrl+D — the modern CLI convention (replaces Ctrl+C quits).
-
-        Ctrl+D only quits when there is no running turn and the composer is
-        empty, mirroring MiMo-Code / fish / zsh. Otherwise it is a no-op so a
-        half-typed draft or a running turn isn't lost. ESC handles interrupt.
-        """
+        """Exit on a second Ctrl+D while the composer is empty."""
         if self.controller is not None:
             await self.controller.action_ctrl_d()
 

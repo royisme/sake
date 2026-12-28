@@ -24,7 +24,7 @@ from sake.app.commands import SlashCommandRouter
 from sake.app.commands.models_cmd import cycle_next_model
 from sake.app.commands.picker import PickerRequest
 from sake.app.inline import actions, picker
-from sake.app.welcome import app_version
+from sake.app.welcome import app_version, exit_banner
 from sake.host import AgentHost, HostRunStatus, HostTurnResult
 from sake.session import FileTapeStore
 
@@ -150,7 +150,7 @@ class InlineApp:
                 ):
                     break
         finally:
-            self._renderer().print_goodbye(None, self.session_id)
+            self._renderer().print_goodbye(exit_banner(self.runtime, inline=True))
             await self.shutdown()
 
     def run(self) -> None:

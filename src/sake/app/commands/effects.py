@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from sake.voice_config import RevisionMode
+
 
 @dataclass(frozen=True)
 class NewSessionEffect:
@@ -82,6 +84,13 @@ class OpenVoiceSetupEffect:
 
 
 @dataclass(frozen=True)
+class EditVoicePromptEffect:
+    """Open the voice revision prompt for ``mode`` in ``$EDITOR``."""
+
+    mode: RevisionMode
+
+
+@dataclass(frozen=True)
 class RetryVoiceEffect:
     """Send the last failed voice recording to the speech service again."""
 
@@ -100,6 +109,7 @@ FrontendEffect = (
     | SyncTranscriptEffect
     | ExpandToolEffect
     | OpenVoiceSetupEffect
+    | EditVoicePromptEffect
     | RetryVoiceEffect
 )
 

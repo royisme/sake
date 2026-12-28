@@ -209,7 +209,7 @@ class AgentSession:
         return _provider_options.provider_request_kwargs(self)
 
     def set_reasoning(self, level: ReasoningLevel | None) -> None:
-        """Set the runtime reasoning override (``/reasoning``). Applies next run."""
+        """Set the runtime reasoning override (``/effort``). Applies next run."""
         _provider_options.set_reasoning(self, level)
 
     def _compaction_ladder(self) -> list[tuple[str, Callable[[], Awaitable[bool]]]]:
@@ -432,9 +432,8 @@ class AgentSession:
         return _subagents.resolve_subagent_runtime(self, spec)
 
     def resolve_role_runtime(self, slot: str) -> tuple[ProviderClient, str | None]:
-        """Resolve a role slot to (client, model) for an aspect job (compaction,
-        judge). Unassigned slot → this session's own provider+model. Cross-provider
-        when the slot names ``<profile>@<model>`` on another profile."""
+        """Resolve a role slot, possibly on another profile, for an aspect job.
+        An unassigned slot means this session's own provider and model."""
         client, model, _kwargs = _subagents.resolve_model_spec(self, slot)
         return client, model
 
@@ -447,6 +446,7 @@ class AgentSession:
         timeout_s: float = 8.0,
         reasoning: ReasoningLevel = ReasoningLevel.NONE,
         allow_default_fallback: bool = False,
+        complete_only: bool = False,
         caller: str = "extension",
     ) -> str | None:
         """Run an untaped single-shot completion against a role slot."""
@@ -458,6 +458,7 @@ class AgentSession:
             timeout_s=timeout_s,
             reasoning=reasoning,
             allow_default_fallback=allow_default_fallback,
+            complete_only=complete_only,
             caller=caller,
         )
 

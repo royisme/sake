@@ -54,7 +54,9 @@ async def _shell_done(app: SakeApp, pilot: Any) -> None:
     await pilot.pause()
 
 
-@pytest.mark.parametrize("key", ["shift+enter", "ctrl+j"])
+@pytest.mark.parametrize(
+    "key", ["shift+enter", "alt+enter", "ctrl+j", "shift+\r", "\r"]
+)
 async def test_newline_keys_do_not_submit(
     key: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

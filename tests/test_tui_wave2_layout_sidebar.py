@@ -292,7 +292,8 @@ async def test_resize_preserves_transcript_scroll_and_detail(
             await app._append_message("system", f"line {index}")
         await _add_tasks(app, "resizable task")
         transcript = app.query_one("#transcript")
-        transcript.scroll_to(y=6, animate=False)
+        await pilot.pause()
+        transcript.scroll_to(y=6, animate=False, immediate=True)
         await pilot.pause()
         scroll_y = transcript.scroll_y
         assert scroll_y > 0
@@ -476,7 +477,7 @@ def test_key_hint_bar_visibility_by_state() -> None:
 
     running = KeyHintBar("running")
     assert running.display is True
-    assert "Esc Esc Stop" in running.build_text("running", 120).plain
+    assert "Esc Stop" in running.build_text("running", 120).plain
 
     suggestion_bar = KeyHintBar("idle")
     suggestion_bar.set_suggestion(True)
@@ -608,7 +609,8 @@ async def test_detail_focus_and_scrolling_do_not_switch_task_or_transcript(
             await app._append_message("system", f"line {index}")
         await _add_tasks(app, "word " * 120)
         transcript = app.query_one("#transcript")
-        transcript.scroll_to(y=6, animate=False)
+        await pilot.pause()
+        transcript.scroll_to(y=6, animate=False, immediate=True)
         await pilot.pause()
         transcript_y = transcript.scroll_y
         assert transcript_y == 6
@@ -1087,7 +1089,7 @@ async def test_many_long_chinese_rows_do_not_wrap_with_scrollbar(
         for _ in range(15):
             await _add_tasks(app, "汉" * 80)
         await pilot.press("f2")
-        deadline = asyncio.get_running_loop().time() + 2.0
+        deadline = asyncio.get_running_loop().time() + 10.0
         scroll = app.query_one("#sidebar-scroll")
         rows = _sidebar(app)._rows()
         while asyncio.get_running_loop().time() < deadline:

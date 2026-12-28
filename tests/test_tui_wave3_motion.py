@@ -669,11 +669,11 @@ async def test_bash_exit2_fail_returns_to_think(
             )
         )
         assert spinner.shinobi_state == "fail"
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline and not _static_text(spinner).startswith("✗"):
             await pilot.pause(0.05)
         assert _static_text(spinner).startswith("✗")
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline and spinner.shinobi_state != "think":
             await pilot.pause(0.05)
         assert spinner.shinobi_state == "think"

@@ -370,7 +370,7 @@ class SessionController:
         ui_sync.show_shortcuts_help(self)
 
     async def action_ctrl_d(self) -> None:
-        await gestures.ctrl_d_quit(self)
+        await gestures.action_ctrl_d(self)
 
     async def action_escape(self) -> None:
         await gestures.action_escape(self)

@@ -26,7 +26,7 @@ APPLIES_NOTE: dict[Applies, str] = {
 
 @dataclass(frozen=True)
 class Setting:
-    """One editable setting; ``voice.x`` keys live in the nested voice block."""
+    """One editable setting; a dotted key lives in a nested block."""
 
     key: str
     summary: str
@@ -41,8 +41,18 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("voice.enabled", "Voice input", "on", _ON_OFF, "now"),
     Setting("voice.service", "Speech service in use", "none", applies="now"),
     Setting("voice.language", "Spoken languages, e.g. zh,en", "detect", applies="now"),
-    Setting("voice.revise", "Clean up transcripts with a model", "on", _ON_OFF, "now"),
-    Setting("voice.revise_role", "Role slot that cleans up", "fast", applies="now"),
+    Setting("voice.revise", "Revise transcripts with a model", "on", _ON_OFF, "now"),
+    Setting(
+        "voice.mode",
+        "clean tidies your words; article writes one from them",
+        "clean",
+        ("clean", "article"),
+        "now",
+    ),
+    Setting("voice.revise_role", "Role slot for clean mode", "fast", applies="now"),
+    Setting(
+        "voice.article_role", "Role slot for article mode", "default", applies="now"
+    ),
     Setting(
         "voice.vocabulary",
         "Names and terms to recognise, comma-separated",
@@ -79,6 +89,19 @@ SETTINGS: tuple[Setting, ...] = (
         _ON_OFF,
         "now",
         global_only=True,
+    ),
+    Setting(
+        "status_line.command", "Command that prints the status line", "none", (), "now"
+    ),
+    Setting(
+        "status_line.padding", "Extra space beside the status line", "0", (), "now"
+    ),
+    Setting(
+        "status_line.refresh_interval",
+        "Also rerun the status line every N seconds",
+        "unset",
+        (),
+        "now",
     ),
     Setting(
         "theme", "Color theme (/theme previews it)", "sake default", global_only=True
@@ -147,7 +170,7 @@ def _validate(setting: Setting, value: Any) -> None:
         if value not in services:
             known = ", ".join(services) or "none yet; run /voice setup"
             raise ValueError(f"Unknown speech service {value!r}. Saved: {known}")
-    elif setting.key == "voice.revise_role":
+    elif setting.key in ("voice.revise_role", "voice.article_role"):
         from sake.roles import ROLE_SLOTS
 
         if value not in ROLE_SLOTS:

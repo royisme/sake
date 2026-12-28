@@ -106,13 +106,18 @@ def root(
     # scroll wheel work normally. The terminal's own drag-select is off while
     # the app has the mouse, so selection_copy.py copies what is selected.
     from sake.app.tui import SakeApp
+    from sake.app.welcome import exit_banner
 
-    SakeApp(
+    tui_app = SakeApp(
         workspace=workspace,
         session_id=resume,
         continue_latest=continue_latest,
         add_dirs=add_dirs,
-    ).run()
+    )
+    tui_app.run()
+    # The transcript vanishes with the alternate screen, so repeat it here.
+    if banner := exit_banner(tui_app.runtime):
+        typer.echo(banner)
 
 
 @app.command()
