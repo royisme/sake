@@ -7,7 +7,7 @@
 | Surface | Location | Trust Required | Use Case |
 |---|---|---|---|
 | Code-module extensions | `<workspace>/.sake/extensions/*.py` | Yes (`trusted=True`) | Custom tools, slash commands, event hooks, side queries, custom providers, custom `Operations` |
-| Built-in extensions | `src/sake/app/extensions/builtins/` | Built into app (self-gated) | First-party optional UX and automation (`prompt_suggest`, `memory_extractor`, `speech_services`) |
+| Built-in extensions | `src/sake/app/extensions/builtins/` | Built into app (self-gated) | First-party optional UX and automation (`prompt_suggest`, `memory_extractor`, `speech_services`, `web`) |
 | Slash command templates | `<workspace>/.sake/commands/*.md` | No (text expansion only) | Reusable prompt templates with `$ARGUMENTS` and `$1`..`$9` |
 | Agent Skills | `.sake/skills/`, `.claude/skills/`, `.agents/skills/`, `~/.sake/skills/` | No (on-demand Markdown) | Domain playbooks loaded via `/skill:<name>` or the `skill` tool |
 | MCP servers | Workspace or user MCP configuration | Per trust and approval policy | External stdio or HTTP tool servers |
@@ -75,7 +75,7 @@ Defined in `src/sake/app/extensions/models.py`:
 
 | Method | Signature | Behavior |
 |---|---|---|
-| `register_tool` | `register_tool(tool: ToolDefinition) -> None` | Adds a tool to `ToolRegistry`, subject to profile allowlists and approval policies. |
+| `register_tool` | `register_tool(tool: ToolDefinition) -> None` | Adds a tool to `ToolRegistry`, subject to profile allowlists and approval policies. A workspace tool replaces the built-in one of the same name. |
 | `register_command` | `register_command(name: str, body: str, *, description: str = "") -> None` | Registers a text-expansion slash command (`$ARGUMENTS`, `$1`..`$9`). |
 | `on` | `on(event_type: type \| None, handler: EventHandler) -> None` | Subscribes to `EventBus` events (`RuntimeEvent` or custom typed UI events). Offload I/O or LLM work with `ctx.spawn()`. |
 | `register_provider` | `register_provider(name: str, provider: type[ProviderClient] \| str) -> None` | Registers a custom `ProviderClient` class or lazy `"module:Class"` path on `ProviderClientFactory`. |
@@ -110,6 +110,7 @@ Built-in extensions live in `src/sake/app/extensions/builtins/` and register in 
 
 - `prompt_suggest` (`builtins/prompt_suggest.py`): Listens for `loop.finish(completed)`, checks `ctx.has_listener(PromptSuggestion)`, cancels stale predictions on `loop.start`, calls `ctx.side_query(...)`, and emits a non-tape `PromptSuggestion(session_id, anchor, text)` event for the TUI composer.
 - `memory_extractor` (`builtins/memory_extractor.py`): Opt-in via `Prefs.memory_extractor=True`. Extracts up to 3 lessons from sanitized user and assistant text via `ctx.side_query(..., slot="fast", allow_default_fallback=False)` and stages them into `<project_memory>/candidates/`. Tool outputs, images, and recalled memory are omitted.
+- `web` (`builtins/web.py`): Registers `web_search` and `read_url`. Search goes to [Tavily](https://docs.tavily.com/documentation/keyless), without a key by default (rate limited) or with `$TAVILY_API_KEY`. Both are `NETWORK` tools: they run without asking in a trusted workspace in auto mode, ask otherwise, and are refused in plan mode and in untrusted workspaces. `/config set web_tools off` followed by `/reload` removes them.
 
 ## 3. Custom Slash Command Templates (`.sake/commands/*.md`)
 

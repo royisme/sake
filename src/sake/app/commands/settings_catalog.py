@@ -71,6 +71,7 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("idle_compact_at_tokens", "Compact when idle above", "unset"),
     Setting("prune_tool_output", "Drop old tool output", "off", _ON_OFF),
     Setting("codemode", "Code Mode", "off", ("off", "on", "only")),
+    Setting("web_tools", "Web search and page reading", "on", _ON_OFF, "reload"),
     Setting("context_mode", "Context Mode", "off", _ON_OFF),
     Setting(
         "theme", "Color theme (/theme previews it)", "sake default", global_only=True

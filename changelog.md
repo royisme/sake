@@ -4,6 +4,8 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+- Add web access: `web_search` finds pages, without an API key or with `TAVILY_API_KEY` for a higher limit, and `read_url` returns a page's readable text in parts. Turn both off with `/config set web_tools off`.
+- Let a workspace extension replace a built-in tool of the same name.
 - Run the test suite in GitHub Actions on Python 3.11 to 3.14.
 - Run the test suite in parallel by default and measure coverage in GitHub Actions only.
 - Fix messages appearing twice when the TUI replays a session while another replay is still running.

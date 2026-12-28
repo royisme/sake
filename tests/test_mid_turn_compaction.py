@@ -277,7 +277,8 @@ async def test_mid_turn_prune_runs_when_only_the_reserve_crosses_the_trigger(
         reserve_tokens=8_000,
     )
     window = Window(runtime, monkeypatch)
-    window.value = 18_889
+    # 8k reserve, ~7k of file output, and little else above the base prompt.
+    window.value = window.base + 15_500
 
     result = await runtime.submit_user(USER_TEXT)
 

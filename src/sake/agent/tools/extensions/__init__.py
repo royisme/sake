@@ -7,19 +7,23 @@ from sake.agent.tools.extensions.code_search import (
 )
 from sake.agent.tools.extensions.web import (
     ReadUrlInput,
+    WebSearchInput,
     read_url_available,
     read_url_definition,
+    web_search_definition,
 )
 from sake.agent.tools.registry import ToolRegistry
 
 __all__ = [
     "CodeSearchInput",
     "ReadUrlInput",
+    "WebSearchInput",
     "code_search_available",
     "code_search_definition",
     "read_url_available",
     "read_url_definition",
     "register_available_extensions",
+    "web_search_definition",
 ]
 
 

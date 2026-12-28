@@ -44,25 +44,6 @@ def test_extensions_register_without_changing_core_tool_api() -> None:
     ]
 
 
-@pytest.mark.asyncio
-async def test_read_url_extension_reads_bounded_http_url(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        web_module,
-        "_fetch_url",
-        lambda data: ("abcdef", {"url": data.url, "status": 200}),
-    )
-
-    result = await read_url_tool(
-        ReadUrlInput(url="https://example.test/page", max_bytes=3)
-    )
-
-    assert result.content == "abc"
-    assert result.metadata["truncated"] is True
-    assert result.metadata["url"] == "https://example.test/page"
-
-
 @pytest.mark.parametrize(
     "url",
     ["file:///etc/passwd", "ftp://example.test/file", "data:text/plain,hello"],
@@ -72,10 +53,10 @@ async def test_read_url_rejects_non_http_schemes(
     url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail(_data: ReadUrlInput) -> tuple[str, dict[str, object]]:
+    def fail(_url: str) -> None:
         raise AssertionError("unsupported scheme must not be fetched")
 
-    monkeypatch.setattr(web_module, "_fetch_url", fail)
+    monkeypatch.setattr(web_module, "_download", fail)
 
     with pytest.raises(ToolExecutionError, match="scheme"):
         await read_url_tool(ReadUrlInput(url=url))
@@ -84,7 +65,7 @@ async def test_read_url_rejects_non_http_schemes(
 def test_register_available_extensions_always_includes_read_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """read_url is always registered because urllib is stdlib."""
+    """read_url is always registered because it needs no optional dependency."""
     monkeypatch.setattr(shutil, "which", lambda _name: None)  # no rg
     registry = create_core_registry()
     names = register_available_extensions(registry)
