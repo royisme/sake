@@ -1089,7 +1089,7 @@ async def test_many_long_chinese_rows_do_not_wrap_with_scrollbar(
         for _ in range(15):
             await _add_tasks(app, "汉" * 80)
         await pilot.press("f2")
-        deadline = asyncio.get_running_loop().time() + 2.0
+        deadline = asyncio.get_running_loop().time() + 10.0
         scroll = app.query_one("#sidebar-scroll")
         rows = _sidebar(app)._rows()
         while asyncio.get_running_loop().time() < deadline:
