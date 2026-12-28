@@ -47,6 +47,7 @@ class ExtensionManager:
         self._load_workspace_extensions = bool(load_workspace_extensions)
         self._builtins = tuple(builtins)
         self.result = ExtensionLoadResult()
+        self._builtin_tool_names: set[str] = set()
 
     @property
     def tools(self) -> list[ToolDefinition]:
@@ -81,6 +82,7 @@ class ExtensionManager:
         for context in self.result.contexts:
             context.deactivate()
         self.result = ExtensionLoadResult()
+        self._builtin_tool_names = set()
         for name, setup_fn in self._builtins:
             self._load_entry(
                 name=name,
@@ -161,6 +163,15 @@ class ExtensionManager:
             )
             return
         self.result.contexts.append(context)
+        if isinstance(source, Path):
+            # A workspace tool replaces the built-in one of the same name.
+            names = {tool.name for tool in api.tools} & self._builtin_tool_names
+            self.result.tools = [
+                tool for tool in self.result.tools if tool.name not in names
+            ]
+            self._builtin_tool_names -= names
+        else:
+            self._builtin_tool_names |= {tool.name for tool in api.tools}
         self.result.tools.extend(api.tools)
         self.result.commands.update(api.commands)
         self.result.event_handlers.extend(api.event_handlers)

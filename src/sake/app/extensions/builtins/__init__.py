@@ -10,6 +10,7 @@ from sake.app.extensions.builtins.prompt_suggest import setup as prompt_suggest_
 from sake.app.extensions.builtins.speech_services import (
     setup as speech_services_setup,
 )
+from sake.app.extensions.builtins.web import setup as web_setup
 from sake.app.extensions.manager import SetupFn
 
 BUILTIN_EXTENSIONS: tuple[tuple[str, SetupFn], ...] = (
@@ -17,6 +18,7 @@ BUILTIN_EXTENSIONS: tuple[tuple[str, SetupFn], ...] = (
     ("memory_extractor", memory_extractor_setup),
     ("cache_efficiency", cache_efficiency_setup),
     ("speech_services", speech_services_setup),
+    ("web", web_setup),
 )
 
 __all__ = ["BUILTIN_EXTENSIONS"]

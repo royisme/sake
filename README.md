@@ -99,6 +99,10 @@ All memory files live as plain Markdown under `~/.sake/projects/<workspace>/memo
 
 Scroll up while sake is working and the view stays where you put it. A pill at the bottom counts the lines that arrived since and previews the newest one. Click it, press `Ctrl+End`, or scroll back down to follow the output again; sending a prompt does the same.
 
+### Search the web
+
+`sake` can search (`web_search`) and read pages (`read_url`). Search uses [Tavily](https://tavily.com) and needs no key; set `TAVILY_API_KEY` for a higher limit. Queries go to Tavily, and pages are fetched straight from your machine. Turn both off with `/config set web_tools off`, then `/reload`. Add `--project` if this project has its own value.
+
 ### Select to copy
 
 Drag over any text, or double-click a block, and it is on your clipboard when you release the button; the footer confirms it. This works over SSH and inside tmux too, if your terminal allows apps to set the clipboard. Turn it off with `/config set copy_on_select off` and press `Ctrl+C` to copy a selection instead.
