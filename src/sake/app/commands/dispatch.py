@@ -397,6 +397,14 @@ COMMANDS: dict[str, CommandEntry] = {
             "status",
         ),
     ),
+    "statusline": CommandEntry(
+        "/statusline [<what to show> | clear]",
+        "_cmd_statusline",
+        "Customize the status line",
+        group="core",
+        tui_only=True,
+        subcommands=("clear",),
+    ),
     "help": CommandEntry(
         "/help [all | <command>]",
         "_cmd_help",

@@ -12,6 +12,7 @@ from sake.app.commands.effects import OpenVoiceSetupEffect, RetryVoiceEffect
 from sake.app.commands.picker import PickerRequest
 from sake.app.commands.settings_catalog import SETTINGS, lookup
 from sake.app.commands.voice_cmd import handle_voice, save_service
+from sake.statusline_config import StatusLinePrefs
 from sake.voice_config import VoicePrefs, VoiceService
 
 
@@ -33,9 +34,14 @@ async def _config(router: Any, line: str) -> str:
 
 
 async def test_every_setting_exists_and_lists(tmp_path: Path) -> None:
+    blocks: dict[str, Any] = {
+        "": config.Prefs,
+        "voice": VoicePrefs,
+        "status_line": StatusLinePrefs,
+    }
     for setting in SETTINGS:
         block, _, leaf = setting.key.rpartition(".")
-        model = VoicePrefs if block else config.Prefs
+        model = blocks[block]
         assert leaf in model.model_fields
         assert lookup(tmp_path, setting) == (setting.default, "default")
     text = await _config(_router(tmp_path), "list")

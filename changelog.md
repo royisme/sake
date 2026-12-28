@@ -4,6 +4,7 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+- Add a custom status line configured like Claude Code's: a `statusLine` command in `settings.json` reads session JSON on stdin and its output shows above the footer. `/statusline <what to show>` has the model write one, `/statusline clear` removes it, and `/config` edits it.
 - Add voice input: `/voice setup` connects a speech service (OpenAI, Groq, Qwen, Cohere, a local server, or a local command), `Ctrl+G` records, and a second model pass cleans up the transcript in the prompt before you send it.
 - Add `/voice mode`: `clean` tidies the transcript, and `article` writes an article from it on the main model. `/voice prompt` edits the prompt of either mode.
 - Print the session title and its `sake --resume <id>` command in the terminal after the TUI or the inline CLI exits. The TUI used to show it only on the screen that closes, and the inline CLI cut the id short.

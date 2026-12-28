@@ -108,6 +108,10 @@ The transcript lands at your cursor, then a model revises it in place. `/voice m
 
 Audio goes only to the service you chose and is never saved by sake. Recording needs `sox`, `ffmpeg`, `alsa-utils`, or PulseAudio's `parec`. It uses the microphone of the machine sake runs on, so it does not work over SSH.
 
+### Make the status line yours
+
+`/statusline show model, branch and a context bar` has the model write a script and turn it on. `/statusline clear` brings the built-in one back. A script written for Claude Code's `statusLine` works too; see [docs/statusline.md](docs/statusline.md).
+
 ## Extend it in Python
 
 Drop a `.py` file into `.sake/extensions/`. `sake` loads it in trusted workspaces and reloads it on `/reload`. Built-in ghost suggestions (`prompt_suggest.py`) and candidate extraction (`memory_extractor.py`) run on this exact API.
@@ -195,6 +199,7 @@ Full layer rules, tape projection invariants, and trust boundaries are documente
 | `/sessions`, `/fork`, `/rewind`, `/undo` | Switch, branch, and rewind append-only session tapes |
 | `/config [list \| get \| set \| unset]` | Browse, change, or reset settings globally or with `--project` |
 | `/voice [setup \| use \| remove \| mode \| prompt \| on \| off \| retry \| status]` | Manage voice input and its speech services |
+| `/statusline [<what to show> \| clear]` | Create or remove a custom status line |
 | `/memory` | Show project and global `MEMORY.md` indexes and index status |
 | `/memory search <query>` | Search durable lessons and short-term run journals |
 | `/memory add [--global] <slug> <fact>` | Save a durable lesson through the write gate |
