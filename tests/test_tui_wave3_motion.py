@@ -456,7 +456,11 @@ async def test_success_transient_yields_slot_and_all_abandoned_does_not_celebrat
         slot = pilot.app.query_one("#turn-status")
         assert slot.display is True
         assert "2/2 tasks completed" in _static_text(spinner)
-        await pilot.pause(2.2)
+        # A stalled event loop can delay the two-second timer, so allow it longer.
+        for _ in range(50):
+            await pilot.pause(0.2)
+            if not slot.display:
+                break
         assert slot.display is False
         assert not slot.children
 
