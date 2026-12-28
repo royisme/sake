@@ -324,14 +324,10 @@ class InlineRenderer:
         self._last_error = text
         self.console.print(Text(f"✗ {text}", style="red"))
 
-    def print_goodbye(self, title: str | None, session_id: str | None) -> None:
-        """Print the compact exit line."""
-        line = Text(title, style="bold") if title else Text()
-        if session_id:
-            line.append(" · " if title else "", style="dim")
-            line.append(f"session {session_id[:8]}", style="dim")
-        line.append(" · resume: sake --continue", style="dim")
-        self.console.print(line)
+    def print_goodbye(self, banner: str | None) -> None:
+        """Print the farewell unwrapped so the resume command copies whole."""
+        if banner:
+            self.console.print(Text(banner), soft_wrap=True)
 
     def print_replay(self, tape: InMemoryTape) -> None:
         """Replay persisted user and assistant turns into primary scrollback."""
