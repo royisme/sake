@@ -657,10 +657,14 @@ async def test_remove_attachments_via_chip_click_and_backspace(
         ]
 
         dock.composer.text = "keep"
+        dock.composer.move_cursor(dock.composer.document.end)
+        await pilot.press("ctrl+backspace")
+        await pilot.pause()
+        assert dock.attachment_bar.has_attachments() is True
+        assert dock.composer.text == ""
         await pilot.press("ctrl+backspace")
         await pilot.pause()
         assert dock.attachment_bar.has_attachments() is False
-        assert dock.composer.text == "keep"
 
 
 @pytest.mark.asyncio

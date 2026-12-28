@@ -216,7 +216,7 @@ async def test_thinking_state_and_ctrl_o_toggle(
         assert composer.placeholder == PLACEHOLDERS_BY_STATE["thinking"][0]
         assert composer.placeholder == ""
         hints = _plain(pilot.app.query_one("#key-hints", KeyHintBar))
-        assert "Esc Esc" in hints
+        assert "Esc Stop" in hints
         assert "Ctrl+O" in hints
         assert "Thinking" not in hints
 
@@ -257,7 +257,7 @@ async def test_running_activity_group_collapse_and_narration(
         assert "│" in running_text
         assert "│ two" in running_text
         hints = _plain(pilot.app.query_one("#key-hints", KeyHintBar))
-        for token in ("Esc Esc", "Ctrl+O"):
+        for token in ("Esc Stop", "Ctrl+O"):
             assert token in hints
         assert "Ctrl+B Background" in hints
 

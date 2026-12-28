@@ -410,7 +410,7 @@ async def test_bar_click_recalls_and_stale_revision_refreshes(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_alt_enter_routes_follow_up_and_enter_routes_steer(
+async def test_ctrl_q_routes_follow_up_and_enter_routes_steer(
     tmp_path: Path,
 ) -> None:
     gate = asyncio.Event()
@@ -423,8 +423,8 @@ async def test_alt_enter_routes_follow_up_and_enter_routes_steer(
         await provider.started.wait()
         await pilot.pause()
         dock.composer.focus()
-        dock.composer.text = "via alt"
-        await pilot.press("alt+enter")
+        dock.composer.text = "via ctrl+q"
+        await pilot.press("ctrl+q")
         await pilot.pause()
         dock.composer.text = "via enter"
         await pilot.press("enter")
@@ -432,7 +432,7 @@ async def test_alt_enter_routes_follow_up_and_enter_routes_steer(
         bar = dock.pending_queue
         assert [(i.raw_text, i.mode) for i in bar.items] == [
             ("via enter", "steer"),
-            ("via alt", "follow_up"),
+            ("via ctrl+q", "follow_up"),
         ]
         gate.set()
         await asyncio.wait_for(first, timeout=5.0)

@@ -4,6 +4,12 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+- Match Claude Code's prompt keys. `Option/Alt+Enter` now inserts a newline instead of sending or queueing (queue with `Ctrl+Q`), and `Shift+Enter` works inside tmux with `extended-keys on`.
+- Interrupt a turn with one `Esc` or `Ctrl+C`, keeping the draft. On an empty prompt, `Esc Esc` opens `/rewind`. `Ctrl+D` deletes the next character, or exits on a second press when the prompt is empty.
+- Paste back text deleted with `Ctrl+U`, `Ctrl+K`, `Ctrl+W` or `Alt+D` using `Ctrl+Y` (`Alt+Y` for older text), move by word with `Alt+B/F` or `Alt+←/→`, stash the draft with `Ctrl+S`, and undo with `Ctrl+_`. Redo moves to `Ctrl+Shift+Z`.
+- Reach prompts from earlier sessions in the same workspace with `Up` or `Ctrl+P`. Switching models moves to `Alt+P`.
+- Collapse pastes of 4 or more lines, or more than 800 characters.
+
 - Add a custom status line configured like Claude Code's: a `statusLine` command in `settings.json` reads session JSON on stdin and its output shows above the footer. `/statusline <what to show>` has the model write one, `/statusline clear` removes it, and `/config` edits it.
 - Add voice input: `/voice setup` connects a speech service (OpenAI, Groq, Qwen, Cohere, a local server, or a local command), `Ctrl+G` records, and a second model pass cleans up the transcript in the prompt before you send it.
 - Add `/voice mode`: `clean` tidies the transcript, and `article` writes an article from it on the main model. `/voice prompt` edits the prompt of either mode.
