@@ -135,10 +135,10 @@ def test_reveal_long_unbroken_token_streams_live_without_quadratic_feed() -> Non
     buffer = RevealBuffer()
     buffer.start(0.0)
     text = "A" * 20_000
-    started = time.perf_counter()
+    started = time.process_time()
     for pos in range(0, len(text), 8):
         buffer.feed(text[pos : pos + 8])
-    elapsed = time.perf_counter() - started
+    elapsed = time.process_time() - started
     # Regression guard for the quadratic re-segmentation bug (was ~9.7s);
     # the bound is generous so slow CI does not flake.
     assert elapsed < 2.0

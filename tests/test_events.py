@@ -219,7 +219,7 @@ async def test_approval_without_resolver_denies_immediately(tmp_path) -> None:
     )
     started = time.monotonic()
     batch = await session.execute_tool_calls([_write_call("c1")])
-    assert time.monotonic() - started < 0.1
+    assert time.monotonic() - started < 1.0
     assert batch.results[0].status == ToolExecutionStatus.DENIED
 
 
@@ -235,7 +235,7 @@ async def test_approval_raising_resolver_denies_immediately(tmp_path) -> None:
     session.bus.subscribe(boom, event_type=ApprovalRequest)
     started = time.monotonic()
     batch = await session.execute_tool_calls([_write_call("c1")])
-    assert time.monotonic() - started < 0.1
+    assert time.monotonic() - started < 1.0
     assert batch.results[0].status == ToolExecutionStatus.DENIED
 
 

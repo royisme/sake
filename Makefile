@@ -18,7 +18,7 @@ endif
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build install-global update editable uninstall clean check demo
+.PHONY: help build install-global update editable uninstall clean check test demo
 
 help:
 	@echo "sake Makefile targets:"
@@ -29,6 +29,7 @@ help:
 	@echo "  make uninstall        Remove global sake (uv tool uninstall sake)"
 	@echo "  make clean            Remove dist/ and __pycache__ under src/ tests/"
 	@echo "  make check            Quick sanity: ruff check + format --check (repo-wide)"
+	@echo "  make test             Run the test suite in parallel"
 	@echo "  make demo             Regenerate README demo GIF/PNGs (needs rsvg-convert, ffmpeg)"
 	@echo "  make help             Show this help"
 	@echo ""
@@ -64,6 +65,9 @@ clean:
 check:
 	$(UV) run ruff check .
 	$(UV) run ruff format --check .
+
+test:
+	$(UV) run pytest
 
 demo:
 	$(UV) run python scripts/capture_demo.py

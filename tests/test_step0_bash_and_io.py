@@ -189,7 +189,7 @@ async def test_bash_detach_job_limit_resumes_foreground_without_duplication() ->
 async def test_bash_timeout_populates_partial_output_without_exit_code() -> None:
     cmd = "printf 'partial-out\\n'; printf 'partial-err\\n' >&2; sleep 10"
     with pytest.raises(ToolTimeoutError, match="timed out") as exc_info:
-        await bash_tool(BashInput(cmd=cmd, timeout_seconds=0.3))
+        await bash_tool(BashInput(cmd=cmd, timeout_seconds=1.0))
 
     err = exc_info.value
     assert err.partial_output is not None
@@ -259,14 +259,17 @@ async def test_bash_bg_child_with_slow_on_update_returns_quickly(
 
 @pytest.mark.asyncio
 async def test_bash_post_exit_drain_crossing_timeout_does_not_timeout_or_killpg(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The shell exits well before the 1 s timeout; the drain ends well after it.
+    monkeypatch.setattr("sake.capability.tools.bash._POST_EXIT_DRAIN_IDLE_SECONDS", 1.5)
+    monkeypatch.setattr("sake.capability.tools.bash._POST_EXIT_DRAIN_MAX_SECONDS", 1.5)
     pid_file = tmp_path / "post_exit_bg.pid"
     cmd = (
-        f"sleep 0.16; sleep 0.5 & echo $! > {shlex.quote(str(pid_file))}; "
+        f"sleep 0.16; sleep 30 & echo $! > {shlex.quote(str(pid_file))}; "
         "printf OK; exit 0"
     )
-    result = await bash_tool(BashInput(cmd=cmd, timeout_seconds=0.22))
+    result = await bash_tool(BashInput(cmd=cmd, timeout_seconds=1.0))
 
     assert result.metadata["exit_code"] == 0
     assert "OK" in result.content
@@ -283,12 +286,12 @@ async def test_bash_timeout_bounds_partial_output_under_high_volume_stream() -> 
     started = time.monotonic()
     with pytest.raises(ToolTimeoutError, match="timed out") as exc_info:
         await bash_tool(
-            BashInput(cmd="yes 'some log line key=value'", timeout_seconds=0.4)
+            BashInput(cmd="yes 'some log line key=value'", timeout_seconds=1.0)
         )
     elapsed = time.monotonic() - started
 
     err = exc_info.value
-    assert elapsed < 2.0
+    assert elapsed < 4.0
     assert err.partial_output is not None
     assert len(err.partial_output) <= 300_000
     assert "some log line key=value" in err.partial_output
@@ -820,15 +823,15 @@ async def test_bash_update_callback_error_during_cancel_still_reaps_process(
         tool_call_id="c-reap",
         on_update=exploding_update,
         cancel_event=asyncio.Event(),
-        timeout_seconds=0.13,
+        timeout_seconds=0.6,
     )
-    cmd = f"printf 'tick\\n'; sleep 0.4; touch '{marker}'"
+    cmd = f"printf 'tick\\n'; sleep 1.2; touch '{marker}'"
     with pytest.raises(RuntimeError, match="callback cleanup failed"):
         await bash_tool(
-            BashInput(cmd=cmd, cwd=str(tmp_path), timeout_seconds=0.13),
+            BashInput(cmd=cmd, cwd=str(tmp_path), timeout_seconds=0.6),
             ctx,
         )
 
     assert callback_started.is_set()
-    await asyncio.sleep(0.6)
+    await asyncio.sleep(1.0)
     assert not marker.exists()

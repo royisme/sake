@@ -11,6 +11,7 @@ tasks.
 """
 
 import asyncio
+import sys
 from collections import deque
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
@@ -512,6 +513,10 @@ async def test_stop_drains_all_live_tasks_and_rejects_new_submissions(
     assert host.snapshot(sid).status is HostRunStatus.CANCELLED
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="asyncio.eager_task_factory was added in Python 3.12",
+)
 @pytest.mark.asyncio
 async def test_launch_turn_safe_under_eager_task_factory(tmp_path: Path) -> None:
     loop = asyncio.get_running_loop()

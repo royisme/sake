@@ -177,7 +177,7 @@ Full layer rules, tape projection invariants, and trust boundaries are documente
 |---|---|
 | `sake` | Start the full-screen Textual TUI (default) |
 | `sake --inline` | Start the primary-buffer inline CLI |
-| `sake --continue` / `--resume <id>` | Resume the latest or a specific session |
+| `sake --continue` / `--resume <id>` | Resume the latest or a specific session (`sake` prints this command when you exit) |
 | `sake login <profile> -p <provider>` | Save credentials in `~/.sake/auth.json` and choose a default model |
 | `sake serve --channel acp` | Serve the Agent Client Protocol over stdio |
 | `sake serve --channel telegram` | Serve the Telegram channel |
@@ -216,7 +216,7 @@ uv run --with pyright pyright src/sake
 uv run pytest
 ```
 
-`pytest` enforces an 80% branch coverage floor (`pyproject.toml`), the 500-line per-module ceiling (`tests/test_module_size.py`), and architectural import boundaries (`tests/test_architecture_boundaries.py`). Run `make demo` (requires `rsvg-convert` and `ffmpeg`) to regenerate the README GIF and screenshots directly from the real TUI using `scripts/capture_demo.py` and `docs/assets/demo-session.jsonl`.
+The suite runs in parallel. It enforces the 500-line per-module ceiling (`tests/test_module_size.py`) and architectural import boundaries (`tests/test_architecture_boundaries.py`). GitHub Actions also checks an 80% branch coverage floor; add `--cov=sake` to check it locally. Run `make demo` (requires `rsvg-convert` and `ffmpeg`) to regenerate the README GIF and screenshots directly from the real TUI using `scripts/capture_demo.py` and `docs/assets/demo-session.jsonl`.
 
 ## License
 

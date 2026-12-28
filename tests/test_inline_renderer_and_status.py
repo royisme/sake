@@ -602,12 +602,13 @@ def test_turn_chrome_prints_user_system_error_and_goodbye() -> None:
     renderer.print_user("hello there")
     renderer.print_system("note")
     renderer.print_error("boom")
-    renderer.print_goodbye("My session", "abcdef123456")
+    renderer.print_goodbye("Resume   sake --resume abcdef123456")
+    renderer.print_goodbye(None)
     text = _text_of(buffer)
     assert f"{_USER_MARKER} hello there" in text
     assert "note" in text
     assert "✗ boom" in text
-    assert "My session · session abcdef12 · resume: sake --continue" in text
+    assert text.endswith("Resume   sake --resume abcdef123456\n")
 
 
 def test_streaming_text_commits_one_markdown_block() -> None:

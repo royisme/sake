@@ -125,12 +125,13 @@ def attach_runtime_listeners(app: Any, runtime: Any = None) -> None:
 
 async def replay_session(app: Any) -> None:
     """Render the active tape branch without invoking providers or tools."""
-    await app._stop_stream()
-    app._stop_spinner()
-    transcript = app.query_one("#transcript", VerticalScroll)
-    await transcript.remove_children()
-    app._transcript.clear()
-    await replay_tape(app)
+    async with app._transcript.replay_lock:
+        await app._stop_stream()
+        app._stop_spinner()
+        transcript = app.query_one("#transcript", VerticalScroll)
+        await transcript.remove_children()
+        app._transcript.clear()
+        await replay_tape(app)
 
 
 async def switch_session(app: Any, session_id: str) -> None:

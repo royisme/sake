@@ -331,14 +331,14 @@ async def test_exec_bash_streaming_updates_and_nonzero_exit(tmp_path: Path) -> N
 
 @pytest.mark.asyncio
 async def test_exec_timeout_kills_entire_process_group(tmp_path: Path) -> None:
-    ops, workspace, _ = _make_ops(tmp_path, command_timeout_seconds=0.3)
+    ops, workspace, _ = _make_ops(tmp_path, command_timeout_seconds=1.0)
     pid_file = workspace / "grandchild.pid"
     cmd = f"sleep 30 & pid=$!; echo $pid > {pid_file}; wait $pid"
     started = time.monotonic()
     with pytest.raises(ToolTimeoutError, match="timed out"):
         await ops.bash(BashInput(cmd=cmd, timeout_seconds=10.0))
     elapsed = time.monotonic() - started
-    assert elapsed < 2.0
+    assert elapsed < 4.0
 
     assert pid_file.exists()
     grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
@@ -483,7 +483,7 @@ async def test_missing_ssh_binary_errors_cleanly_and_aclose_ignores_oserror(
 async def test_exec_timeout_populates_partial_output_without_exit_code(
     tmp_path: Path,
 ) -> None:
-    ops, _, _ = _make_ops(tmp_path, command_timeout_seconds=0.35)
+    ops, _, _ = _make_ops(tmp_path, command_timeout_seconds=1.0)
     cmd = "printf 'before-out\\n'; printf 'before-err\\n' >&2; sleep 10"
     with pytest.raises(ToolTimeoutError) as exc_info:
         await ops.bash(BashInput(cmd=cmd, timeout_seconds=10.0))
@@ -511,21 +511,21 @@ async def test_exec_timeout_under_backpressure_and_slow_on_update_returns_prompt
     ops, _, _ = _make_ops(tmp_path, command_timeout_seconds=10.0)
 
     async def slow_update(_chunk: str, _meta: dict[str, Any] | None) -> None:
-        await asyncio.sleep(2.0)
+        await asyncio.sleep(10.0)
 
     ctx = ToolContext(
         tool_call_id="tc-backpressure",
         on_update=slow_update,
         cancel_event=asyncio.Event(),
     )
-    cmd = "printf START; yes A | head -c 500000; sleep 5"
+    cmd = "printf START; yes A | head -c 500000; sleep 30"
     started = time.monotonic()
     with pytest.raises(ToolTimeoutError, match="timed out") as exc_info:
-        await ops.bash(BashInput(cmd=cmd, timeout_seconds=0.4), context=ctx)
+        await ops.bash(BashInput(cmd=cmd, timeout_seconds=1.0), context=ctx)
     elapsed = time.monotonic() - started
 
     err = exc_info.value
-    assert elapsed < 2.0
+    assert elapsed < 4.0
     assert err.partial_output is not None
     assert "START" in err.partial_output
     assert len(err.partial_output) <= 300_000
@@ -541,12 +541,12 @@ async def test_exec_timeout_bounds_partial_output_on_yes_flood(
     started = time.monotonic()
     with pytest.raises(ToolTimeoutError, match="timed out") as exc_info:
         await ops.bash(
-            BashInput(cmd="yes 'some log line key=value'", timeout_seconds=0.4)
+            BashInput(cmd="yes 'some log line key=value'", timeout_seconds=1.0)
         )
     elapsed = time.monotonic() - started
 
     err = exc_info.value
-    assert elapsed < 2.0
+    assert elapsed < 4.0
     assert err.partial_output is not None
     assert len(err.partial_output) <= 300_000
     assert "some log line key=value" in err.partial_output

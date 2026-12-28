@@ -196,7 +196,8 @@ async def test_fork_can_start_from_a_worker(tmp_path: Path) -> None:
         await env.run(action="add", name="w-2", brief="second", fork="w-1")
 
         forked = env.tape(env.service.roster.require("w-2").session_id)
-        assert forked[0].payload["content"] == "worker note"
+        # The worker's own wake-up may already have written entries around the note.
+        assert "worker note" in [entry.payload.get("content") for entry in forked]
         assert env.session(
             env.service.roster.require("w-2").session_id
         ).record.meta.owner_session_id == (worker.session_id)

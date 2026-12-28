@@ -85,6 +85,9 @@ async def test_wait_line_and_bars_skip_unchanged_text(
         await pilot.app._mount_spinner()
         spinner = pilot.app._active_spinner
         assert spinner is not None
+        # A zero start pins the elapsed label, which would otherwise tick over.
+        spinner._start = 0.0
+        spinner._render_active()
         first = spinner._last_text
         spinner._render_active()
         assert spinner._last_text is first

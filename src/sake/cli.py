@@ -107,13 +107,18 @@ def root(
     # `ctrl+shift+c` binding in app.py (uses Textual's get_selected_text +
     # OSC52 clipboard — works in any modern terminal without drag-select).
     from sake.app.tui import SakeApp
+    from sake.app.welcome import exit_banner
 
-    SakeApp(
+    tui_app = SakeApp(
         workspace=workspace,
         session_id=resume,
         continue_latest=continue_latest,
         add_dirs=add_dirs,
-    ).run()
+    )
+    tui_app.run()
+    # The transcript vanishes with the alternate screen, so repeat it here.
+    if banner := exit_banner(tui_app.runtime):
+        typer.echo(banner)
 
 
 @app.command()
