@@ -230,6 +230,8 @@ class Prefs(BaseModel):
     # TUI color theme (a Textual theme name). Global-only: it follows the user's
     # terminal, not the project, so it stays out of effective_prefs.
     theme: str | None = None
+    # Copy text as soon as the mouse selects it; unset means on. Global-only too.
+    copy_on_select: bool | None = None
     # C-S Slice 2: scheduled synthetic turns. Empty = scheduler off (default).
     # Project value takes priority if non-empty, else global value.
     scheduler_jobs: list[JobConfig] = Field(default_factory=list)

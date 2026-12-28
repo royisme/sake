@@ -4,6 +4,9 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+- Copy text in the TUI as soon as you select it, with a confirmation in the footer. `Ctrl+C` copies while text is selected instead of interrupting or clearing the draft. Turn copy on select off with `/config set copy_on_select off`.
+- Fix copying in terminals that ignore OSC 52, such as macOS Terminal, and copy to your own machine over SSH, including the code block `Copy` button.
+- Fix tool output and reasoning folding or unfolding when you drag to select text in them.
 - Match Claude Code's prompt keys. `Option/Alt+Enter` now inserts a newline instead of sending or queueing (queue with `Ctrl+Q`), and `Shift+Enter` works inside tmux with `extended-keys on`.
 - Interrupt a turn with one `Esc` or `Ctrl+C`, keeping the draft. On an empty prompt, `Esc Esc` opens `/rewind`. `Ctrl+D` deletes the next character, or exits on a second press when the prompt is empty.
 - Paste back text deleted with `Ctrl+U`, `Ctrl+K`, `Ctrl+W` or `Alt+D` using `Ctrl+Y` (`Alt+Y` for older text), move by word with `Alt+B/F` or `Alt+←/→`, stash the draft with `Ctrl+S`, and undo with `Ctrl+_`. Redo moves to `Ctrl+Shift+Z`.

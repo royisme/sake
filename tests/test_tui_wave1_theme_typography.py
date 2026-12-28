@@ -51,6 +51,8 @@ def _install_clipboard_script(
     *,
     exit_code: int = 0,
 ) -> None:
+    for name in ("SSH_CONNECTION", "SSH_TTY"):
+        monkeypatch.delenv(name, raising=False)
     cat = shutil.which("cat") or next(
         (path for path in ("/bin/cat", "/usr/bin/cat") if Path(path).exists()), None
     )
@@ -200,7 +202,7 @@ async def test_code_fence_compact_short_output_and_copy_header_for_long_block(
 
 
 @pytest.mark.asyncio
-async def test_copy_button_reports_failure_without_clipboard_command(
+async def test_copy_button_uses_the_terminal_without_clipboard_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = _build_app(tmp_path, monkeypatch)
@@ -213,16 +215,16 @@ async def test_copy_button_reports_failure_without_clipboard_command(
         empty_bin.mkdir()
         monkeypatch.setenv("PATH", str(empty_bin))
         await pilot.click(button)
-        await _wait_button_label(pilot, button, "Copy failed")
+        await _wait_button_label(pilot, button, "Sent")
         assert button.content_size.height >= 1
-        assert "Copy failed" in button.render().plain
+        assert "Sent" in button.render().plain
         await pilot.pause()
-        assert "Copy failed" in button.render_line(0).text
+        assert "Sent" in button.render_line(0).text
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX sh clipboard stub")
 @pytest.mark.asyncio
-async def test_copy_button_reports_failure_when_command_fails(
+async def test_copy_button_uses_the_terminal_when_command_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = _build_app(tmp_path, monkeypatch)
@@ -235,12 +237,12 @@ async def test_copy_button_reports_failure_when_command_fails(
         record = tmp_path / "failed.bin"
         _install_clipboard_script(tmp_path, monkeypatch, record, exit_code=1)
         await pilot.click(button)
-        await _wait_button_label(pilot, button, "Copy failed")
+        await _wait_button_label(pilot, button, "Sent")
         assert record.read_bytes() == fence.code.encode("utf-8")
         assert button.content_size.height >= 1
-        assert "Copy failed" in button.render().plain
+        assert "Sent" in button.render().plain
         await pilot.pause()
-        assert "Copy failed" in button.render_line(0).text
+        assert "Sent" in button.render_line(0).text
 
 
 @pytest.mark.asyncio

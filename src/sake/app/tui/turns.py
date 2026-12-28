@@ -357,14 +357,6 @@ def is_running(app: Any) -> bool:
     )
 
 
-async def action_copy_selection(app: Any) -> None:
-    """Copy non-empty selected transcript text to the clipboard."""
-    text = app.screen.get_selected_text()
-    if text:
-        app.copy_to_clipboard(text)
-        app.notify("Copied to clipboard.")
-
-
 async def abort_turn(app: Any) -> None:
     """Cancel the host-owned run for the active session immediately."""
     app._last_ctrl_c = None

@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import shlex
 import shutil
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Literal
 from urllib.parse import unquote, urlparse
 
 from sake.provider.media import (
@@ -18,6 +21,8 @@ from sake.provider.media import (
 )
 
 _CLIPBOARD_TIMEOUT_SECONDS = 3.0
+
+CopyRoute = Literal["native", "tmux", "terminal"]
 
 _MACOS_JXA_READ_IMAGE = """
 ObjC.import("AppKit");
@@ -129,29 +134,56 @@ async def copy_to_clipboard(text: str) -> bool:
     elif sys.platform == "win32":
         commands = [["clip"]]
     for cmd in commands:
-        if not shutil.which(cmd[0]):
-            continue
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-        except OSError:
-            continue
-        try:
-            await asyncio.wait_for(
-                proc.communicate(text.encode("utf-8")),
-                timeout=_CLIPBOARD_TIMEOUT_SECONDS,
-            )
-        except TimeoutError:
-            proc.kill()
-            await proc.wait()
-            continue
-        if proc.returncode == 0:
+        if await _pipe_text(cmd, text):
             return True
     return False
+
+
+async def _pipe_text(cmd: list[str], text: str) -> bool:
+    if not shutil.which(cmd[0]):
+        return False
+    env = None
+    if cmd[0] == "pbcopy":
+        # Without a UTF-8 locale pbcopy garbles everything outside ASCII.
+        env = {**os.environ, "LC_ALL": "en_US.UTF-8"}
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=env,
+        )
+    except OSError:
+        return False
+    try:
+        await asyncio.wait_for(
+            proc.communicate(text.encode("utf-8")),
+            timeout=_CLIPBOARD_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return False
+    return proc.returncode == 0
+
+
+async def deliver_text(text: str, write_osc52: Callable[[str], None]) -> CopyRoute:
+    """Put ``text`` on the clipboard of the machine the user is sitting at.
+
+    Over SSH a native tool would fill the remote clipboard, so the terminal gets
+    an OSC 52 write instead. tmux ignores OSC 52 from its panes by default, so
+    there the text goes through ``load-buffer -w``, which also passes it on.
+    """
+    remote = bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
+    in_tmux = bool(os.environ.get("TMUX")) and (
+        await _pipe_text(["tmux", "load-buffer", "-w", "-"], text)
+        or await _pipe_text(["tmux", "load-buffer", "-"], text)
+    )
+    if not remote and await copy_to_clipboard(text):
+        return "native"
+    write_osc52(text)
+    return "tmux" if in_tmux else "terminal"
 
 
 async def read_clipboard_text() -> str | None:

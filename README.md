@@ -95,6 +95,10 @@ All memory files live as plain Markdown under `~/.sake/projects/<workspace>/memo
 3. `/memory dream` proposes deduplication and waits for `/memory dream --apply` with optimistic signature verification.
 4. `/memory audit [--fix]` scans existing lessons for hidden characters, forged tags, or secret leaks.
 
+### Select to copy
+
+Drag over any text, or double-click a block, and it is on your clipboard when you release the button; the footer confirms it. This works over SSH and inside tmux too, if your terminal allows apps to set the clipboard. Turn it off with `/config set copy_on_select off` and press `Ctrl+C` to copy a selection instead.
+
 ### Talk instead of typing
 
 Run `/voice setup` once to pick a speech service: OpenAI, Groq, Qwen, Cohere, a server on your machine, or a local command. Then press `Ctrl+G`, speak, and press it again.
