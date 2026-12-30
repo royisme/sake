@@ -30,6 +30,7 @@ from sake.app.tui.focus_router import has_blocking_overlay as _has_blocking_over
 from sake.app.tui.focus_router import on_screen_focused as _route_focused
 from sake.app.tui.focus_router import switch_pane_focus as _switch_pane_focus
 from sake.app.tui.focus_router import toggle_sidebar as _toggle_sidebar
+from sake.app.tui.jump_latest import JumpToLatest, TranscriptScroll
 from sake.app.tui.osc_status import (
     OscStatusReporter,
     OscTitleReporter,
@@ -53,7 +54,7 @@ from sake.provider.types import ImageAttachment
 from sake.session import FileTapeStore
 
 
-class SakeApp(SelectionCopy, CrashGuard):
+class SakeApp(SelectionCopy, TranscriptScroll, CrashGuard):
     """Interactive terminal app for sake — a thin shell over SessionController."""
 
     CSS = chrome.APP_CSS
@@ -105,20 +106,6 @@ class SakeApp(SelectionCopy, CrashGuard):
         Binding("ctrl+l", "redraw", "Redraw screen", show=False, priority=True),
         # Selecting already copies; this is for when ``copy_on_select`` is off.
         Binding("ctrl+shift+c", "copy_selection", "Copy", show=False, priority=False),
-        Binding(
-            "pageup",
-            "transcript_page_up",
-            "Page up transcript",
-            show=False,
-            priority=True,
-        ),
-        Binding(
-            "pagedown",
-            "transcript_page_down",
-            "Page down transcript",
-            show=False,
-            priority=True,
-        ),
     ]
 
     def __init__(
@@ -183,9 +170,10 @@ class SakeApp(SelectionCopy, CrashGuard):
         """Compose the app-mounted session regions."""
         yield SessionBar(id="session-bar")
         with Horizontal(id="body"):
-            with Vertical(id="main-col"):  # noqa: SIM117
-                with VerticalScroll(id="transcript", can_focus=False):
+            with Vertical(id="main-col"):
+                with VerticalScroll(id="transcript", can_focus=False) as transcript:
                     yield WelcomeBox("", id="welcome")
+                yield JumpToLatest(transcript, id="jump-latest")
             yield SidebarView(id="sidebar")
         yield DockView(id="dock")
 
@@ -454,6 +442,8 @@ class SakeApp(SelectionCopy, CrashGuard):
             "transcript_page_down",
         ):
             return False
+        if action == "transcript_latest":
+            return self.screen is self.screen_stack[0]
         if action in ("transcript_page_up", "transcript_page_down"):
             if self.screen is not self.screen_stack[0]:
                 return False
@@ -469,16 +459,6 @@ class SakeApp(SelectionCopy, CrashGuard):
         ):
             return False
         return super().check_action(action, parameters)
-
-    def action_transcript_page_up(self) -> None:
-        with contextlib.suppress(NoMatches):
-            self.query_one("#transcript", VerticalScroll).scroll_page_up(animate=False)
-
-    def action_transcript_page_down(self) -> None:
-        with contextlib.suppress(NoMatches):
-            self.query_one("#transcript", VerticalScroll).scroll_page_down(
-                animate=False
-            )
 
     def action_redraw(self) -> None:
         """Clear stale remote-terminal cells and force a full screen repaint."""

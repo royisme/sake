@@ -95,6 +95,10 @@ All memory files live as plain Markdown under `~/.sake/projects/<workspace>/memo
 3. `/memory dream` proposes deduplication and waits for `/memory dream --apply` with optimistic signature verification.
 4. `/memory audit [--fix]` scans existing lessons for hidden characters, forged tags, or secret leaks.
 
+### Follow the output
+
+Scroll up while sake is working and the view stays where you put it. A pill at the bottom counts the lines that arrived since and previews the newest one. Click it, press `Ctrl+End`, or scroll back down to follow the output again; sending a prompt does the same.
+
 ### Search the web
 
 `sake` can search (`web_search`) and read pages (`read_url`). Search uses [Tavily](https://tavily.com) and needs no key; set `TAVILY_API_KEY` for a higher limit. Queries go to Tavily, and pages are fetched straight from your machine. Turn both off with `/config set web_tools off`, then `/reload`. Add `--project` if this project has its own value.

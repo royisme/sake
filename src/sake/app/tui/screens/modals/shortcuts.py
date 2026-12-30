@@ -64,6 +64,7 @@ SHORTCUT_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("Enter", "Toggle block"),
             ("Ctrl+O", "Reasoning / output"),
             ("PgUp / PgDn", "Scroll transcript"),
+            ("Ctrl+End", "Jump to latest output"),
             ("Drag / double-click", "Select and copy"),
             ("Ctrl+C", "Copy selection, if any"),
         ),
