@@ -1,6 +1,6 @@
 [project]
 name = "sake"
-version = "0.1.0"
+version = "0.2.0"
 description = "Asynchronous, multi-provider terminal coding agent with cache-safe memory and composable extensions."
 readme = "README.md"
 license = { text = "MIT" }
