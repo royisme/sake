@@ -4,6 +4,8 @@ All notable changes to `sake` are recorded here following [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
 - Show a pill over the transcript while you are scrolled up, with the number of new lines and a preview of the newest one. Click it or press `Ctrl+End` to jump to the latest output and follow it again. Sending a prompt does this too.
 - Fix the TUI no longer following new output after `PgUp` or `PgDn` was pressed with nothing left to scroll.
 - Copy text in the TUI as soon as you select it, with a confirmation in the footer. `Ctrl+C` copies while text is selected instead of interrupting or clearing the draft. Turn copy on select off with `/config set copy_on_select off`.
